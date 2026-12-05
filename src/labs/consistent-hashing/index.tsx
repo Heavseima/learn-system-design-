@@ -1,6 +1,7 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState } from "react";
+import { useSettled } from "@/lib/use-settled";
 import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Select, Slider, Stat, Stats } from "@/components/ui";
 import { assign, compare, keyPositions, nodeName, RING, sweep, type Token } from "./model";
@@ -100,7 +101,7 @@ export default function ConsistentHashingLab() {
   const [highlightChoice, setHighlightChoice] = useState<string | null>(null);
   const [toRemove, setToRemove] = useState<string | null>(null);
 
-  const live = useDeferredValue({ members, vnodes, keyCount });
+  const live = useDeferredValue(useSettled({ members, vnodes, keyCount }));
   const keys = useMemo(() => keyPositions(live.keyCount), [live.keyCount]);
   const model = useMemo(() => assign(live.members.nodes, live.vnodes, keys), [live.members.nodes, live.vnodes, keys]);
   const change = useMemo(() => compare(live.members.prev, live.members.nodes, live.vnodes, keys), [live.members, live.vnodes, keys]);

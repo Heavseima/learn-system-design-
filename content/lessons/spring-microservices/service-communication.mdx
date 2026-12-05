@@ -1,8 +1,8 @@
 export const reviewed = "2026-12";
 
-Inventory now runs as its own service on port 8081. Orders must reserve stock there before it accepts an order, and checkout cannot hang when inventory is slow, or answer 500 when it is down. You are asked to write that call.
+Inventory now runs as its own service on port 8081, extracted from the `inventory` module of [the previous lesson](/learn/spring-microservices/monolith-to-microservices). Orders must reserve stock there before it accepts an order, and checkout cannot hang when inventory is slow, or answer 500 when it is down. You are asked to write the HTTP implementation of `InventoryService` that the strangler plan promised.
 
-By the end you will have both services running, orders calling inventory through a declarative `@HttpExchange` interface with timeouts, a 409 for out-of-stock, a 503 when inventory is unreachable, and one trace id visible in both services' logs. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3) and Java 25.
+By the end you will have both services running, orders calling inventory through a declarative `@HttpExchange` interface with timeouts behind the unchanged `InventoryService` API, a 409 for out-of-stock, a 503 when inventory is unreachable, and one trace id visible in both services' logs. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3) and Java 25.
 
 ## Synchronous or asynchronous, and the coupling each creates
 
@@ -58,7 +58,7 @@ public class StockService {
 }
 ```
 
-The HTTP side, in `InventoryController.java`. A shortfall is a 409 with a `ProblemDetail` body, so the caller can tell "no stock" from "broken":
+The HTTP side, in `InventoryController.java`. A shortfall is a 409 with a `ProblemDetail` body, so the caller can tell "no stock" from "broken"; its detail uses the same wording as the module's `OutOfStockException`:
 
 ```java
 package com.example.inventory;
@@ -107,7 +107,8 @@ The rest of the same class:
         StockService.Line shortfall = stock.reserve(request.lines());
         if (shortfall != null) {
             ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
-                    "Not enough stock for " + shortfall.sku());
+                    "SKU %s: requested %d, available %d".formatted(
+                            shortfall.sku(), shortfall.quantity(), stock.available(shortfall.sku())));
             return ResponseEntity.status(HttpStatus.CONFLICT).body(problem);
         }
         return ResponseEntity.status(HttpStatus.CREATED)
@@ -118,10 +119,10 @@ The rest of the same class:
 
 ## A declarative client with @HttpExchange
 
-Spring Framework's HTTP interface clients let you describe the remote API as a Java interface and have Spring generate the implementation. In orders, `InventoryClient.java`:
+Spring Framework's HTTP interface clients let you describe the remote API as a Java interface and have Spring generate the implementation. In orders, it is internal to the `inventory` module, in `inventory/internal/InventoryClient.java`:
 
 ```java
-package com.example.orders;
+package com.example.orders.inventory.internal;
 
 import java.util.List;
 
@@ -145,22 +146,17 @@ public interface InventoryClient {
 
 The records are orders' own copy of the contract, not a jar shared with inventory. Sharing DTO jars makes every field change a coordinated release, which is the lockstep coupling [the previous lesson](/learn/spring-microservices/monolith-to-microservices) warned about.
 
-Framework 7 added an **HTTP service registry**, and Spring Boot 4 configures it. You register interfaces in named groups with `@ImportHttpServices`; Boot creates one `RestClient` per group from its auto-configured builder (so the group gets your timeouts, message converters and observation), wraps it in a proxy, and registers the proxy as a bean. In `OrdersApplication.java`:
+Framework 7 added an **HTTP service registry**, and Spring Boot 4 configures it. You register interfaces in named groups with `@ImportHttpServices`; Boot creates one `RestClient` per group from its auto-configured builder (so the group gets your timeouts, message converters and observation), wraps it in a proxy, and registers the proxy as a bean. The registration stays inside the module too, in `inventory/internal/InventoryClientConfig.java`:
 
 ```java
-package com.example.orders;
+package com.example.orders.inventory.internal;
 
-import org.springframework.boot.SpringApplication;
-import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.web.service.registry.ImportHttpServices;
 
-@SpringBootApplication
+@Configuration(proxyBeanMethods = false)
 @ImportHttpServices(group = "inventory", types = InventoryClient.class)
-public class OrdersApplication {
-
-    public static void main(String[] args) {
-        SpringApplication.run(OrdersApplication.class, args);
-    }
+class InventoryClientConfig {
 }
 ```
 
@@ -186,58 +182,52 @@ These properties need `spring-boot-starter-restclient` on the classpath; in Boot
 
 ## Mapping failures to answers the caller can act on
 
-`RestClient` throws `HttpClientErrorException` for 4xx responses, `HttpServerErrorException` for 5xx, and `ResourceAccessException` when there is no response at all: a refused connection or a timeout. Translate each into a domain exception at the edge of your code, so nothing above `OrderService` knows HTTP is involved. In `OrderService.java`, add these imports:
+`RestClient` throws `HttpClientErrorException` for 4xx responses, `HttpServerErrorException` for 5xx, and `ResourceAccessException` when there is no response at all: a refused connection or a timeout. Translate each into the module's own exceptions at the edge, so nothing above `InventoryService` knows HTTP is involved. The adapter, in `inventory/internal/HttpInventoryService.java`, replaces `LocalInventoryService`:
 
 ```java
+package com.example.orders.inventory.internal;
+
+import java.util.Map;
+
 import org.springframework.http.ProblemDetail;
+import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.ResourceAccessException;
-```
 
-Then replace the field, constructor and `place` method:
+import com.example.orders.inventory.InventoryService;
+import com.example.orders.inventory.InventoryUnavailableException;
+import com.example.orders.inventory.OutOfStockException;
 
-```java
-    private final OrderRepository orders;
-    private final InventoryClient inventory;
+@Service
+class HttpInventoryService implements InventoryService {
 
-    public OrderService(OrderRepository orders, InventoryClient inventory) {
-        this.orders = orders;
-        this.inventory = inventory;
+    private final InventoryClient client;
+
+    HttpInventoryService(InventoryClient client) {
+        this.client = client;
     }
 
-    public Order place(String customerId, List<Order.LineItem> lineItems) {
-        long id = orders.nextId();
-        var lines = lineItems.stream()
-                .map(li -> new InventoryClient.Line(li.sku(), li.quantity()))
+    @Override
+    public void reserve(long orderId, Map<String, Integer> quantitiesBySku) {
+        var lines = quantitiesBySku.entrySet().stream()
+                .map(e -> new InventoryClient.Line(e.getKey(), e.getValue()))
                 .toList();
         try {
-            inventory.reserve(new InventoryClient.ReservationRequest(id, lines));
+            client.reserve(new InventoryClient.ReservationRequest(orderId, lines));
         } catch (HttpClientErrorException.Conflict e) {
             ProblemDetail problem = e.getResponseBodyAs(ProblemDetail.class);
             throw new OutOfStockException(problem.getDetail());
         } catch (ResourceAccessException e) {
             throw new InventoryUnavailableException(e);
         }
-        Order order = new Order(id, customerId, lineItems, Order.Status.NEW, Instant.now());
-        return orders.save(order);
-    }
-```
-
-The two exceptions, in `OutOfStockException.java` and `InventoryUnavailableException.java`:
-
-```java
-package com.example.orders;
-
-public class OutOfStockException extends RuntimeException {
-
-    public OutOfStockException(String detail) {
-        super(detail);
     }
 }
 ```
 
+`OrderService` does not change: it still calls `inventory.reserve(id, ...)` before saving. The module API gains one exception, in `inventory/InventoryUnavailableException.java`:
+
 ```java
-package com.example.orders;
+package com.example.orders.inventory;
 
 public class InventoryUnavailableException extends RuntimeException {
 
@@ -247,29 +237,21 @@ public class InventoryUnavailableException extends RuntimeException {
 }
 ```
 
-And their status codes, in `InventoryErrors.java`. A 503 tells the client the problem is temporary; a 500 says the order service itself is broken:
+`OutOfStockException` gains a second constructor that takes the remote detail as its message:
 
 ```java
-package com.example.orders;
-
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ProblemDetail;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.RestControllerAdvice;
-
-@RestControllerAdvice
-class InventoryErrors {
-
-    @ExceptionHandler(OutOfStockException.class)
-    ProblemDetail outOfStock(OutOfStockException e) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
+    public OutOfStockException(String detail) {
+        super(detail);
     }
+```
 
+And `order/StockErrors.java`, which already maps out-of-stock to 409, gets a second handler (import `com.example.orders.inventory.InventoryUnavailableException`). A 503 tells the client the problem is temporary; a 500 says the order service itself is broken:
+
+```java
     @ExceptionHandler(InventoryUnavailableException.class)
     ProblemDetail unavailable(InventoryUnavailableException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage());
     }
-}
 ```
 
 <SequenceDiagram
@@ -291,7 +273,7 @@ class InventoryErrors {
   caption="A timeout is not a failure of the remote operation, only of the wait for it; the reservation may have happened."
 />
 
-The last note is the one that matters in production. Retrying a timed-out reservation is only safe because the request carries `orderId`, so inventory can recognise a repeat. Retries, backoff and circuit breakers belong in [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience); the reasoning behind the numbers is in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+The last note is the one that matters in production. Retrying a timed-out reservation is safe only if inventory recognises a repeat. The request carries `orderId` so that it can, but this lesson's `StockService` does not check it yet: a retry would take the stock twice. Retries, backoff and circuit breakers belong in [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience); the reasoning behind the numbers is in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
 
 ## Contracts that can change without breaking callers
 
@@ -327,7 +309,7 @@ A `RestClient` you build with `RestClient.create()` does not use Boot's builder,
 
 ## Hands-on
 
-You need a JDK 25 and `curl`. The order service from [the REST lesson](/learn/spring-core/rest-controllers) is the starting point for orders.
+You need a JDK 25 and `curl`. Orders starts from the modular project you finished in [From monolith to microservices](/learn/spring-microservices/monolith-to-microservices), with the `order` and `inventory` modules under `com.example.orders`.
 
 1. Generate the inventory service and add `StockService.java` and `InventoryController.java` (both blocks) to `src/main/java/com/example/inventory/`:
 
@@ -363,7 +345,7 @@ management.logging.export.otlp.enabled=false
 </dependency>
 ```
 
-4. Add `InventoryClient.java`, `OutOfStockException.java`, `InventoryUnavailableException.java` and `InventoryErrors.java`, update `OrdersApplication.java` and `OrderService.java`, and set orders' `application.properties`, all from the sections above.
+4. In orders, delete `inventory/internal/LocalInventoryService.java` and `inventory/internal/StockLevels.java`: the stock now lives in the inventory service. (In production you would keep both implementations behind a flag for a while, as step 4 of the strangler plan says.) Add `InventoryClient.java`, `InventoryClientConfig.java`, `HttpInventoryService.java` and `InventoryUnavailableException.java`, update `OutOfStockException.java` and `StockErrors.java`, and set orders' `application.properties`, all from the sections above. `./mvnw test -Dtest=ModularityTests` still passes: everything HTTP-shaped is internal to `inventory`.
 
 5. Start inventory with `./mvnw spring-boot:run` in its directory, then orders the same way in another terminal.
 
@@ -398,7 +380,7 @@ curl localhost:8081/stock/BOOK-1
 HTTP/1.1 409
 Content-Type: application/problem+json
 
-{"detail":"Not enough stock for MUG-3","status":409,"title":"Conflict"}
+{"detail":"SKU MUG-3: requested 9, available 5","status":409,"title":"Conflict"}
 {"sku":"BOOK-1","available":8}
 ```
 
@@ -421,8 +403,6 @@ A server that accepts the connection but never answers gives the same 503 after 
 **Letting `ResourceAccessException` escape.** Symptom: clients get `500 Internal Server Error` when inventory is down, and dashboards blame orders. Fix: translate it to a domain exception and answer 503.
 
 **Leaking the remote error.** Symptom: the 503 body contains `I/O error on POST request for "http://localhost:8081/reservations": Connection refused`, exposing internal hostnames. Fix: write your own message and log the cause.
-
-**A bean name clash with your configurer.** Symptom: startup fails with `The bean 'inventoryErrors', defined in class path resource [com/example/orders/InventoryClientConfig.class], could not be registered. A bean with that name has already been defined`. A `@Bean` method and a `@RestControllerAdvice` class both default to the name `inventoryErrors`. Fix: name beans for what they do.
 
 **Retrying non-idempotent calls.** Symptom: after a timeout and a retry, two reservations exist for one order. Fix: send an idempotency key (here `orderId`) and make the callee deduplicate on it; see [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
 

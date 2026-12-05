@@ -2,7 +2,9 @@ export const reviewed = "2026-12";
 
 A partner integration needs bigger pages from `GET /orders`, so product asks for the maximum page size to become configuration instead of the hard-coded 100. It is a four-line change. Getting it to production safely touches every tool on the DevOps path: a pull request, CI, an image, a registry, a configuration repository, Argo CD, a rolling update, Prometheus and an alert. This lesson follows that one change from `git push` to a monitored rollout, then follows a bad release of it back out by reverting one commit.
 
-Every file appears in full, and they agree with each other: the image name, the `app: orders` label, port 8080 named `http`, the probe paths, the job label the alert queries. That consistency is the point. Most failed deploys are not bad code; they are two files that disagree about a name. Written against Spring Boot 4.2 on Java 25, GitHub Actions with the action versions pinned in [GitHub Actions in practice](/learn/cicd/github-actions), Argo CD 3.6, Kubernetes 1.37 documentation, Prometheus 3.16 and Trivy 0.77.
+Every file the cluster reads appears in full, the CI workflow is the one the CI/CD track built, and they agree with each other: the image name, the `app: orders` label, port 8080 named `http`, the probe paths, the job label the alert queries. That consistency is the point. Most failed deploys are not bad code; they are two files that disagree about a name. Written against Spring Boot 4.2 on Java 25, GitHub Actions with the action versions pinned in [GitHub Actions in practice](/learn/cicd/github-actions), Argo CD 3.6, Kubernetes 1.37 documentation, Prometheus 3.16 and Trivy 0.77.
+
+The release is `1.0.1`, and its bad follow-up is a configuration change on the same image rather than a new broken image (the track's usual `2.0.0`). That is deliberate: the failure this lesson needs is one that no image change, scan or probe can see.
 
 The hands-on has two tiers. Tier one runs on Docker alone and we ran it: build, scan, run, and an alert rule tested and then fired against a local Prometheus. Tier two is the full path on GitHub and a local kind cluster; we verified it line by line against current documentation but could not execute it here, and it is marked as such.
 
@@ -15,7 +17,7 @@ The order service is the one from [Building REST APIs with Spring MVC](/learn/sp
     private final int maxPageSize;
 
     public OrderController(OrderService orders,
-                           @Value("${orders.page.max-size:100}") int maxPageSize) {
+                           @Value("${orders.max-page-size:100}") int maxPageSize) {
         this.orders = orders;
         this.maxPageSize = maxPageSize;
     }
@@ -25,7 +27,7 @@ The order service is the one from [Building REST APIs with Spring MVC](/learn/sp
         int safeSize = Math.clamp(size, 1, maxPageSize);
 ```
 
-with `import org.springframework.beans.factory.annotation.Value;`. Spring's relaxed binding means the environment variable `ORDERS_PAGE_MAX_SIZE` sets `orders.page.max-size`, which is how Kubernetes will configure it. The default keeps today's behaviour, so the change is safe to deploy before anyone sets the value.
+with `import org.springframework.beans.factory.annotation.Value;`. The key is the one [configuration and profiles](/learn/spring-core/configuration-and-profiles) uses, and Boot's environment-variable mapping (dots to underscores, dashes removed, upper case) means `ORDERS_MAXPAGESIZE` sets it, which is how Kubernetes will configure it. The default keeps today's behaviour, so the change is safe to deploy before anyone sets the value. A plain `@Value` keeps the change small; that lesson's validated `@ConfigurationProperties` with `@Min(1)` would have caught the bad value below at startup.
 
 It goes up as a short-lived branch and a pull request, as in [Git workflows for teams](/learn/cicd/git-workflows). `ci.yml` runs on the pull request; branch protection requires it to pass and one review before merge.
 

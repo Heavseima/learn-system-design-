@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 A new engineer joins the order service team. The README says "install Postgres, create a user, start Redis, export six variables, then run the jar", and on day one they lose an afternoon to a Postgres version mismatch and a password typo. The ticket you are handed: one command that brings up the service with exactly the database and cache it needs, the same way on every laptop and in CI.
 
-By the end you will have that: a `compose.yaml` that starts the order service, Postgres and Redis, waits until each one is actually ready, keeps the database across restarts, and keeps the password out of the file. Written against Docker Engine 29.10 and Docker Compose 5.8 (the outputs below were captured on Engine 29.9 and Compose 5.7), with `postgres:19-alpine`, `redis:8-alpine` and `eclipse-temurin:25-jre`.
+By the end you will have that: a `compose.yaml` that starts the order service, Postgres and Redis, waits until each one is actually ready, keeps the database across restarts, and keeps the password out of the file. Written against, and the outputs captured on, Docker Engine 29.9.3 and Docker Compose 5.7.1, with `postgres:19-alpine`, `redis:8-alpine` and `eclipse-temurin:25-jre`.
 
 The service is the order service from [building REST controllers](/learn/spring-core/rest-controllers), packaged as an image. You do not need to have built it yourself: the hands-on generates it.
 
@@ -20,7 +20,7 @@ Three conventions are current as of December 2026, all from the Compose document
 
 ## Services, images and build
 
-Each entry under `services:` becomes one or more containers. A service either names an `image` to pull or has a `build` section that builds one from a Dockerfile. Use `image:` for things you consume (Postgres, Redis) and `build:` for the thing you are developing. Giving a built service an `image:` name as well tags the result, so `docker image ls` shows `orders:dev` instead of a generated name.
+Each entry under `services:` becomes one or more containers. A service either names an `image` to pull or has a `build` section that builds one from a Dockerfile. Use `image:` for things you consume (Postgres, Redis) and `build:` for the thing you are developing. Giving a built service an `image:` name as well tags the result, so `docker image ls` shows `orders:1.0.0` instead of a generated name.
 
 The order service needs an image first. In `Dockerfile`, in the project root (the reasoning behind each line is in [writing good Dockerfiles](/learn/containers/writing-dockerfiles), and layered jars in [packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers)):
 
@@ -36,12 +36,12 @@ RUN --mount=type=cache,target=/root/.m2 ./mvnw -q -DskipTests package
 FROM eclipse-temurin:25-jre
 WORKDIR /app
 COPY --from=build /src/target/orders-0.0.1-SNAPSHOT.jar app.jar
-USER ubuntu
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
-The `eclipse-temurin:25-jre` image is based on Ubuntu 26.04, which ships an unprivileged `ubuntu` user with uid 1000, so the JVM does not run as root.
+`USER 10001:10001` runs the JVM as the same numeric non-root user as every order service image in this path; a numeric user needs no `/etc/passwd` entry, and Kubernetes can verify it is not root.
 
 ## Wiring: ports, environment, networks and DNS
 
@@ -51,7 +51,7 @@ Here is the first half of `compose.yaml`, the application service:
 services:
   app:
     build: .
-    image: orders:dev
+    image: orders:1.0.0
     ports:
       - "127.0.0.1:${ORDERS_PORT:-8080}:8080"
     env_file: orders.env
@@ -69,7 +69,7 @@ services:
       cache:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -128,7 +128,7 @@ The second half of `compose.yaml`:
 
 The Postgres check uses `-h 127.0.0.1` on purpose. On first start the image runs a temporary server on the Unix socket only while it creates the user and database, then restarts it; a socket check can pass during that window, a TCP check cannot. The [Compose exercise](/practice/containerize-and-compose) works through that trap on a Node service.
 
-The app's own check exists so that `docker compose up --wait` and anything that depends on the app know when it can serve. The `eclipse-temurin` image has neither `curl` nor `wget`, so the check opens a TCP connection with bash's `/dev/tcp`, sends a minimal HTTP request to Actuator's health endpoint and looks for `UP`. That avoids installing a package into the image only for a probe.
+The app's own check exists so that `docker compose up --wait` and anything that depends on the app know when it can serve. The `eclipse-temurin` image has neither `curl` nor `wget`, so the check opens a TCP connection with bash's `/dev/tcp`, sends a minimal HTTP request to Actuator's readiness endpoint and looks for `UP`. That avoids installing a package into the image only for a probe.
 
 | `depends_on` condition | Waits until | Use for |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ The app's own check exists so that `docker compose up --wait` and anything that 
   title="The order service stack on one Compose network"
   nodes={[
     { id: "host", label: "Your laptop", kind: "client", col: 1, row: 2, note: "127.0.0.1:8080" },
-    { id: "app", label: "app (orders:dev)", kind: "service", col: 2, row: 2, note: "waits for healthy" },
+    { id: "app", label: "app (orders:1.0.0)", kind: "service", col: 2, row: 2, note: "waits for healthy" },
     { id: "db", label: "db (Postgres 19)", kind: "database", col: 3, row: 1, note: "pg_isready over TCP" },
     { id: "cache", label: "cache (Redis 8)", kind: "cache", col: 3, row: 3, note: "redis-cli ping" },
     { id: "volume", label: "db-data volume", kind: "storage", col: 4, row: 1, note: "survives down" },
@@ -220,7 +220,7 @@ services:
       - ./db/init:/docker-entrypoint-initdb.d:ro
 ```
 
-The `db` additions publish Postgres to your IDE and bind-mount a folder of seed scripts, which the image runs on first initialisation. `develop.watch` is Compose's file watcher, started with `docker compose up --watch`. It has three actions: `sync` copies changed files into the running container (for interpreters with hot reload), `sync+restart` copies and restarts the container, and `rebuild` builds a new image and replaces the container. A compiled Spring Boot jar needs `rebuild`; expect each save to cost a Maven build. Many Java teams instead run only `db` and `cache` in Compose and the application from the IDE, which keeps the debugger and DevTools.
+The `db` additions publish Postgres to your IDE and bind-mount a folder of seed scripts, which the image runs on first initialisation. `develop.watch` is Compose's file watcher, started with `docker compose up --watch`. Its main actions are `sync`, which copies changed files into the running container (for interpreters with hot reload), `sync+restart`, which copies and restarts the container, and `rebuild`, which builds a new image and replaces the container; the Compose file reference also lists `restart` and `sync+exec`. A compiled Spring Boot jar needs `rebuild`; expect each save to cost a Maven build. Many Java teams instead run only `db` and `cache` in Compose and the application from the IDE, which keeps the debugger and DevTools.
 
 **CI** wants the base file only. Naming a file with `-f` replaces the default list, so `docker compose -f compose.yaml up` skips the override: no published database port, no watch, nothing a developer added for comfort.
 
@@ -272,19 +272,25 @@ openssl rand -hex 24 > secrets/db_password.txt
 docker compose up -d --build --wait
 ```
 
-After the build output you should see the dependencies go healthy before the app starts (trimmed):
+After the build output and the `Creating` and `Created` lines, you should see the dependencies go healthy before the app starts, then `--wait` check all three:
 
 ```text
- Container orders-cache-1 Started
- Container orders-cache-1 Waiting
- Container orders-db-1 Started
- Container orders-db-1 Waiting
- Container orders-cache-1 Healthy
- Container orders-db-1 Healthy
- Container orders-app-1 Starting
- Container orders-app-1 Started
- Container orders-app-1 Waiting
- Container orders-app-1 Healthy
+ Container orders-cache-1 Starting 
+ Container orders-db-1 Starting 
+ Container orders-cache-1 Started 
+ Container orders-cache-1 Waiting 
+ Container orders-db-1 Started 
+ Container orders-db-1 Waiting 
+ Container orders-cache-1 Healthy 
+ Container orders-db-1 Healthy 
+ Container orders-app-1 Starting 
+ Container orders-app-1 Started 
+ Container orders-cache-1 Waiting 
+ Container orders-app-1 Waiting 
+ Container orders-db-1 Waiting 
+ Container orders-db-1 Healthy 
+ Container orders-cache-1 Healthy 
+ Container orders-app-1 Healthy 
 ```
 
 5. Check state and health:
@@ -296,7 +302,7 @@ curl -s localhost:8080/actuator/health
 
 ```text
 NAME             IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
-orders-app-1     orders:dev           "java -jar app.jar"      app       13 seconds ago   Up 6 seconds (healthy)    127.0.0.1:8080->8080/tcp
+orders-app-1     orders:1.0.0         "java -jar app.jar"      app       13 seconds ago   Up 6 seconds (healthy)    127.0.0.1:8080->8080/tcp
 orders-cache-1   redis:8-alpine       "docker-entrypoint.s…"   cache     13 seconds ago   Up 12 seconds (healthy)   6379/tcp
 orders-db-1      postgres:19-alpine   "docker-entrypoint.s…"   db        13 seconds ago   Up 12 seconds (healthy)   5432/tcp
 {"components":{"db":{"details":{"database":"PostgreSQL","validationQuery":"isValid()"},"status":"UP"},...,"redis":{"details":{"version":"8.12.1"},"status":"UP"},...},"status":"UP"}

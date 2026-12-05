@@ -220,7 +220,7 @@ If you see two of these, extracting more services will make it worse. Merging se
 
 ## Hands-on
 
-Start from the [order service](/learn/spring-core/rest-controllers) with its files in `src/main/java/com/example/orders/`. You need a JDK 25.
+Start from the in-memory [order service](/learn/spring-core/rest-controllers) of the REST lesson, with its files in `src/main/java/com/example/orders/`. If you went on through the persistence track, use a copy of that earlier version: this track keeps the in-memory repository so its code pastes as written, and the next lessons build on the project you finish here. You need a JDK 25.
 
 1. Add Spring Modulith to `pom.xml`. Inside `<properties>`, next to `java.version`:
 
@@ -346,7 +346,7 @@ class ModularityTests {
 ./mvnw test -Dtest=ModularityTests
 ```
 
-The test passes and prints the model. `+` marks a public bean and `o` a non-public one:
+The test passes and prints the model. `+` marks a bean the module exposes (a public type in its base package) and `o` one it keeps internal, which is why the public `StockLevels` shows `o`:
 
 ```text
 # Inventory

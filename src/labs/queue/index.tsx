@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useSettled } from "@/lib/use-settled";
 import { LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Slider, Stat, Stats } from "@/components/ui";
 import { deadShare, expectedAttempts, mgcWait, mmcWait, quantile, simulate, snapshotAt, type Policy, type QueueConfig, type QueueRun } from "./model";
@@ -200,7 +201,8 @@ export default function QueueLab() {
     () => ({ lambda, consumers, serviceMs, cv, capacity, policy, failRate: failPct / 100, retries, messages: MESSAGES, seed }),
     [lambda, consumers, serviceMs, cv, capacity, policy, failPct, retries, seed],
   );
-  const run = useMemo(() => simulate(config), [config]);
+  const settled = useSettled(config);
+  const run = useMemo(() => simulate(settled), [settled]);
 
   const mu = 1000 / serviceMs;
   const rho = lambda / (consumers * mu);
@@ -256,7 +258,8 @@ export default function QueueLab() {
     ];
   }, [consumers, mu, serviceMs, cv, exact]);
 
-  const stageKey = `${lambda}-${consumers}-${serviceMs}-${cv}-${policy}-${capacity}-${failPct}-${retries}-${seed}`;
+  // Keyed and drawn from the settled config, so the drawing always matches the run it replays.
+  const stageKey = `${settled.lambda}-${settled.consumers}-${settled.serviceMs}-${settled.cv}-${settled.policy}-${settled.capacity}-${settled.failRate}-${settled.retries}-${settled.seed}`;
 
   return (
     <LabShell
@@ -299,7 +302,7 @@ export default function QueueLab() {
         </Stats>
       </LiveRegion>
       <Figure title="Producer, queue and consumers" number="Fig. 1" grid>
-        <QueueStage key={stageKey} run={run} config={config} />
+        <QueueStage key={stageKey} run={run} config={settled} />
       </Figure>
       <LineChart
         title="Queue depth over the run"

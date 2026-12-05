@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState, type ReactNode } from "react";
+import { useSettled } from "@/lib/use-settled";
 import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Select, Slider, Stat, Stats } from "@/components/ui";
 import { ALGORITHMS, simulate, stateSize, traffic, WINDOWS, type Algorithm, type Decision, type Pattern, type RunResult } from "./model";
@@ -133,11 +134,13 @@ export default function RateLimiterLab() {
   const windowMs = windowS * 1000;
   const usesBurst = algorithm === "token-bucket" || algorithm === "leaky-bucket";
 
-  const arrivals = useMemo(() => traffic(pattern, limit, windowMs, seed), [pattern, limit, windowMs, seed]);
+  // The four simulations run once the sliders pause, not on every step of a drag.
+  const sim = useSettled({ pattern, limit, windowMs, seed, burst });
+  const arrivals = useMemo(() => traffic(sim.pattern, sim.limit, sim.windowMs, sim.seed), [sim.pattern, sim.limit, sim.windowMs, sim.seed]);
   const runs = useMemo(() => {
-    const config = { limit, windowMs, burst };
+    const config = { limit: sim.limit, windowMs: sim.windowMs, burst: sim.burst };
     return Object.fromEntries(ALGORITHMS.map(({ value }) => [value, simulate(value, config, arrivals)])) as Record<Algorithm, RunResult>;
-  }, [arrivals, limit, windowMs, burst]);
+  }, [arrivals, sim.limit, sim.windowMs, sim.burst]);
   const run = runs[algorithm];
   const memory = stateSize(algorithm, limit);
   const name = ALGORITHMS.find((a) => a.value === algorithm)?.label ?? algorithm;

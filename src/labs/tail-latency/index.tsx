@@ -1,6 +1,7 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState } from "react";
+import { useSettled } from "@/lib/use-settled";
 import { LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Figure, Segmented, Select, Slider, Stat, Stats, table } from "@/components/ui";
 import {
@@ -114,7 +115,7 @@ export default function TailLatencyLab() {
   const hedge = hedging === "on" ? hedgeAt : null;
   const config: TailConfig = useMemo(() => ({ p50, p99, n, hedge, k, seed: 1 }), [p50, p99, n, hedge, k]);
   // The simulation takes tens of milliseconds at large fan-out; let slider drags stay ahead of it.
-  const deferred = useDeferredValue(config);
+  const deferred = useDeferredValue(useSettled(config));
   const run = useMemo(() => simulate(deferred), [deferred]);
 
   const dist = fit(p50, p99);

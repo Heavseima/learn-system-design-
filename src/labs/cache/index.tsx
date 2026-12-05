@@ -1,6 +1,7 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState } from "react";
+import { useSettled } from "@/lib/use-settled";
 import { LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Figure, Segmented, Slider, Stat, Stats } from "@/components/ui";
 import { arrivalsInWindow, averageLatency, DEFAULTS, idealHitRatio, POLICIES, rankBins, runAll, stampede, type CacheInputs, type Outcome, type Policy, type RankBin, type StampedeInputs } from "./model";
@@ -146,7 +147,7 @@ export default function CacheLab() {
   const set = <K extends keyof CacheInputs>(key: K) => (value: CacheInputs[K]) => setInputs((prev) => ({ ...prev, [key]: value }));
   const [storm, setStorm] = useState<StampedeInputs>({ readsPerSec: 2000, rebuildMs: 200, instances: 8 });
 
-  const sim = useDeferredValue(inputs);
+  const sim = useDeferredValue(useSettled(inputs));
   const results = useMemo(() => runAll(sim), [sim]);
   const ideal = useMemo(() => idealHitRatio(sim.keys, sim.skew, sim.capacity), [sim.keys, sim.skew, sim.capacity]);
   const current = results.find((r) => r.policy === sim.policy)!;

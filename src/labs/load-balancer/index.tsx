@@ -1,6 +1,7 @@
 "use client";
 
 import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useSettled } from "@/lib/use-settled";
 import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Select, Slider, Stat, Stats } from "@/components/ui";
 import { ALGORITHMS, compareAll, DEFAULTS, FRAMES, queueSeries, simulate, WORKERS, type Algorithm, type Frame, type LbInputs } from "./model";
@@ -85,7 +86,7 @@ export default function LoadBalancerLab() {
   const [inputs, setInputs] = useState<LbInputs>(DEFAULTS);
   const set = <K extends keyof LbInputs>(key: K) => (value: LbInputs[K]) => setInputs((prev) => ({ ...prev, [key]: value }));
   // Slider drags stay responsive: the simulation catches up on a deferred copy.
-  const sim = useDeferredValue(inputs);
+  const sim = useDeferredValue(useSettled(inputs));
 
   const result = useMemo(() => simulate(sim), [sim]);
   const all = useMemo(() => compareAll(sim), [sim]);
