@@ -1,0 +1,56 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
+.figure { position: relative; margin: 0; border: var(--rule-hair) solid var(--color-rule); min-width: 0; }
+.figure::after { content: ""; position: absolute; inset: 5px; border: var(--rule-hair) solid var(--color-rule-2); pointer-events: none; }
+.head { padding: var(--space-md) var(--space-lg) var(--space-xs); }
+.title { font-size: var(--text-sm); font-weight: 500; }
+
+.scroll {
+  overflow-x: auto; margin: 0 var(--space-2xs); padding: var(--space-xs) var(--space-sm);
+  background-image:
+    linear-gradient(var(--color-grid-2) 1px, transparent 1px), linear-gradient(90deg, var(--color-grid-2) 1px, transparent 1px),
+    linear-gradient(var(--color-grid) 1px, transparent 1px), linear-gradient(90deg, var(--color-grid) 1px, transparent 1px);
+  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
+  background-position: var(--sheet-inset) var(--sheet-inset);
+}
+.svg { display: block; max-width: 100%; height: auto; margin-inline: auto; }
+
+.node rect, .node path { fill: var(--color-paper); stroke: var(--color-ink); stroke-width: 1.25; }
+.node .detail { fill: none; stroke: var(--color-rule-2); stroke-width: 1; }
+.node .dashed { stroke-dasharray: 5 4; }
+.node .lifeline { fill: none; stroke: var(--color-rule-2); stroke-dasharray: 3 4; stroke-width: 1; }
+.nodeLabel { fill: var(--color-ink); stroke: none; font-family: var(--font-body); font-size: 13px; font-weight: 500; }
+.nodeNote { fill: var(--color-muted); stroke: none; font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
+
+.edge path { fill: none; stroke: var(--color-ink); stroke-width: 1.25; }
+.edge .dashed { stroke-dasharray: 6 4; }
+.edge[data-on="true"] path { stroke-width: 2.25; }
+.edgeLabel { fill: var(--color-ink); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
+.edgeLabelBg { fill: var(--color-paper); stroke: none; }
+.seqNote { fill: var(--color-muted); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
+.arrowHead { fill: var(--color-ink); stroke: none; }
+.arrowOpen { fill: none; stroke: var(--color-ink); stroke-width: 1.5; }
+
+.group { fill: none; stroke: var(--color-rule-2); stroke-width: 1; stroke-dasharray: 2 4; }
+.groupLabel { fill: var(--color-muted); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
+
+.node, .edge { transition: opacity var(--dur-short) var(--ease-out); }
+.node[data-dim="true"], .edge[data-dim="true"] { opacity: 0.28; }
+
+.packet { fill: var(--color-ink); stroke: var(--color-paper); stroke-width: 2; }
+@media (prefers-reduced-motion: reduce) { .packet { display: none; } }
+
+.steps { display: grid; gap: var(--space-sm); padding: var(--space-md) var(--space-lg); border-top: var(--rule-hair) solid var(--color-rule-2); margin: 0 var(--space-2xs); }
+.stepButtons { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
+.stepButton {
+  display: inline-flex; align-items: center; gap: var(--space-xs); min-height: 36px; padding: 0 var(--space-sm);
+  border: var(--rule-hair) solid var(--color-rule); border-radius: 0; background: transparent; color: var(--color-ink);
+  font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
+}
+.stepButton:hover { background: var(--color-paper-3); }
+.stepButton[aria-pressed="true"] { background: var(--color-accent); color: var(--color-accent-ink); }
+.stepNo { font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-xs); }
+.stepText { min-height: 2lh; font-size: var(--text-sm); color: var(--color-ink-2); max-width: 78ch; }
+.stepList { margin: 0; padding-inline-start: var(--space-lg); font-size: var(--text-sm); }
+
+.caption { padding: var(--space-sm) var(--space-lg) var(--space-md); font-size: var(--text-sm); color: var(--color-muted); max-width: 80ch; }

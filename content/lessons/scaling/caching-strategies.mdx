@@ -1,0 +1,236 @@
+export const reviewed = "2026-12";
+
+Your product page takes 800 ms at p99 and the primary database sits at 80% CPU. The access log shows why: roughly 1% of products receive 90% of the reads, and every one of those reads runs the same five-table join.
+
+A cache fixes this by answering repeated questions from memory. It also creates a second copy of your data that can disagree with the first. Most caching work is deciding how long that disagreement may last, and making sure the system survives the moment the cache is empty.
+
+## Where a cache can sit
+
+There is rarely one cache. A request passes several places that can answer it early, and the closer the cache is to the user, the more work it saves and the less control you have over it.
+
+| Layer | Typical lookup cost | Shared across | You control invalidation |
+| --- | --- | --- | --- |
+| Browser cache | No network at all | One user | Only through headers set in advance |
+| CDN edge | One round trip to a nearby edge | Everyone in a region | Purge API and headers |
+| In-process (a map in your service) | About 100 ns, a memory reference | One instance | Fully, but per instance |
+| Distributed (Redis, Valkey, Memcached) | About 0.5 ms in the same zone, a network round trip | Every instance | Fully |
+| Database buffer pool | Inside the query | The database | Not directly |
+
+The two lookup figures come from the widely cited latency table credited to Jeff Dean: a main memory reference at about 100 ns and a round trip inside a datacenter at about 0.5 ms. Treat them as orders of magnitude.
+
+<Callout kind="rule">
+Cache as close to the user as correctness allows. Static assets belong at the CDN. Per-user data usually belongs in a distributed cache. Reach for an in-process cache only for small, slow-changing data such as configuration, because every instance holds its own copy and they will disagree.
+</Callout>
+
+## The default read path: cache-aside
+
+Cache-aside is the pattern you will meet in most codebases. The application owns the logic: look in the cache, fall back to the database, and fill the cache on the way out.
+
+<ArchDiagram
+  title="Cache-aside around a product API"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Product API", kind: "service", col: 2, row: 2 },
+    { id: "cache", label: "Redis", kind: "cache", col: 3, row: 1, note: "TTL 300 s" },
+    { id: "db", label: "Postgres", kind: "database", col: 3, row: 3, note: "system of record" },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "request", both: true },
+    { from: "api", to: "cache", label: "get, set, del", via: "v", both: true },
+    { from: "api", to: "db", label: "select, update", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Cache hit", text: "The key is present. One lookup of about half a millisecond answers the request and the database is never touched.", path: ["client", "api", "cache"] },
+    { title: "Cache miss", text: "The key is absent. The API reads the row from the database, writes it to the cache with a TTL, and returns it. This request pays for both hops.", path: ["client", "api", "cache", "api", "db", "api", "cache"] },
+    { title: "Write", text: "The API updates the database first, then deletes the key. The next read misses and reloads the fresh row.", path: ["client", "api", "db", "api", "cache"] },
+  ]}
+  caption="The database stays the system of record. The cache holds copies that are allowed to vanish at any time."
+/>
+
+Two details in the write path matter more than they look.
+
+**Write the database first, then the cache.** If you touch the cache first and the database write fails, the cache holds a value that never existed.
+
+**Delete the key, do not overwrite it.** Two concurrent writers that both call `set` can land in the opposite order from their database commits, leaving the older value cached. A delete is idempotent: whichever order the deletes arrive in, the next read reloads the truth.
+
+### What a hit ratio buys
+
+With hit ratio `h`, average read latency is the cache lookup plus the database time on the misses:
+
+```text
+average = t_cache + (1 - h) * t_db
+
+h = 0.90, t_cache = 0.5 ms, t_db = 50 ms
+average = 0.5 + 0.10 * 50 = 5.5 ms
+```
+
+The number to carry away is the other one: the database now sees 10% of the read traffic. That is also the risk. If the cache disappears, the database receives ten times its normal load at once.
+
+<Lab id="cache">Replay a skewed workload and watch the hit ratio respond to cache size, eviction policy and TTL. Then expire the hottest key under load.</Lab>
+
+## Write policies
+
+Cache-aside is one of five common policies. They differ in who writes the cache and when.
+
+| Policy | How it works | Staleness | What it costs you |
+| --- | --- | --- | --- |
+| Cache-aside | App reads cache, loads on miss, deletes on write | Until TTL, if an invalidation is missed | First read after every expiry is slow |
+| Read-through | Same reads, but the cache library loads on miss | Same as cache-aside | Loader logic lives in the cache layer |
+| Write-through | Every write goes to cache and database together | Near zero for keys written through it | Slower writes, cache fills with data nobody reads |
+| Write-behind | Write to cache, flush to database asynchronously | None in the cache; the database lags | A cache crash loses acknowledged writes |
+| Refresh-ahead | Reload hot keys shortly before they expire | Low for hot keys | Wasted work on keys that will not be read again |
+
+<Callout kind="decision">
+Start with cache-aside and a TTL. Move to refresh-ahead for the handful of keys whose miss is too slow to show a user. Use write-behind only when losing the last few seconds of writes is acceptable, such as view counters, and never for money.
+</Callout>
+
+## Invalidation
+
+There are four tools, and production systems combine them.
+
+1. **Time to live.** Every key expires. The TTL is the longest a stale value can survive if everything else fails, so choose it from what the product tolerates: seconds for inventory, minutes for a product description, a day for a country list.
+2. **Delete on write.** The code path that changes the row deletes the key. This covers the writers you remember.
+3. **Versioned keys.** Put a version or `updated_at` in the key, for example `product:42:v17`. Old entries are never read again and simply age out. This suits data that is expensive to compute and read through an index that knows the current version.
+4. **Invalidation from the change log.** A change data capture stream from the database drives deletes. This covers every writer, including the batch job and the admin console that nobody wired to the cache.
+
+Delete on write still loses a race that is worth seeing once.
+
+<SequenceDiagram
+  title="A stale value written after the invalidation"
+  actors={["Reader", "Writer", "Cache", "Database"]}
+  messages={[
+    { from: "Reader", to: "Cache", label: "get product:42" },
+    { from: "Cache", to: "Reader", label: "miss", kind: "reply" },
+    { from: "Reader", to: "Database", label: "select price" },
+    { from: "Database", to: "Reader", label: "10", kind: "reply" },
+    { from: "Writer", to: "Database", label: "update price = 12" },
+    { from: "Writer", to: "Cache", label: "del product:42" },
+    { from: "Reader", to: "Cache", label: "set product:42 = 10" },
+    { note: "The cache now says 10 until the TTL fires. The database says 12." },
+  ]}
+  caption="The reader loaded the old row before the write and stored it after the delete."
+/>
+
+The window is narrow, which is why it shows up as a rare bug report nobody can reproduce. The TTL bounds the damage. Where that is not enough, the cache can hand out a lease on a miss and reject a `set` whose lease was invalidated by a later delete, the technique described in Facebook's memcache paper.
+
+## Eviction and sizing
+
+A cache is finite. When it fills, the eviction policy decides what leaves.
+
+- **LRU** evicts the entry unused for the longest time. It is a good default and adapts quickly when popularity shifts.
+- **LFU** evicts the entry used least often. It holds on to steadily popular keys through a burst of one-off reads, such as a crawler walking the whole catalogue.
+- **TTL only** evicts nothing early. When memory runs out, writes fail.
+
+<Callout kind="production">
+Redis ships with `maxmemory-policy noeviction`. A Redis used as a cache with that default returns errors on writes once it is full. Set `allkeys-lru` or `allkeys-lfu` explicitly, and alert on evictions per second so you learn the working set has outgrown the memory before the hit ratio tells you.
+</Callout>
+
+Size the cache from the working set, not the dataset. If 1% of 10 million products take 90% of reads and an entry is 2 KB, then 100,000 entries, about 200 MB, gets you a hit ratio near 0.9. Doubling the memory after that buys only a few points, because the remaining reads are spread thinly across the long tail.
+
+## Failure modes
+
+**Stampede.** A hot key expires and every request in flight misses at once. If the key is read 2,000 times a second and takes 200 ms to rebuild, about 400 requests start the same expensive query before the first one finishes. Fix it with request coalescing, where one caller rebuilds and the rest wait for its result:
+
+```ts
+const inFlight = new Map<string, Promise<Product>>();
+
+async function getProduct(id: string): Promise<Product> {
+  const key = `product:${id}`;
+  const cached = await cache.get(key);
+  if (cached) return JSON.parse(cached);
+
+  // One rebuild per key per instance; everyone else awaits the same promise.
+  let pending = inFlight.get(key);
+  if (!pending) {
+    pending = db.loadProduct(id).then(async (product) => {
+      const ttl = 300 + Math.floor(Math.random() * 30); // jitter
+      await cache.set(key, JSON.stringify(product), { EX: ttl });
+      return product;
+    }).finally(() => inFlight.delete(key));
+    inFlight.set(key, pending);
+  }
+  return pending;
+}
+```
+
+This coalesces within one instance. Across a fleet, add a short lock in the cache itself, or serve the stale value while a single worker refreshes it.
+
+**Synchronised expiry.** Keys loaded together expire together, for example after a deploy that warmed the cache. The random jitter on the TTL in the code above spreads them out.
+
+**Penetration.** Requests for ids that do not exist miss the cache every time and always reach the database. Cache the negative result with a short TTL, and validate ids before the lookup.
+
+**Hot key.** One key takes so much traffic that the single cache shard holding it saturates. Put a small in-process cache with a TTL of a second or two in front of it, or split the key into several replicas and pick one at random.
+
+**Cold start.** A restarted or resized cache is empty, so the database takes full read load. Roll cache nodes one at a time, warm new nodes before they take traffic, and load test the database against a cold cache at least once.
+
+**Silent staleness.** A key with no TTL and a writer that forgot to invalidate is wrong forever. Every key gets a TTL, without exception.
+
+<Callout kind="failure">
+A cache that only improves latency is optional. A cache the database cannot survive without is a tier-one dependency, and it needs the same redundancy, capacity planning and alerting as the database. Decide which one you have before the incident decides for you.
+</Callout>
+
+## Checklist
+
+- [ ] The data's tolerance for staleness is written down, and the TTL is derived from it.
+- [ ] Every key has a TTL with jitter.
+- [ ] Writes update the database first, then delete the key.
+- [ ] Every writer invalidates, including batch jobs and admin tools, or invalidation comes from the change log.
+- [ ] The eviction policy is set explicitly and evictions are alerted on.
+- [ ] Hot keys are protected by request coalescing or stale-while-revalidate.
+- [ ] Missing ids are cached as negatives with a short TTL.
+- [ ] Hit ratio, latency and memory are on a dashboard, per key prefix.
+- [ ] You know what happens to the database when the cache is empty, and you have tested it.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service uses cache-aside with a hit ratio of 0.95. The cache cluster is restarted during peak traffic. What happens to the database first?",
+      options: [
+        "Read load rises by about 5%, the share of requests that were missing anyway",
+        "Read load rises to about 20 times normal until the cache refills",
+        "Nothing, because cache-aside falls back to the database safely",
+        "Writes start failing because the keys cannot be deleted",
+      ],
+      answer: 1,
+      why: "At 0.95 the database normally serves 5% of reads. With an empty cache it serves all of them, 20 times as many. The fallback works exactly as designed, which is the problem.",
+    },
+    {
+      q: "On a write, why delete the cache key instead of setting the new value?",
+      options: [
+        "Deleting is faster than setting in Redis",
+        "A set can be reordered against another writer's set and leave the older value cached",
+        "A delete frees memory that a set would not",
+        "Setting the value would reset the TTL",
+      ],
+      answer: 1,
+      why: "Two writers can commit in one order and reach the cache in the other. Deletes commute: any order ends with the key absent, and the next read loads the committed row.",
+    },
+    {
+      q: "A key read 3,000 times a second takes 300 ms to rebuild. It expires. With no protection, roughly how many rebuilds start?",
+      options: ["1", "About 30", "About 900", "3,000 every second, indefinitely"],
+      answer: 2,
+      why: "Every request arriving during the 300 ms rebuild window misses: 3,000 per second for 0.3 s is about 900 identical queries. Request coalescing reduces that to one per instance.",
+    },
+    {
+      q: "A crawler reads every product once a night. The hit ratio for real users drops for an hour afterwards. Which change addresses the cause?",
+      options: [
+        "Lower the TTL so crawler entries expire sooner",
+        "Switch eviction from LRU to LFU",
+        "Add jitter to the TTL",
+        "Move to write-through caching",
+      ],
+      answer: 1,
+      why: "Under LRU the crawler's one-off reads are the most recent entries and push out the popular ones. LFU keeps entries by frequency, so a single read does not displace a key read thousands of times.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) (Nishtala et al., NSDI 2013). Leases, regional pools and the thundering herd, from a system serving billions of requests a second.
+- [Caching challenges and strategies](https://aws.amazon.com/builders-library/caching-challenges-and-strategies/), Amazon Builders' Library. When Amazon teams add a cache and the failure modes they plan for.
+- [Optimal Probabilistic Cache Stampede Prevention](https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf) (Vattani, Chierichetti and Lowenstein, VLDB 2015). Early recomputation with a provable bound.
+- [Key eviction](https://redis.io/docs/latest/develop/reference/eviction/), Redis documentation. The policies behind `maxmemory-policy` and how the approximated LRU and LFU work.
+- [RFC 5861: HTTP Cache-Control Extensions for Stale Content](https://www.rfc-editor.org/rfc/rfc5861). The definition of `stale-while-revalidate` and `stale-if-error`.
