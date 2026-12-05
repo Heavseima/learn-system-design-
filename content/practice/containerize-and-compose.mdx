@@ -11,7 +11,7 @@ A small visit-counter service has been running on one developer's laptop with a 
 > - The database password is not in the image, the Compose file, or `docker inspect` output.
 > - Only the service's port is reachable from the host, and only from the host itself.
 
-You need Docker Engine with Compose v2 (Docker Desktop includes both). Start from an empty folder with these two files. In `package.json`:
+You need Docker Engine with the Compose plugin, `docker compose` (Docker Desktop includes both). Start from an empty folder with these two files. In `package.json`:
 
 ```json
 {
@@ -80,13 +80,13 @@ Note your decisions here as you work (base image, user, how the password travels
     { id: "multi-stage", text: "The Dockerfile has a separate stage that installs dependencies, and the final stage copies only node_modules and the application files from it" },
     { id: "layer-cache", text: "Editing server.js and rebuilding reuses the cached npm ci layer: package.json and the lock file are copied before the source" },
     { id: "non-root", text: "docker compose exec app id -u prints 1000, not 0" },
-    { id: "image-size", text: "docker image ls visits:dev reports under 300 MB" },
+    { id: "image-size", text: "docker image ls visits:dev reports under 300 MB in its DISK USAGE column" },
     { id: "healthy-up", text: "docker compose up --wait exits 0 and docker compose ps shows all three services as healthy" },
     { id: "start-order", text: "The app waits for Postgres and Redis through depends_on with condition: service_healthy, and the Postgres check cannot pass during its first-run initialisation" },
     { id: "data-survives", text: "After docker compose down and docker compose up --wait, the visits count continues from where it was instead of starting at 1" },
     { id: "no-baked-secrets", text: "The password reaches both containers as a file under /run/secrets, and neither docker history --no-trunc nor docker inspect shows it" },
     { id: "ports", text: "Only the app port is published, bound to 127.0.0.1; Postgres and Redis publish nothing" },
-    { id: "clean-stop", text: "docker compose stop app returns in well under the 10 second grace period, because the exec-form CMD delivers SIGTERM to node" },
+    { id: "clean-stop", text: "docker compose stop app returns well inside the 10 second grace period and docker compose ps -a shows the app as Exited (0), not Exited (137), because the exec-form CMD delivers SIGTERM to node" },
   ]}
 />
 
@@ -94,7 +94,7 @@ Note your decisions here as you work (base image, user, how the password travels
 
 <ModelAnswer>
 
-Written against Docker Compose v2 and the Compose Specification as documented on docs.docker.com in December 2026, with `node:26-alpine`, `postgres:18-alpine` and `redis:8-alpine`.
+Built and run in December 2026 with Docker Engine 29.9 and Docker Compose 5.7 (the `docker compose` plugin; the Compose Specification as documented on docs.docker.com), with `node:26-alpine`, `postgres:18-alpine` and `redis:8-alpine`.
 
 ### Keep the build context small
 
@@ -257,12 +257,18 @@ You should see the count rise:
 {"visits":2,"hits":2}
 ```
 
-Restart the stack and request again; `visits` reads 3, because Postgres kept its volume:
+Restart the stack and request again:
 
 ```bash
 docker compose down
 docker compose up --wait
 curl -s http://127.0.0.1:8080/
+```
+
+`visits` continues at 3 because Postgres kept its volume, while `hits` starts over because Redis had none:
+
+```text
+{"visits":3,"hits":1}
 ```
 
 Then the remaining checks:
@@ -274,9 +280,10 @@ docker image ls visits:dev
 docker history --no-trunc visits:dev
 docker compose exec app env
 time docker compose stop app
+docker compose ps -a app
 ```
 
-`ps` lists all three as `healthy`, `id -u` prints `1000`, the image is under the size limit, neither `history` nor `env` contains the password, and the stop returns in about a second. For the reasoning behind each line, see [writing good Dockerfiles](/learn/containers/writing-dockerfiles) and [local environments with Docker Compose](/learn/containers/docker-compose).
+`ps` lists all three as `healthy`, `id -u` prints `1000`, and the image is under the size limit: Docker 29's `docker image ls` prints a `DISK USAGE` column (about 270 MB here, most of it the `node:26-alpine` base at about 250 MB) and a much smaller compressed `CONTENT SIZE`. Neither `history` nor `env` contains the password. The container exits within about a second of the signal; the command itself may take a little longer on a busy machine, so the proof is the final `ps -a`, which shows `Exited (0)`. A shell-form `CMD` would show `Exited (137)` after the full 10 seconds. For the reasoning behind each line, see [writing good Dockerfiles](/learn/containers/writing-dockerfiles) and [local environments with Docker Compose](/learn/containers/docker-compose).
 
 ### Where reasonable engineers differ
 

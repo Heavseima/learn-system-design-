@@ -39,7 +39,7 @@ The header carries `"alg":"RS256"` and a `kid`, the id of the key that signed it
 3. **Lifetime.** `exp` must be in the future and `nbf`, if present, in the past, allowing for clock skew.
 4. **Audience.** `aud` must name this API. Without this check, a valid token issued for any other API at the same authorization server works here too.
 
-Spring Security, given an `issuer-uri`, does the first three for you. It discovers the JWKS location from the issuer's metadata endpoint on the first request that carries a token, caches the key set in memory for five minutes, checks `iss`, and checks `exp` and `nbf` with a 60-second clock skew. **It does not check `aud` unless you configure it.** That is the line to add on day one.
+Spring Security, given an `issuer-uri`, does the first three for you. It discovers the JWKS location from the issuer's metadata endpoint on the first request that carries a token, caches the key set in memory for five minutes, checks `iss`, and checks `exp` and `nbf` with a 60-second clock skew. In Spring Security 7 the default validators also reject a token whose `typ` header is present and is not `JWT` (Keycloak's access tokens carry `typ: JWT`; a provider that issues RFC 9068 `at+jwt` tokens needs the validator adjusted). **It does not check `aud` unless you configure it.** That is the line to add on day one.
 
 <SequenceDiagram
   title="A client calls the order service with a JWT"

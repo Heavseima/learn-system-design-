@@ -41,7 +41,7 @@ export function LabShell({ controls, children, notice, model }: { controls: Reac
 
 export function LabDrafting() {
   return (
-    <Notice kind="empty" title="This lab is still being built">
+    <Notice kind="empty" level={2} title="This lab is still being built">
       The simulator for this topic is on its way. The lesson it belongs to is ready to read.
     </Notice>
   );

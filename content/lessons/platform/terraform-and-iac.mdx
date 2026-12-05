@@ -4,7 +4,7 @@ The order service's network, database, registry and DNS records were created by 
 
 By the end you will have run the Terraform loop on your own machine with no cloud account: create resources, read a plan that replaces one, watch drift appear, and refactor into a module without recreating anything. Then you will see the same layout on AWS.
 
-Written against Terraform 1.17.3 and OpenTofu 1.13.11 (December 2026), the `kreuzwerker/docker` provider 4.7, `hashicorp/random` 3.9 and `hashicorp/aws` 6.75. Since 1.6 (August 2023) Terraform is under the Business Source License 1.1, which restricts using it in a competing commercial product; 1.5.7 was the last MPL 2.0 release. OpenTofu forked from it, stays MPL 2.0 under the Linux Foundation, and has been a CNCF sandbox project since April 2025. For this lesson they are interchangeable: swap `terraform` for `tofu`.
+Written against Terraform 1.17.3 and OpenTofu 1.13.11 (December 2026), the `kreuzwerker/docker` provider 4.7, `hashicorp/random` 3.9 and `hashicorp/aws` 6.75. Since 1.6 (October 2023; the change was announced that August) Terraform is under the Business Source License 1.1, which restricts using it in a competing commercial product; 1.5.7 was the last MPL 2.0 release. OpenTofu forked from it, stays MPL 2.0 under the Linux Foundation, and has been a CNCF sandbox project since April 2025. For this lesson they are interchangeable: swap `terraform` for `tofu`.
 
 ## Why infrastructure belongs in code
 
@@ -46,7 +46,7 @@ Read the last line first (`Plan: 1 to add, 0 to change, 1 to destroy.`), then ev
     { id: "prov", label: "Provider plugin", kind: "worker", col: 3, row: 2 },
     { id: "api", label: "Cloud or Docker API", kind: "external", col: 4, row: 2 },
     { id: "human", label: "Hand edit", kind: "client", col: 5, row: 2, note: "console, CLI" },
-    { id: "state", label: "Remote state", kind: "database", col: 2, row: 3, note: "locked, encrypted" },
+    { id: "state", label: "Remote state", kind: "database", col: 2, row: 4, note: "locked, encrypted" },
   ]}
   edges={[
     { from: "dev", to: "tf", label: "plan", both: true },
@@ -535,15 +535,15 @@ Most outages caused by Terraform are plans nobody read. Make the pipeline fail w
       why: "Terraform tracks resources by address, not by name in the cloud. The old address has no configuration, so it is destroyed; the new address has no state, so it is created. A moved block maps one to the other.",
     },
     {
-      q: "A plan for a change to an instance's tags shows its root volume type with # forces replacement. What happened?",
+      q: "A plan for a change to an instance's tags also shows its ami with # forces replacement. What happened?",
       options: [
-        "The volume type in the code differs from reality, possibly from a hand edit or a changed default, and the plan wants to reconcile it",
+        "The AMI in the code differs from the running instance's, perhaps because a data source now returns a newer image, and the plan wants to reconcile it",
         "Tags always force replacement",
         "Terraform's state is corrupted",
         "The provider is broken and the line can be ignored",
       ],
       answer: 0,
-      why: "The plan diffs the whole resource, not just the line you edited. Something else differs between code and the refreshed real object. Find out why with plan -refresh-only before applying anything.",
+      why: "The plan diffs the whole resource, not just the line you edited. Something else differs between the configuration and the refreshed real object. Find which side moved (a data source result, or a hand edit that plan -refresh-only would show) before applying anything.",
     },
     {
       q: "Your outputs.tf marks db_password as sensitive. A contractor with read access to the state bucket asks what they can see. What is the honest answer?",

@@ -214,6 +214,7 @@ export function AccountsOff() {
     <div className={styles.offNotice}>
       <Notice
         kind="info"
+        level={2}
         title="Accounts are not set up on this deployment"
         action={
           <ButtonLink href="/dashboard" variant="primary">

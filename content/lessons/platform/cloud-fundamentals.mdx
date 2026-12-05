@@ -38,9 +38,9 @@ Pick the highest-level option that runs your workload without workarounds. Every
 A **virtual network** is a private IP range, such as `10.0.0.0/16`, carved into **subnets**. What makes a subnet public or private is its **route table**, not a flag:
 
 - A **public subnet** routes `0.0.0.0/0` to an internet gateway, so its resources can have public addresses. Only the load balancer and the NAT gateway belong here.
-- A **private subnet** has no route in from the internet. Its default route points to a **NAT gateway** in a public subnet, which lets instances open connections outward (to a payment provider) while nothing outside can open one in.
+- A **private subnet** has no route in from the internet. Its default route points to a **NAT gateway** in a public subnet, which lets instances open connections outward (to a payment provider) while nothing outside can open one in. How NAT survives a zone failure differs by provider: a classic AWS NAT gateway is **zonal** (one zone's public subnet, so you run one per zone), while AWS's regional NAT gateway mode (November 2025), Azure's zone-redundant StandardV2 NAT Gateway (generally available January 2026) and Google's Cloud NAT, which is a regional, software-defined service, span the region's zones.
 
-On top of routing sit **security groups**, which are **stateful allow-lists**: you list what may connect in, everything else is dropped, and replies to allowed connections return automatically. The best rule names another group, not an address range: "5432 from the app's security group" survives pods moving. (AWS network ACLs are stateless and per subnet; most teams leave them at the default.)
+On top of routing sit **security groups**, which are **stateful allow-lists**: you list what may connect in, everything else is dropped, and replies to allowed connections return automatically. The best rule names another group, not an address range: "5432 from the app's security group" survives tasks and nodes being replaced. (AWS network ACLs are stateless and per subnet; most teams leave them at the default.)
 
 A **load balancer** in the public subnets terminates TLS and forwards to targets in private subnets. The database sits in private subnets of its own because a reachable Postgres port is found by internet-wide scanners within hours, after which every leaked credential and unpatched CVE is exploitable from anywhere. Private, it can only be attacked from inside your network. Managed services outside your VPC, such as the registry and object storage, are reached through **private endpoints**, so traffic stays on the provider's network instead of crossing the NAT gateway.
 
@@ -116,9 +116,9 @@ Storage comes in three kinds, and each cloud sells all three:
 Compute shows up on the estimate; these do not. No prices here, because they change and vary by region: check the pricing pages on the day you design.
 
 - **Data transfer.** Inbound is usually free; outbound to the internet is charged per GB, and on AWS so is traffic between zones, so a service querying a database in another zone pays on every query.
-- **NAT gateways.** Charged per hour and per GB processed, and one per zone is the resilient design. Image pulls through NAT instead of a private endpoint pay on every byte.
+- **NAT gateways.** Charged per hour and per GB processed, and with zonal AWS NAT gateways the resilient design is one per zone, each billing. Image pulls through NAT instead of a private endpoint pay on every byte.
 - **Idle load balancers and addresses.** A load balancer bills hourly with no traffic, and AWS charges for every public IPv4 address. Forgotten preview environments add up.
-- **Database standbys and storage.** A multi-zone database is roughly two, and provisioned storage bills whether used or not.
+- **Database standbys and storage.** A multi-zone database runs a second, standby instance you pay for but do not query, and provisioned storage bills whether used or not.
 
 [Cost as a design constraint](/learn/reliability/cost-engineering) turns this into a habit.
 
@@ -249,7 +249,7 @@ With an AWS account, open the VPC console, choose **Create VPC**, then **VPC and
 
 **Security group rules by CIDR instead of by group.** Symptom: `0.0.0.0/0` on port 5432 because "the app's IPs kept changing", or connection timeouts after a node replacement. Fix: allow the app's security group as the source.
 
-**One NAT gateway for all zones.** Symptom: when its zone fails, every private subnet loses outbound access; in normal times, cross-zone charges for NAT traffic. Fix: one NAT gateway per zone, each private subnet routing to its own.
+**One zonal NAT gateway for all zones.** Symptom: when its zone fails, every private subnet loses outbound access; in normal times, cross-zone charges for NAT traffic. Fix: one zonal NAT gateway per zone, each private subnet routing to its own, or a NAT service that spans zones (AWS regional mode, Azure StandardV2, Cloud NAT).
 
 **Long-lived access keys in the app.** Symptom: a key from 2023 still in use, found in a container image layer. Fix: a workload identity (task role, Pod Identity, managed identity), and an organisation policy that blocks creating user access keys.
 
@@ -266,7 +266,7 @@ A blocked security group looks like a timeout, not a refusal. `Connection refuse
 - [ ] Every production subnet, load balancer target group and database standby spans at least two zones.
 - [ ] Only load balancers and NAT gateways sit in public subnets; nothing else has a public IP.
 - [ ] The database's security group admits only the application's security group on 5432.
-- [ ] Each private subnet routes outbound traffic to a NAT gateway in its own zone.
+- [ ] Outbound NAT survives a zone failure: a zonal NAT gateway per zone that each private subnet routes to, or a NAT service that spans zones.
 - [ ] The registry and object storage are reached through private endpoints.
 - [ ] Workloads use roles or managed identities; no long-lived access keys exist for them.
 - [ ] Every policy names specific actions and resources, with no `*` on both.
@@ -277,7 +277,7 @@ A blocked security group looks like a timeout, not a refusal. `Connection refuse
 <Quiz
   questions={[
     {
-      q: "The order service runs in private subnets in three zones. All three subnets route 0.0.0.0/0 to one NAT gateway in zone A. Zone A has an outage. What happens?",
+      q: "The order service runs in private subnets in three zones. All three subnets route 0.0.0.0/0 to one zonal AWS NAT gateway in zone A. Zone A has an outage. What happens?",
       options: [
         "Nothing, because the NAT gateway is a managed, highly available service",
         "Calls to the payment provider fail from all three zones, while inbound requests still work",
@@ -285,7 +285,7 @@ A blocked security group looks like a timeout, not a refusal. `Connection refuse
         "Only the tasks in zone A lose outbound access",
       ],
       answer: 1,
-      why: "A NAT gateway is zonal, so every route through it fails with zone A. Inbound traffic arrives through the load balancer and is unaffected. One NAT gateway per zone, with each subnet routing to its own, contains the failure.",
+      why: "A zonal NAT gateway lives in one zone, so every route through it fails with zone A. Inbound traffic arrives through the load balancer and is unaffected. One NAT gateway per zone, with each subnet routing to its own, or a regional NAT gateway, contains the failure.",
     },
     {
       q: "A teammate cannot connect to the new Postgres from a pod. psql hangs for two minutes and then times out. What is the most likely cause?",

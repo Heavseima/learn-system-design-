@@ -93,7 +93,7 @@ export function Reader({ id, title, summary, crumbs, facts, outline, children, a
             </dl>
           </header>
           {children === null ? (
-            <Notice kind="empty" title="This sheet is still being drawn">
+            <Notice kind="empty" level={2} title="This sheet is still being drawn">
               The outline is fixed and the content is on its way. The lessons around it are ready to read.
             </Notice>
           ) : (

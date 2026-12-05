@@ -22,6 +22,17 @@ function Anchor({ href = "", ...rest }: ComponentProps<"a">) {
 const components: MDXComponents = {
   a: Anchor,
   pre: CodeBlock,
+  // GFM task lists render a bare checkbox; wrapping the item in a label gives it the item's text as its name.
+  li: ({ className, children, ...rest }) =>
+    className?.includes("task-list-item") ? (
+      <li className={className} {...rest}>
+        <label>{children}</label>
+      </li>
+    ) : (
+      <li className={className} {...rest}>
+        {children}
+      </li>
+    ),
   table: (props) => (
     <div className={table.wrap}>
       <table className={table.table} {...props} />

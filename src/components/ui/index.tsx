@@ -202,10 +202,24 @@ export function Figure({ title, number, caption, grid, children, className }: { 
 }
 
 /** Empty, error and info states. Say what is here, why, and the one next action. */
-export function Notice({ kind = "info", title, children, action }: { kind?: "info" | "empty" | "error"; title: string; children?: ReactNode; action?: ReactNode }) {
+export function Notice({
+  kind = "info",
+  title,
+  children,
+  action,
+  level = 3,
+}: {
+  kind?: "info" | "empty" | "error";
+  title: string;
+  children?: ReactNode;
+  action?: ReactNode;
+  /** Heading level of the title. Use 2 when the notice sits straight under the page's h1. */
+  level?: 2 | 3;
+}) {
+  const Title = level === 2 ? "h2" : "h3";
   return (
     <div className={cx(styles.notice, kind === "error" && styles.noticeError)} role={kind === "error" ? "alert" : undefined}>
-      <h3 className={styles.noticeTitle}>{title}</h3>
+      <Title className={styles.noticeTitle}>{title}</Title>
       {children && <div className={styles.noticeBody}>{children}</div>}
       {action && <div className={styles.noticeAction}>{action}</div>}
     </div>

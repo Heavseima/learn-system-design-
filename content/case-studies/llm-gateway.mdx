@@ -81,14 +81,14 @@ The numbers say this is not a throughput problem. The design is driven by concur
 
 ## Interface
 
-The data plane mirrors the most widely supported chat-completions shape. Uber's write-up on its GenAI Gateway describes the same choice: mirroring OpenAI's HTTP interface so teams can use existing clients and reach other vendors' models through it. The cost is a translation layer per provider, and provider-specific features need gateway extensions.
+The data plane mirrors the most widely supported chat-completions shape. Uber's 2024 write-up on its GenAI Gateway describes the same choice: mirroring OpenAI's HTTP interface so teams can use existing clients and reach other vendors' models through it. The cost is a translation layer per provider, and provider-specific features need gateway extensions.
 
 | Call | Key fields | Notes |
 | --- | --- | --- |
 | `POST /v1/chat/completions` | `model` names a route, e.g. `route:ticket-summary`; `stream`; `max_tokens` | `Authorization: Bearer gwk_...` tenant key; optional `Idempotency-Key` for non-streaming calls |
 | Response headers | `x-gw-route`, `x-gw-target`, `x-gw-request-id`, rate-limit state | Callers see which target served them |
 | `429` | `reason`: `tenant_tokens`, `tenant_requests`, `budget` | `Retry-After` from the limiter; never a provider's 429 passed through raw |
-| `503` | `reason`: `all_targets_unavailable` | Distinct from 429, so callers back off instead of slowing down |
+| `503` | `reason`: `all_targets_unavailable` | Distinct from 429, so callers can tell their own quota from a provider outage |
 | `GET /v1/usage` | tenant, route, time range, cursor | Paginated usage for the tenant's own key |
 | `PUT /admin/routes/{route}` | ordered targets, prompt variant per target, timeouts | Versioned; every change is audited |
 | `POST /admin/tenants/{id}/keys` | allowed routes, quotas | Key shown once; stored as a hash |
@@ -190,6 +190,8 @@ as a share of one minute's limit     = 140,000 / 300,000   = 47%
 debt repaid at 300,000/60 = 5,000 tokens/s -> about 28 s of throttling
 ```
 
+That minute breaks the 10% target, so the per-route reservation error is alerted on as soon as it shifts, not only re-learned overnight.
+
 Exact enforcement would mean reserving `max_tokens`, which, as the lesson's arithmetic shows, admits a fraction of what the tenant is entitled to. The gateway accepts bounded overshoot, measures it (estimate against actual per route), and re-learns the percentile daily. The upstream provider limit is protected separately by keeping the sum of tenant limits per model below the account limit with headroom.
 
 **Latency.** The script is one round trip, about 0.5 ms in the same zone, and reconcile is off the critical path. The alternative of local buckets per replica synced every few hundred milliseconds removes the round trip but lets a tenant overshoot by one sync interval times the number of replicas; the comparison table in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure) applies unchanged. At this scale the round trip is cheap enough to keep.
@@ -265,9 +267,9 @@ Order: provider capacity first, then batch separation, then leased limits, then 
 
 ## Further reading
 
-- [Navigating the LLM Landscape: Uber's Innovation with GenAI Gateway](https://www.uber.com/en-GB/blog/genai-gateway/), Uber Engineering, 2024. A published internal gateway: an interface that mirrors OpenAI's HTTP API, PII redaction before third-party calls and its costs, and how teams adopted it.
+- [Navigating the LLM Landscape: Uber's Innovation with GenAI Gateway](https://www.uber.com/blog/genai-gateway/), Uber Engineering, July 2024. A published internal gateway: an interface that mirrors OpenAI's HTTP API, PII redaction before third-party calls and its costs, and how teams adopted it.
 - [Scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/), Redis documentation. The atomicity guarantee the reservation script depends on, and how keys must be passed.
 - [Rate limits](https://developers.openai.com/api/docs/guides/rate-limits), OpenAI API documentation. How a provider counts requests and tokens against limits, which shapes the gateway's own accounting.
 - [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), Claude API documentation. Separate input and output token limits and cache-aware counting.
-- [Usage-based rate limiting](https://aigateway.envoyproxy.io/docs/capabilities/traffic/usage-based-ratelimiting), Envoy AI Gateway documentation. Token-based limits on a general-purpose proxy, if you would rather run than build.
+- [Usage-based rate limiting](https://theagentrouter.ai/docs/capabilities/traffic/usage-based-ratelimiting/), Agent Router (formerly Envoy AI Gateway) documentation, checked December 2026. Token-based limits on a general-purpose proxy, if you would rather run than build.
 - [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), Amazon Builders' Library. Retry budgets and why one retrying layer is enough.

@@ -169,9 +169,10 @@ export function Outline({ title, href, items, current }: { title: string; href: 
         Lessons in this track
       </button>
       <div id="track-outline" className={styles.outlineBody} data-open={open}>
-        <h2 className={styles.outlineTitle}>
+        {/* Not a heading: it sits before the page's h1, and the nav is already named by aria-label. */}
+        <p className={styles.outlineTitle}>
           <Link href={href}>{title}</Link>
-        </h2>
+        </p>
         <ol className={styles.outlineList}>
           {items.map((item) => (
             <li key={item.id}>
@@ -215,6 +216,20 @@ export function Toc({ target }: { target: string }) {
 export function CodeBlock(props: ComponentProps<"pre">) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
+
+  // A block that scrolls sideways has to be reachable by keyboard to be scrolled; one that fits stays out of the tab order.
+  useEffect(() => {
+    const pre = ref.current;
+    if (!pre) return;
+    const sync = () => {
+      if (pre.scrollWidth > pre.clientWidth + 1) pre.tabIndex = 0;
+      else pre.removeAttribute("tabindex");
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(pre);
+    return () => observer.disconnect();
+  }, []);
 
   async function copy() {
     try {

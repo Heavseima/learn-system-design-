@@ -1,6 +1,6 @@
 export const reviewed = "2026-12";
 
-The security team's quarterly report lands: the order service image has @@OLDTOTAL known vulnerabilities, it runs as root, the production deployment pulls `orders:latest`, and nobody can say which commit that tag was built from. Meanwhile a contractor's build log shows an npm token in `docker history`. You are asked to fix all of it before the next audit.
+The security team's quarterly report lands: the order service image has 985 known vulnerabilities, it runs as root, the production deployment pulls `orders:latest`, and nobody can say which commit that tag was built from. Meanwhile a contractor's build log shows an npm token in `docker history`. You are asked to fix all of it before the next audit.
 
 By the end you will have found a secret in an image layer and removed it properly with a BuildKit secret mount, run the order service with a hardened set of `docker run` flags, scanned an old and a current base image and compared real counts, and pushed to a local registry and pulled by digest. Written against Docker Engine 29.10 with Buildx 0.39 (outputs captured on Engine 29.9), Trivy 0.77.0, cosign 3.1 and the CNCF Distribution registry 3.1 (`registry:3`).
 
@@ -195,16 +195,20 @@ Then `docker rm -f hard`, and run it once more without `--tmpfs` to see the Tomc
 4. Scan an old base image (Temurin 21.0.1 on Ubuntu 22.04, from 2023) and two current ones, with Trivy from its official image:
 
 ```bash
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:21.0.1_12-jre-jammy
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --timeout 20m --scanners vuln eclipse-temurin:21.0.1_12-jre-jammy
 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:25-jre
 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:25-jre-alpine
 ```
 
-Each prints a table per target with a `Total:` line by severity. The counts on 6 December 2026 were:
+Each prints a table per target with a `Total:` line by severity. The old image has many layers of outdated packages to analyse, so its scan gets a longer `--timeout` than the 5-minute default, which it exceeded here with `context deadline exceeded`. The counts on 6 December 2026 were:
 
-@@SCANTABLE
+| Image | Total | Critical | High | Medium | Low |
+| --- | --- | --- | --- | --- | --- |
+| `eclipse-temurin:21.0.1_12-jre-jammy` (2023, Ubuntu 22.04) | 985 | 0 | 8 | 760 | 217 |
+| `eclipse-temurin:25-jre` (Ubuntu 26.04) | 119 | 0 | 0 | 114 | 5 |
+| `eclipse-temurin:25-jre-alpine` (Alpine 3.24) | 28 | 0 | 9 | 10 | 9 |
 
-Your numbers will differ by the day, because the database grows and the current tags are rebuilt; the gap is the point. Rebuilding on a current base removed almost all of it.
+Your numbers will differ by the day; the gap is the point. Rebuilding on a current base removed nearly nine findings in ten. Note the third row: the minimal Alpine image has a quarter of the findings of the Ubuntu one but, on this day, more high-severity ones. Fewer packages lowers the count and the attack surface; it does not guarantee a lower severity, which is why you scan the image you ship rather than choose a base once and trust it.
 
 5. Start a local registry, bound to loopback, with a volume for its storage:
 

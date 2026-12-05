@@ -42,9 +42,10 @@ Corpus (assumed)
   chunks  = 1,612M / 350 = about 4.6M (tickets are 99% of them)
 
 Vectors (assumed 1,024 dimensions, float32)
-  4.6M x 4 KB = 18.4 GB raw; with an assumed 1.5x graph-index overhead = about 28 GB
+  4.6M x 4,096 B = about 18.8 GB raw; with an assumed 1.5x graph-index overhead = about 28 GB
   chunk text  4.6M x 400 tokens x about 4 bytes = about 7.4 GB
-  full embedding run at an assumed $0.10 per million tokens: 1,612 x 0.10 = about $160
+  full embedding run, overlap included: 4.6M x 400 = about 1,840M tokens
+    at an assumed $0.10 per million tokens: 1,840 x 0.10 = about $184
 
 Traffic (assumed)
   1.5M conversations/month, 3 turns each -> 4.5M turns/month = 150,000/day
@@ -53,6 +54,7 @@ Traffic (assumed)
 Tokens per turn (assumed)
   rewrite call (small model)    800 in, 40 out
   answer call (large model)     instructions 700 + history 600 + 8 chunks x 400 + question 60
+                                (8 is the ceiling; the design sends at most six)
                                 = 4,560 in, about 4,600; 250 out
   rerank                        50 candidates x 400 = 20,000 tokens scored
 
@@ -101,7 +103,7 @@ CREATE TABLE documents (
   doc_id        uuid PRIMARY KEY,
   source        text NOT NULL,          -- help_centre | runbooks | tickets
   source_id     text NOT NULL,
-  source_version text NOT NULL,         -- etag or revision from the source system
+  source_version bigint NOT NULL,       -- revision number or updated-at epoch; must be orderable
   audiences     text[] NOT NULL,        -- e.g. {public} or {agent:all} or {agent:billing}
   authored_by   text NOT NULL,          -- staff | customer
   deleted_at    timestamptz,
@@ -118,11 +120,11 @@ CREATE TABLE chunks (
 );
 ```
 
-**Two physical indexes, not one.** The customer index contains only chunks whose audience is `public`. The agent index contains everything, with audience labels as filterable fields. A filter alone would work if every query path set it correctly forever; a separate index means a bug in the customer path can only reach public content. The cost is about 34,000 duplicated public chunks, which is nothing.
+**Two physical indexes, not one.** The customer index contains only chunks whose audience is `public`. The agent index contains everything, with audience labels as filterable fields. A filter alone would work if every query path set it correctly forever; a separate index means a bug in the customer path can only reach public content. The cost is about 17,000 duplicated public chunks (6M help-centre tokens at a 350-token stride), which is nothing.
 
 **Tickets never enter the customer index.** Past tickets contain other customers' names, order details and workarounds that support chose not to publish. The alternative, answering customers from tickets after redaction, fails the zero-leak target the first time redaction misses a name. Instead, ticket clusters that keep recurring become drafts for a human to publish as help articles.
 
-**Store choice.** The index needs BM25, approximate vector search and filtering in one query. Several search engines document all three (as of late 2026, OpenSearch and Elasticsearch among them), and Postgres with pgvector can do it too: pgvector 0.8 added iterative index scans so that a selective filter on an HNSW search still returns enough rows. At 4.6M chunks either works. This design uses a search engine, sharded by `doc_id` hash, because tickets will grow and its BM25 scoring is the standard implementation; a team that wants one database should start on pgvector and read [embeddings and vector search](/learn/ai-systems/vector-search) for the filtering trade-offs.
+**Store choice.** The index needs BM25, approximate vector search and filtering in one query. Several search engines document all three in one request (as of late 2026, OpenSearch through its `hybrid` query and Elasticsearch through retrievers that fuse a `knn` search with a lexical query, both accepting filters), and Postgres with pgvector can do it too: pgvector 0.8 added iterative index scans so that a selective filter on an HNSW search still returns enough rows. At 4.6M chunks either works. This design uses a search engine, sharded by `doc_id` hash, because tickets will grow and its BM25 scoring is the standard implementation; a team that wants one database should start on pgvector and read [embeddings and vector search](/learn/ai-systems/vector-search) for the filtering trade-offs.
 
 **Conversations** are rows keyed by `conversation_id`, holding turns, retrieved chunk ids, prompt version, model, token counts and outcome. That record is what an agent sees at handoff and what the evaluation pipeline samples.
 
@@ -265,11 +267,11 @@ A drop of two points on 600 questions is indistinguishable from noise, so compar
 
 **Provider outage.** The gateway's fallback route serves answers with its own evaluated prompt variant (see [model gateways](/learn/ai-systems/model-gateway)). If every route fails before the first token, the widget shows search results. If a stream dies midway, the client shows the answer as interrupted with a retry.
 
-**Embedding model deprecated.** The provider retires the model. Every chunk must be re-embedded; queries embedded with the new model cannot search the old vectors. Containment: the side-by-side index switch described above, budgeted in advance (about $160 at assumed prices, plus a day of indexing).
+**Embedding model deprecated.** The provider retires the model. Every chunk must be re-embedded; queries embedded with the new model cannot search the old vectors. Containment: the side-by-side index switch described above, budgeted in advance (about $184 at assumed prices, plus a day of indexing).
 
 ## Growing the system
 
-**At 10 times the traffic** (50 turns a second at peak) the answer call needs about 13.8M input tokens a minute, likely above a single provider account's limit. In order: shrink retrieved context with a better reranker and a stricter threshold; make the instruction prefix long and stable enough to benefit from provider prompt caching (as of late 2026 OpenAI's prompt caching guide gives a minimum of 1,024 tokens for its current models, so a 700-token prefix may gain nothing until conversation history is part of the stable prefix); add an exact-match answer cache for first-turn customer questions keyed by normalised text, locale, index version and prompt version; then split traffic across provider accounts or regions through the gateway. Semantic caching by embedding similarity is rejected for now, because "cancel my order" and "cancel my subscription" are close in embedding space and have different answers.
+**At 10 times the traffic** (50 turns a second at peak) the answer call needs about 13.8M input tokens a minute, likely above a single provider account's limit. In order: shrink retrieved context with a better reranker and a stricter threshold; make the instruction prefix long and stable enough to benefit from provider prompt caching (providers document a minimum cacheable prefix, which as of late 2026 ranges from about 512 to 4,096 tokens depending on provider and model, so a 700-token prefix may gain nothing until conversation history is part of the stable prefix; see [LLM cost and latency](/learn/ai-systems/llm-cost-and-latency)); add an exact-match answer cache for first-turn customer questions keyed by normalised text, locale, index version and prompt version; then split traffic across provider accounts or regions through the gateway. Semantic caching by embedding similarity is rejected for now, because "cancel my order" and "cancel my subscription" are close in embedding space and have different answers.
 
 **At 10 times the corpus** (46M chunks, mostly tickets) the vector index passes 280 GB. Shard it, quantise vectors (int8 or binary) and let the reranker recover the precision, and age out tickets older than two years or keep only their resolution summaries.
 

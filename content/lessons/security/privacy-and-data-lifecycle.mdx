@@ -33,10 +33,10 @@ You cannot delete, export or keep in-region what you cannot find. The data map l
     { id: "db", label: "Primary Postgres", kind: "database", col: 3, row: 2 },
     { id: "replica", label: "Read replica", kind: "database", col: 3, row: 1 },
     { id: "backups", label: "Nightly backups", kind: "storage", col: 4, row: 2, note: "kept 35 days" },
-    { id: "logs", label: "Log pipeline", kind: "storage", col: 1, row: 3 },
+    { id: "logs", label: "Log pipeline", kind: "storage", col: 2, row: 3 },
     { id: "bus", label: "Change events", kind: "queue", col: 3, row: 3 },
-    { id: "search", label: "Search index", kind: "database", col: 2, row: 4 },
-    { id: "dw", label: "Analytics warehouse", kind: "database", col: 3, row: 4 },
+    { id: "search", label: "Search index", kind: "database", col: 3, row: 4 },
+    { id: "dw", label: "Analytics warehouse", kind: "database", col: 4, row: 3 },
     { id: "vendor", label: "Email provider", kind: "external", col: 4, row: 4 },
   ]}
   edges={[
@@ -45,25 +45,25 @@ You cannot delete, export or keep in-region what you cannot find. The data map l
     { from: "api", to: "db", label: "SQL", both: true },
     { from: "db", to: "replica", label: "replicate", style: "async" },
     { from: "db", to: "backups", label: "snapshot", style: "async" },
-    { from: "api", to: "logs", label: "log events", via: "v", style: "async" },
+    { from: "api", to: "logs", label: "log events", style: "async" },
     { from: "db", to: "bus", label: "CDC", style: "async" },
     { from: "bus", to: "search", label: "index", style: "async" },
     { from: "bus", to: "dw", label: "load", style: "async" },
-    { from: "bus", to: "vendor", label: "sync contact", style: "async" },
+    { from: "dw", to: "vendor", label: "sync", style: "async" },
   ]}
   groups={[
     { label: "Third party", col: 4, row: 4, cols: 1, rows: 1 },
   ]}
   steps={[
-    { title: "Sign-up write", text: "One write to the primary fans out to a replica, a snapshot, a change stream and, from there, the search index, the warehouse and an email vendor. At least seven places now hold the email address.", path: ["user", "api", "db", "bus", "dw"] },
+    { title: "Sign-up write", text: "One write to the primary fans out to a replica, a snapshot, a change stream and, from there, the search index, the warehouse and, through the warehouse's contact sync, an email vendor. At least seven places now hold the email address.", path: ["user", "api", "db", "bus", "dw"] },
     { title: "Deletion request", text: "The service deletes the cache key, hard-deletes the row and writes a deletion event in the same transaction (an outbox). The replica follows through replication; the index consumes the event and removes the document.", path: ["user", "api", "cache", "api", "db", "bus", "search"] },
-    { title: "Derived stores", text: "The same event drives a delete in the warehouse and a call to the vendor's deletion API. Each consumer reports completion so the request can be closed and verified.", path: ["db", "bus", "dw", "bus", "vendor"] },
+    { title: "Derived stores", text: "The same event drives a delete in the warehouse, and the warehouse's contact sync calls the vendor's deletion API. Each consumer reports completion so the request can be closed and verified.", path: ["db", "bus", "dw", "vendor"] },
     { title: "What events miss", text: "Backups are immutable, so the row survives until the snapshot ages out. Logs should never have held the email; if they did, only their retention will remove it.", path: ["api", "db", "backups"] },
   ]}
   caption="The primary database is only one of at least seven homes for this data; deletion is only as complete as the slowest of them."
 />
 
-Build the map from the system, not from memory: list every database, bucket, topic, index and vendor, then for each one record the classes it holds, its retention and how deletion reaches it. GDPR Article 30 requires most controllers to keep records of processing; the data map is the engineering version of that record.
+Build the map from the system, not from memory: list every database, bucket, topic, index and vendor, then for each one record the classes it holds, its retention and how deletion reaches it. GDPR Article 30 requires controllers and processors to keep records of processing (with a narrow exemption for some organisations under 250 employees); the data map is the engineering version of that record.
 
 ## Deletion that actually deletes
 
@@ -140,7 +140,7 @@ This table orients you; it is not a compliance checklist and not legal advice. W
 | --- | --- | --- | --- |
 | GDPR | EU regulation (2016/679), law | Processing personal data of people in the EU, including by non-EU companies offering them services | Data map, lawful purpose per field, access, export and erasure within deadlines, transfer rules, 72-hour breach notification to the regulator where feasible (Article 33) |
 | CCPA as amended by CPRA | California state law with regulations from the California Privacy Protection Agency | For-profit businesses meeting size or data-volume thresholds, for California residents | Rights to know, delete and correct, opt out of sale or sharing, limit use of sensitive data; 45-day response clock |
-| HIPAA | US federal law; Privacy, Security and Breach Notification Rules | Covered entities (health plans, clearinghouses, most providers) and their business associates handling protected health information | Business associate agreements with every vendor touching PHI; access controls and audit; encryption is "addressable" today, and a 2025 proposed update to make it required was not final as of late 2026 |
+| HIPAA | US federal law; Privacy, Security and Breach Notification Rules | Covered entities (health plans, clearinghouses, most providers) and their business associates handling protected health information | Business associate agreements with every vendor touching PHI; access controls and audit; encryption is "addressable" today, and a January 2025 proposed rule to make it required was not final as of late 2026 |
 | PCI DSS | Industry security standard from the PCI Security Standards Council, enforced by contract through card brands and acquirers; v4.0.1 is current as of late 2026 | Anyone storing, processing or transmitting cardholder data | Card verification codes never stored after authorisation; stored card numbers unreadable; minimise scope by tokenising through the payment processor |
 | SOC 2 | An attestation report by an independent CPA firm against the AICPA's Trust Services Criteria; not a law | Service organisations whose customers ask for it | Evidence that controls run: access reviews, change management, logging, incident response. Type 1 assesses design at a point in time, Type 2 operation over a period |
 

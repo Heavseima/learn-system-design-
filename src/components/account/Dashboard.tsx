@@ -50,6 +50,7 @@ function Body({ account, sessionError }: { account: AccountState; sessionError?:
       {syncFailed && (
         <Notice
           kind="error"
+          level={2}
           title="Could not sync with your account"
           action={
             <Button size="sm" onClick={requestSync}>
@@ -61,7 +62,7 @@ function Body({ account, sessionError }: { account: AccountState; sessionError?:
         </Notice>
       )}
       {sessionError && (
-        <Notice kind="error" title="Could not check your sign-in">
+        <Notice kind="error" level={2} title="Could not check your sign-in">
           <p>Progress below is from this browser. Reload the page to try again.</p>
         </Notice>
       )}
@@ -94,6 +95,7 @@ function Empty() {
   return (
     <Notice
       kind="empty"
+      level={2}
       title="Nothing started yet"
       action={
         <ButtonLink href="/learn" variant="primary">
