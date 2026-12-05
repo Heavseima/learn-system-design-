@@ -23,7 +23,7 @@ curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.
 unzip orders.zip -d orders
 ```
 
-The lessons behind each part: [REST controllers](/learn/spring-core/rest-controllers), [validation and error handling](/learn/spring-core/validation-and-error-handling), [JPA and repositories](/learn/spring-data/jpa-and-repositories), [Flyway migrations](/learn/spring-data/database-migrations), [testing](/learn/spring-core/testing-spring-applications), [Actuator](/learn/spring-production/actuator-and-observability) and [packaging for containers](/learn/spring-production/packaging-and-containers).
+The lessons behind each part: [REST controllers](/learn/spring-core/rest-controllers), [validation and error handling](/learn/spring-core/validation-and-error-handling), [JPA and repositories](/learn/spring-data/jpa-and-repositories), [Flyway migrations](/learn/spring-data/database-migrations), [testing](/learn/spring-core/testing-spring-applications), [Actuator](/learn/spring-production/actuator-and-observability) and [packaging for containers](/learn/spring-production/packaging-and-containers). The ticket's cancel rule is deliberately stricter than those lessons, which refuse only `SHIPPED` and `CANCELLED` orders and so let a `PAID` order be cancelled; build to the ticket.
 
 A finished answer is the project, a `Dockerfile`, and the commands that show each rubric item passing.
 

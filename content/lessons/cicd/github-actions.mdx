@@ -22,7 +22,7 @@ Two consequences follow from "each job gets a fresh machine". Jobs run in parall
 
 ## A complete CI workflow for the order service
 
-The whole file is `.github/workflows/ci.yml`, shown in four blocks in the order you paste them. First, triggers, default permissions and concurrency:
+The whole file is `.github/workflows/ci.yml`, shown in five blocks in the order you paste them. First, triggers, default permissions and concurrency:
 
 ```yaml
 name: CI
@@ -86,13 +86,13 @@ Second, still inside the `build` job, keep the test reports and the jar:
 
 A step's default condition is `success()`, so without `if: ${{ !cancelled() }}` the reports would not upload in exactly the run where you need them: the one where a test failed. The jar is uploaded so the next job ships the bytes this job tested, instead of compiling again. Artifact names must be unique within a run.
 
-Third, the image job. It runs only on pushes (to `main`, or of a release tag such as `v1.0.0`), waits for `build`, and is the only job allowed to write packages:
+Third, the image job. It runs only on pushes to `main`, waits for `build`, and is one of two jobs allowed to write packages:
 
 ```yaml
   image:
     name: Build and push image
     needs: build
-    if: github.event_name == 'push'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -118,7 +118,6 @@ Third, the image job. It runs only on pushes (to `main`, or of a release tag suc
           tags: |
             type=sha
             type=ref,event=branch
-            type=semver,pattern={{version}}
 ```
 
 Fourth, the build and push, with layer caching:
@@ -143,7 +142,7 @@ Fourth, the build and push, with layer caching:
 Underneath the Docker steps:
 
 - **`login-action`** logs in to `ghcr.io` with the job's own `GITHUB_TOKEN`; the job-level `packages: write` is what lets that token push. No personal access token is stored anywhere.
-- **`metadata-action`** turns the event into tags: `type=sha` gives `sha-` plus the short commit hash, `type=ref,event=branch` gives `main` on a push to `main`, and `type=semver` gives `1.0.0` (and, by default, `latest`) on a push of the tag `v1.0.0`. It lowercases the image name and emits OCI labels such as the source repository and revision.
+- **`metadata-action`** turns the event into tags: `type=sha` gives `sha-` plus the short commit hash, and `type=ref,event=branch` gives `main` on a push to `main`. It lowercases the image name and emits OCI labels such as the source repository and revision.
 - **`context: .`** matters. By default `build-push-action` uses a Git context: BuildKit fetches the commit itself and ignores every file earlier steps created, including the jar you just downloaded. A path context builds from the workspace.
 - **`cache-from` and `cache-to: type=gha`** store BuildKit layer cache in the GitHub Actions cache service; `mode=max` also caches intermediate layers. It needs the Buildx builder that `setup-buildx-action` creates.
 - **The digest** (`sha256:...`) identifies exactly what was pushed. The job exports it as an output for later jobs, and the last step writes it to the run summary. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) explains why the digest, not the tag, is what you deploy.
@@ -160,6 +159,36 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 `USER 10001:10001` runs the JVM as a numeric non-root user and group, which Kubernetes `runAsNonRoot` can verify without looking up a name. [Writing good Dockerfiles](/learn/containers/writing-dockerfiles) covers the multi-stage alternative and when each fits.
+
+Fifth, the release job. A release tag such as `v1.0.0` must name the image `main` already built and tested, not a second build of the same commit: a rebuild gets a new digest (new labels at the very least), and that digest is not the one that was tested, scanned and signed. So a tag push builds nothing; it points the version tag at the existing digest:
+
+```yaml
+  release:
+    name: Tag the release image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Point the version at the digest main built
+        env:
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${REPOSITORY,,}"
+          docker buildx imagetools create --prefer-index=false \
+            --tag "${image}:${VERSION#v}" "${image}:sha-${GITHUB_SHA::7}"
+```
+
+`imagetools create` with one source and `--prefer-index=false` copies the manifest unchanged under the new tag, so `1.0.0` and `sha-` plus the commit resolve to one digest (we checked both a plain manifest and an index with an attestation against a local registry; without the flag a plain manifest is wrapped in a new index with a new digest). If `main` never built the tagged commit, the `sha-` tag does not exist and the job fails, which is the point: a release can only name an image that passed CI. The image name is lowercased by hand here because no `metadata-action` runs.
 
 <ArchDiagram
   title="One run of the CI workflow"
@@ -291,7 +320,7 @@ git push -u origin add-ci
 
 5. Merge the pull request. A new run starts for the push to `main`. This time `Build and push image` runs after `Build and test`, and its summary shows `Pushed ghcr.io/your-user/orders@sha256:` followed by the digest. The package appears under your profile's Packages tab, with tags `main` and `sha-` plus seven hex characters. Push another commit to `main` and the `setup-java` step now reports restoring the Maven cache.
 
-6. Cut the first release: `git switch main && git pull`, then `git tag -a v1.0.0 -m "Release 1.0.0"` and `git push origin v1.0.0`. The tag push runs the workflow again, and the package gains the tags `1.0.0` and `latest`. They point to a new digest, not the one `main` got, because the tag push built again and `metadata-action` wrote different labels. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) shows how to stamp the version and promote one digest instead.
+6. Cut the first release: `git switch main && git pull`, then `git tag -a v1.0.0 -m "Release 1.0.0"` and `git push origin v1.0.0`. The tag push runs `Build and test` and `Tag the release image`, and `Build and push image` is skipped. The package gains the tag `1.0.0`, and the package page shows it on the same digest as the `sha-` tag of that commit: nothing was rebuilt. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) shows how to stamp the version into the build and why promotion uses the digest.
 
 ## Common mistakes
 

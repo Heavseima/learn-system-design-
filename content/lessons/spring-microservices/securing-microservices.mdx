@@ -23,7 +23,8 @@ When Alice places an order, inventory receives a request from orders on Alice's 
     { from: "Orders", to: "Inventory", label: "GET /stock/BOOK-1, service JWT" },
     { from: "Inventory", to: "Orders", label: "200 available 10", kind: "reply" },
     { from: "Orders", to: "Gateway", label: "201 Created", kind: "reply" },
-    { note: "Later: the reporting job replays its own token at inventory." },
+    { from: "Gateway", to: "Browser", label: "201 Created", kind: "reply" },
+    { note: "Later: someone sends the reporting job's token to inventory through the gateway." },
     { from: "Gateway", to: "Inventory", label: "GET /stock, JWT aud reports", kind: "fail" },
     { from: "Inventory", to: "Gateway", label: "401 invalid_token: aud", kind: "reply" },
   ]}

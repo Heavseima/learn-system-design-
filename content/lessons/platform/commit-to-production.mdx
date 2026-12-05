@@ -205,7 +205,7 @@ The rest of the same container entry, continuing the file: the three probes from
 
 `maxUnavailable: 0` and `maxSurge: 1` mean the rollout adds one new pod, waits until its readiness probe passes, and only then removes an old one, so capacity never drops below four. A pod that never becomes ready stalls the rollout with the old pods still serving; [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize) walks through the arithmetic.
 
-The Service carries the label too, and names its port, because the ServiceMonitor selects Services, not pods, and refers to ports by name; the GitOps lesson's Service has neither, so this one replaces it. In `apps/orders/base/service.yaml`:
+The Service carries the label too, and names its port, because the ServiceMonitor selects Services, not pods, and refers to ports by name. In `apps/orders/base/service.yaml`:
 
 ```yaml
 apiVersion: v1

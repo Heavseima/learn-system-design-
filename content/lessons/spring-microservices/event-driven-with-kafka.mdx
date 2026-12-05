@@ -345,10 +345,10 @@ The imports are `org.springframework.kafka.annotation.RetryableTopic`, `BackOff`
   nodes={[
     { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
     { id: "orders", label: "Orders service", kind: "service", col: 2, row: 2, note: "key = order id" },
-    { id: "topic", label: "orders.order-placed", kind: "queue", col: 3, row: 2, note: "3 partitions" },
+    { id: "topic", label: "OrderPlaced topic", kind: "queue", col: 3, row: 2, note: "3 partitions" },
     { id: "inventory", label: "Inventory listener", kind: "worker", col: 4, row: 2, note: "group inventory" },
     { id: "retry", label: "Retry topics", kind: "queue", col: 4, row: 1, note: "1 s, 2 s, 4 s" },
-    { id: "dlt", label: "orders.order-placed-dlt", kind: "queue", col: 4, row: 3 },
+    { id: "dlt", label: "Dead-letter topic", kind: "queue", col: 4, row: 3, note: "suffix -dlt" },
     { id: "oncall", label: "On-call engineer", kind: "client", col: 5, row: 3 },
   ]}
   edges={[

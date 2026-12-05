@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Orders now calls inventory before it accepts an order, and the team's only test of that is a shared staging environment where both services run. The suite takes 40 minutes, fails one run in five for reasons nobody can reproduce, and every release of orders waits for a green run that also depends on whatever inventory deployed that morning. You have been asked to replace it with tests that let each service ship on its own.
 
-By the end you will have, for the order service, an integration test that runs against a real Postgres in Docker with inventory stubbed over HTTP, and a consumer-driven contract that inventory verifies in its own build; you will break the contract on purpose and read the failure. Written against Spring Boot 4.2, Java 25, Testcontainers 2.0, WireMock 3.13 through `wiremock-spring-boot` 4.4, and Pact JVM 4.7. It starts from [the order service](/learn/spring-core/rest-controllers).
+By the end you will have, for the order service, an integration test that runs against a real Postgres in Docker with inventory stubbed over HTTP, and a consumer-driven contract that inventory verifies in its own build; you will break the contract on purpose and read the failure. Written against Spring Boot 4.2, Java 25, Testcontainers 2.0, WireMock 3.13 through `wiremock-spring-boot` 4.4, and Pact JVM 4.7. It starts fresh from the in-memory [order service](/learn/spring-core/rest-controllers) of the REST lesson, as [the security lesson](/learn/spring-microservices/securing-microservices) does, with orders checking stock through `GET /stock/{sku}`, the read endpoint inventory has had since [service-to-service communication](/learn/spring-microservices/service-communication). A contract for that lesson's `POST /reservations` is written the same way.
 
 ## Why the shared end-to-end suite fails you
 
@@ -18,26 +18,24 @@ The alternative puts most of the confidence inside each service's own build:
 <ArchDiagram
   title="Which boundary each kind of test exercises"
   nodes={[
-    { id: "kafka", label: "Kafka container", kind: "queue", col: 1, row: 1 },
+    { id: "stub", label: "Stub: WireMock or Pact", kind: "external", col: 2, row: 1 },
     { id: "tests", label: "Test or user", kind: "client", col: 1, row: 2 },
     { id: "orders", label: "Orders", kind: "service", col: 2, row: 2 },
     { id: "pg", label: "Postgres container", kind: "database", col: 2, row: 3 },
-    { id: "stub", label: "WireMock stub", kind: "external", col: 3, row: 1, note: "inventory's API" },
-    { id: "pact", label: "Pact file", kind: "storage", col: 3, row: 3, note: "the contract" },
-    { id: "inventory", label: "Inventory", kind: "service", col: 4, row: 3 },
+    { id: "pact", label: "Pact file", kind: "storage", col: 4, row: 3, note: "the contract" },
+    { id: "inventory", label: "Inventory", kind: "service", col: 5, row: 2 },
   ]}
   edges={[
     { from: "tests", to: "orders", label: "HTTP", both: true },
     { from: "orders", to: "pg", label: "SQL", both: true },
-    { from: "orders", to: "kafka", label: "OrderPlaced", via: "v", style: "async" },
-    { from: "orders", to: "stub", label: "GET /stock", via: "v", both: true },
-    { from: "orders", to: "pact", label: "records", style: "async" },
+    { from: "orders", to: "stub", label: "GET /stock", both: true },
+    { from: "stub", to: "pact", label: "records", style: "async" },
     { from: "pact", to: "inventory", label: "verify" },
     { from: "orders", to: "inventory", label: "real call", both: true },
   ]}
   steps={[
-    { title: "Integration test", text: "Orders runs for real against Postgres and Kafka in containers. Inventory is a WireMock stub, so the test controls every answer, including the 0-in-stock case that is hard to set up in a shared environment.", path: ["tests", "orders", "pg", "orders", "stub", "orders", "kafka"] },
-    { title: "Contract, consumer side", text: "In the orders build, a Pact mock server plays inventory and records exactly what orders sent and needed back. The test writes that down as a pact file.", path: ["orders", "pact"] },
+    { title: "Integration test", text: "Orders runs for real against Postgres (and Kafka, where it uses one) in containers. Inventory is a WireMock stub, so the test controls every answer, including the 0-in-stock case that is hard to set up in a shared environment.", path: ["tests", "orders", "pg", "orders", "stub", "orders"] },
+    { title: "Contract, consumer side", text: "In the orders build, a Pact mock server plays inventory and records exactly what orders sent and needed back. The test writes that down as a pact file.", path: ["orders", "stub", "pact"] },
     { title: "Contract, provider side", text: "In the inventory build, Pact replays each recorded request against the real inventory controller and checks the response matches what orders relies on.", path: ["pact", "inventory"] },
     { title: "End-to-end smoke", text: "A handful of journeys against deployed services prove the wiring: DNS, credentials, configuration. Not business rules: those were proven earlier and faster.", path: ["tests", "orders", "inventory"] },
   ]}
@@ -315,7 +313,7 @@ A stub is a claim about another team's API, written by you. Nothing stops invent
 
 A contract is the set of requests a consumer makes and the parts of each response it relies on, written as data. In the consumer-driven style the **consumer writes it**, as a by-product of its own tests, and the **provider verifies it** in its build: a provider change that breaks a consumer fails the provider's build, before deploy.
 
-Two JVM tools do this. Spring Cloud Contract's maintenance passed to its original author in July 2026 as Stubborn Contract, and the Spring team removed it from future Spring Cloud release trains; as of December 2026, Spring Initializr offers the Stubborn modules only for Boot versions below 4.2. Pact JVM 4.7 ships a provider module for Spring Framework 7 and Boot 4, so this lesson uses Pact.
+Two JVM tools do this. Spring Cloud Contract passed to its original author, Marcin Grzejszczak, in July 2026 under the name Stubborn (stubborn.sh), and the Spring team removed it from future Spring Cloud release trains; as of December 2026, Spring Initializr offers the Stubborn modules only for Boot versions below 4.2. Pact JVM 4.7 ships a provider module for Spring Framework 7 and Boot 4, so this lesson uses Pact.
 
 The consumer test, in orders' `src/test/java/com/example/orders/InventoryClientPactTest.java`:
 

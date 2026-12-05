@@ -651,11 +651,11 @@ INFO  c.example.inventory.OrderPlacedConsumer : Duplicate message 20c31559-7763-
     {
       q: "Two orders instances run the relay at the same moment. Without SKIP LOCKED (plain FOR UPDATE), what do you expect?",
       options: [
-        "Both send every row, doubling messages",
         "The second relay blocks until the first commits, then finds the rows published and does nothing useful",
+        "Both send every row, doubling messages",
         "A deadlock error on every run",
       ],
-      answer: 1,
+      answer: 0,
       why: "FOR UPDATE waits for the first transaction's locks; after it commits, the rows no longer match published_at is null. SKIP LOCKED lets the second relay take other rows instead of waiting.",
     },
     {

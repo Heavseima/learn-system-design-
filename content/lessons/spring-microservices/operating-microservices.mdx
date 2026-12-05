@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service is moving to Kubernetes, and the first rehearsal went badly: every rolling update produced a burst of 502s at the load balancer, pods were killed in the middle of a 30-second CSV export, and when the database had a slow minute Kubernetes restarted every orders pod at once. None of that was a Kubernetes bug. The service did not yet tell the platform the truth about itself.
 
-By the end you will have orders exposing liveness and readiness probes, reading configuration from mounted files, shutting down without dropping an in-flight request (proved from real logs in Docker), emitting trace ids that follow a request into inventory, and a complete Deployment and Service for readers with a local cluster. Written against Spring Boot 4.2, Java 25 and Kubernetes 1.37. It starts from [the order service](/learn/spring-core/rest-controllers); [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) covers the platform side of the same ground.
+By the end you will have orders exposing liveness and readiness probes, reading configuration from mounted files, shutting down without dropping an in-flight request (proved from real logs in Docker), emitting trace ids that follow a request into inventory, and a complete Deployment and Service for readers with a local cluster. Written against Spring Boot 4.2, Java 25 and Kubernetes 1.37. It starts fresh from the in-memory [order service](/learn/spring-core/rest-controllers) of the REST lesson, so the probes and shutdown are all you change; the same settings apply unchanged to the orders and inventory services of the earlier lessons. [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) covers the platform side of the same ground.
 
 ## Probes from Actuator health groups
 
@@ -234,12 +234,14 @@ And the probes and hook, the last part of the same container entry:
               path: /actuator/health/liveness
               port: http
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: http
             periodSeconds: 5
+            timeoutSeconds: 3
             failureThreshold: 3
           lifecycle:
             preStop:
@@ -247,7 +249,7 @@ And the probes and hook, the last part of the same container entry:
                 seconds: 10
 ```
 
-`maxUnavailable: 0` means a new pod must be ready before an old one is removed. `terminationGracePeriodSeconds: 45` is raised from the default 30 on purpose: it must cover the 10-second sleep plus Boot's 30-second shutdown phase, with 5 seconds to spare. `readOnlyRootFilesystem` needs the `emptyDir` at `/tmp`, where Tomcat writes its work directory. The image's `USER 10001:10001` and the pod's `runAsUser` and `runAsGroup` agree, and `runAsNonRoot` makes the kubelet refuse to start the container if they ever stop agreeing.
+`maxUnavailable: 0` means a new pod must be ready before an old one is removed. `timeoutSeconds: 3` replaces the 1-second default, which a JVM in a garbage-collection pause or under CPU throttling can miss. `terminationGracePeriodSeconds: 45` is raised from the default 30 on purpose: it must cover the 10-second sleep plus Boot's 30-second shutdown phase, with 5 seconds to spare. `readOnlyRootFilesystem` needs the `emptyDir` at `/tmp`, where Tomcat writes its work directory. The image's `USER 10001:10001` and the pod's `runAsUser` and `runAsGroup` agree, and `runAsNonRoot` makes the kubelet refuse to start the container if they ever stop agreeing.
 
 The Service, in `k8s/service.yaml`. It selects pods by label and routes only to ready ones:
 
@@ -356,7 +358,7 @@ docker logs orders
 
 Lines trimmed of the date and the empty trace-id brackets; the export's lines carry its trace and span id. Repeat step 5 with `docker stop -t 5 orders`: Docker sends SIGKILL after 5 seconds, curl reports `(52) Empty reply from server`, the container's exit code is 137, and there is no "Graceful shutdown complete". That is what a too-short `terminationGracePeriodSeconds` does. Clean up with `docker rm -f orders`.
 
-7. With a local kind cluster (created in [How Kubernetes works](/learn/kubernetes/kubernetes-architecture)), load the image and apply the manifests:
+7. With a local kind cluster (created in [How Kubernetes works](/learn/kubernetes/kubernetes-architecture)), save the three manifests above as `k8s/config.yaml`, `k8s/deployment.yaml` (its three blocks in order) and `k8s/service.yaml`, then load the image and apply them:
 
 ```bash
 kind load docker-image orders:1.0.0
@@ -365,7 +367,7 @@ kubectl rollout status deployment/orders
 kubectl get pods -l app=orders
 ```
 
-`kubectl apply` prints one line per object (`configmap/orders-env created`, `deployment.apps/orders created`, `service/orders created`), and `rollout status` ends with `deployment "orders" successfully rolled out` once three pods are ready. Then run `kubectl rollout restart deployment/orders` while a loop of `curl` runs through `kubectl port-forward svc/orders 8080:80`, and watch pods replaced one at a time.
+`kubectl apply` prints one line per object (`configmap/orders-env created`, `configmap/orders-files created`, `deployment.apps/orders created`, `service/orders created`), and `rollout status` ends with `deployment "orders" successfully rolled out` once three pods are ready. Then run `kubectl rollout restart deployment/orders` while a loop of `curl` runs through `kubectl port-forward svc/orders 8080:80`, and watch pods replaced one at a time.
 
 ## Common mistakes
 
@@ -434,11 +436,11 @@ kubectl get pods -l app=orders
       q: "A pod has a 1 GiB memory limit and no JVM flags. Under load it throws OutOfMemoryError: Java heap space while the container uses about 400 MiB. Why?",
       options: [
         "The container limit is ignored by the JVM",
-        "The default maximum heap is 25% of the limit, about 256 MiB",
         "Kubernetes reserves half the limit for the kubelet",
         "Metaspace is counted as heap",
+        "The default maximum heap is 25% of the limit, about 256 MiB",
       ],
-      answer: 1,
+      answer: 3,
       why: "The JVM reads the cgroup limit and defaults MaxRAMPercentage to 25. Set it explicitly, around 70 to 75% for a typical service, and leave the rest for non-heap memory.",
     },
   ]}

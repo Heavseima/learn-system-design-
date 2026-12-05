@@ -179,7 +179,7 @@ class GatewayErrors {
   nodes={[
     { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2 },
     { id: "gw", label: "Spring Cloud Gateway", kind: "gateway", col: 2, row: 2, note: ":8090" },
-    { id: "limiter", label: "Bucket per client", kind: "cache", col: 2, row: 1, note: "5 per minute" },
+    { id: "limiter", label: "Bucket per client, 5/min", kind: "cache", col: 2, row: 1 },
     { id: "orders", label: "orders", kind: "service", col: 4, row: 2, note: ":8080" },
     { id: "inventory", label: "inventory", kind: "service", col: 4, row: 3, note: ":8081" },
   ]}
@@ -187,7 +187,7 @@ class GatewayErrors {
     { from: "client", to: "gw", label: "HTTPS", both: true },
     { from: "gw", to: "limiter", label: "token?", both: true },
     { from: "gw", to: "orders", label: "/orders/**", both: true },
-    { from: "gw", to: "inventory", label: "GET /stock/**", via: "v", both: true },
+    { from: "gw", to: "inventory", label: "GET /inventory/**", via: "v", both: true },
   ]}
   steps={[
     { title: "Routed request", text: "GET /inventory/stock/BOOK-1 matches the inventory route. StripPrefix turns it into /stock/BOOK-1 and the gateway forwards it, adding X-Forwarded headers.", path: ["client", "gw", "inventory", "gw", "client"] },
