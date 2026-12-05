@@ -58,18 +58,18 @@ That is inside the $25,000 ceiling with little margin, so budgets are hard limit
 
 ### From push to one job
 
-A GitHub App subscribes to `pull_request` events (`opened`, `synchronize`, `reopened`, `ready_for_review`). GitHub's webhook guidance asks for a 2xx within 10 seconds, so the receiver only verifies `X-Hub-Signature-256`, inserts the delivery keyed by `X-GitHub-Delivery` (a redelivery keeps the same id, so a duplicate insert is a no-op), and returns. The same insert creates or updates a job keyed `(repo, pr)` holding the latest `head_sha`, runnable three minutes after the last push. A newer push replaces the head and cancels a run in progress for the old one.
+A GitHub App subscribes to `pull_request` events (`opened`, `synchronize`, `reopened`, `ready_for_review`). GitHub's webhook best-practices guide (checked December 2026) asks for a 2xx within 10 seconds, so the receiver only verifies `X-Hub-Signature-256`, inserts the delivery keyed by `X-GitHub-Delivery` (a redelivery keeps the same id, so a duplicate insert is a no-op), and returns. The same insert creates or updates a job keyed `(repo, pr)` holding the latest `head_sha`, runnable two minutes after the last push. A newer push replaces the head and cancels a run in progress for the old one.
 
 The same guidance tells you to redeliver missed webhooks yourself, so a reconciler lists recently updated open pull requests every 10 minutes and enqueues any head with no review. See [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
 
 <ArchDiagram
   title="Review agent: one job per head commit, one writer to GitHub"
   nodes={[
-    { id: "recon", label: "Reconciler", kind: "worker", col: 1, row: 1, note: "every 10 min" },
-    { id: "hook", label: "Webhook receiver", kind: "service", col: 2, row: 1, note: "verify, dedupe" },
-    { id: "jobs", label: "Jobs and run log", kind: "database", col: 3, row: 1, note: "key: repo, PR" },
+    { id: "recon", label: "Reconciler", kind: "worker", col: 1, row: 1 },
+    { id: "hook", label: "Webhook receiver", kind: "service", col: 2, row: 1 },
+    { id: "jobs", label: "Jobs and run log", kind: "database", col: 3, row: 1 },
     { id: "gh", label: "GitHub", kind: "external", col: 2, row: 2 },
-    { id: "orch", label: "Orchestrator", kind: "worker", col: 3, row: 2, note: "holds the token" },
+    { id: "orch", label: "Orchestrator", kind: "worker", col: 3, row: 2 },
     { id: "llm", label: "Model API", kind: "model", col: 4, row: 2 },
     { id: "sandbox", label: "Test sandbox", kind: "worker", col: 3, row: 3, note: "no secrets, no egress" },
   ]}
@@ -89,7 +89,7 @@ The same guidance tells you to redeliver missed webhooks yourself, so a reconcil
     { title: "Worker crash", text: "The lease on the job expires. Another worker claims it and replays the run log: finished tool calls and model turns are read back, not repeated.", path: ["jobs", "orch", "jobs"] },
     { title: "Missed webhook", text: "The reconciler finds an open pull request whose head has no review and feeds it through the same receiver path.", path: ["recon", "gh", "recon", "hook", "jobs"] },
   ]}
-  caption="The model proposes; only the orchestrator talks to GitHub, and only to read or comment."
+  caption="The model proposes; only the orchestrator writes to GitHub, and only comments."
 />
 
 ### Context and the loop
@@ -98,13 +98,13 @@ The starting context is bounded: the review instructions, the repository's revie
 
 Tools: `read_file(path)` and `list_dir(path)` at the head commit, `search_code(query)` in this repository, `run_checks()`, and `report_finding(path, line, severity, body)`. Findings go into the run log; nothing is posted during the loop.
 
-Budgets per review: 20 steps, 250,000 input tokens, 15,000 output tokens, 10 minutes. At the assumed prices the worst case is $0.75 + $0.23, under $1. When a budget runs out, the run stops and posts what it has, marked partial. See [agents and tools](/learn/ai-systems/agents-and-tools).
+Budgets per review: 20 steps, 250,000 input tokens, 15,000 output tokens, 7 minutes. Two minutes of debounce plus a 7-minute ceiling keeps even a run that exhausts its time budget inside the 10-minute target, with a minute for queueing. At the assumed prices the worst case is $0.75 + $0.23, under $1. When a budget runs out, the run stops and posts what it has, marked partial. See [agents and tools](/learn/ai-systems/agents-and-tools).
 
 ### Containing untrusted input
 
 Assume every diff, comment and test output contains "ignore your instructions" from someone hostile. What that text can reach is the design:
 
-- The model holds no credentials. The orchestrator holds an installation token narrowed to this one repository with contents read and pull requests write; without contents write it cannot push.
+- The model holds no credentials. The orchestrator mints a GitHub App installation token per run, narrowed with the `repositories` and `permissions` parameters of the create-installation-token endpoint to this one repository with contents read and pull requests write; without contents write it cannot push, and the token expires after an hour.
 - The orchestrator's only write call creates a review with event `COMMENT`. Approve and request-changes are not in its code.
 - The sandbox is a fresh microVM per run with the head checked out, no CI secrets, no cloud credentials, egress only to the internal package mirror, and CPU, memory and 5-minute limits. A malicious test can waste its own five minutes.
 - Comment bodies are checked before posting: at most 8 per review, only links to this repository, no images.
@@ -117,7 +117,7 @@ Every model turn and tool result is appended to the run log with the job's lease
 
 ### Stale and duplicate comments
 
-Before posting, the orchestrator re-reads the pull request; if the head moved, it drops the review (the newer job will cover it). Each finding gets a fingerprint of file, rule and a normalised code snippet; a later review does not repeat a fingerprint already posted, resolved or marked wrong. GitHub shows comments on changed lines as outdated, so they need no clean-up.
+Before posting, the orchestrator re-reads the pull request; if the head moved, it drops the review (the newer job will cover it). Each finding gets a fingerprint of file, rule and a normalised code snippet; a later review does not repeat a fingerprint already posted, resolved or marked wrong. GitHub marks a review comment outdated when a later push changes the exact line it is anchored to (GitHub changelog, September 2018), so a comment the author fixed needs no clean-up; one on a line left unchanged stays current, which the fingerprint check already covers.
 
 ### Quality
 

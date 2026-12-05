@@ -1,0 +1,469 @@
+export const reviewed = "2026-12";
+
+The order service is moving to Kubernetes, and the first rehearsal went badly: every rolling update produced a burst of 502s at the load balancer, pods were killed in the middle of a 30-second CSV export, and when the database had a slow minute Kubernetes restarted every orders pod at once. None of that was a Kubernetes bug. The service did not yet tell the platform the truth about itself.
+
+By the end you will have orders exposing liveness and readiness probes, reading configuration from mounted files, shutting down without dropping an in-flight request (proved from real logs in Docker), emitting trace ids that follow a request into inventory, and a complete Deployment and Service for readers with a local cluster. Written against Spring Boot 4.2, Java 25 and Kubernetes 1.37. It starts from [the order service](/learn/spring-core/rest-controllers); [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) covers the platform side of the same ground.
+
+## Probes from Actuator health groups
+
+Kubernetes asks three different questions, and each probe must answer only its own.
+
+| Probe | Question it answers | What it should check | On failure |
+| --- | --- | --- | --- |
+| Startup | Has the process finished starting? | The same endpoint as liveness, with a generous budget | Container restarted once the budget is spent; other probes wait until it passes |
+| Liveness | Is this process broken beyond self-repair? | Only in-process state: is the application context running | Container restarted |
+| Readiness | Should this pod get traffic right now? | That the app has started and is not shutting down; optionally a dependency only this pod uses | Pod removed from Service endpoints, not restarted |
+
+Spring Boot maintains an `ApplicationAvailability` with a liveness state (`CORRECT` or `BROKEN`) and a readiness state (`ACCEPTING_TRAFFIC` or `REFUSING_TRAFFIC`), and exposes them as the `liveness` and `readiness` health groups at `/actuator/health/liveness` and `/actuator/health/readiness`. In Spring Boot 4.2, `management.endpoint.health.probes.enabled` defaults to `true`, so the groups exist even outside Kubernetes (the old `management.health.probes.enabled` is deprecated). Readiness flips to `ACCEPTING_TRAFFIC` only after the application has started, and back to `REFUSING_TRAFFIC` when shutdown begins.
+
+**What must not be in liveness: anything outside the process.** If liveness includes the database, a database blip fails liveness on every pod together, Kubernetes restarts all of them, and the restart storm arrives just as the database recovers. Spring Boot adds no other indicators to these groups by default; keep it that way for liveness. For readiness it is a judgement call: a shared database that every pod depends on does not belong there either, because taking every pod out of the Service turns a slow database into a total outage with no error messages.
+
+Add the endpoint you will run, so there is a slow request to interrupt later. In `ExportController.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Duration;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class ExportController {
+
+    private static final Logger log = LoggerFactory.getLogger(ExportController.class);
+
+    private final Duration exportTime;
+
+    ExportController(@Value("${orders.export-time:8s}") Duration exportTime) {
+        this.exportTime = exportTime;
+    }
+
+    @GetMapping("/orders/export")
+    String export() throws InterruptedException {
+        log.info("Export started, will take {}", exportTime);
+        Thread.sleep(exportTime);
+        log.info("Export finished");
+        return "exported\n";
+    }
+}
+```
+
+The service's configuration, in `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+spring.config.import=optional:configtree:/etc/orders/
+management.endpoint.health.probes.add-additional-paths=true
+management.endpoint.health.group.readiness.include=readinessState
+management.tracing.sampling.probability=1.0
+management.opentelemetry.tracing.export.otlp.endpoint=${OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
+```
+
+`add-additional-paths` also serves the groups as `/livez` and `/readyz` on the main server port. That matters when the management port is separate: a probe on the application port fails if the web server itself is wedged, which is what you want it to detect. The readiness group is written out explicitly so a reviewer sees what it contains; add an indicator there only after asking what happens when it fails on every pod at once.
+
+A slow start is what the **startup probe** is for. A service that needs 60 seconds to warm up would otherwise need a liveness `initialDelaySeconds` of 60 on every restart, or risk being killed while starting. With a startup probe of `failureThreshold: 30` and `periodSeconds: 5`, the pod has 150 seconds to start, and liveness checks begin only after it passes.
+
+## Graceful shutdown and the rolling update race
+
+Since Spring Boot 3.4, `server.shutdown` defaults to `graceful`, still true in 4.2: on SIGTERM the embedded server stops accepting new connections, waits for in-flight requests, then the context closes. The wait is bounded by `spring.lifecycle.timeout-per-shutdown-phase`, 30 seconds by default.
+
+That alone does not stop the 502s, because of what Kubernetes does in parallel when a pod is deleted:
+
+<SequenceDiagram
+  title="One pod replaced during a rolling update"
+  actors={["Deployment", "Kubelet", "Old pod", "Endpoints", "Proxy"]}
+  messages={[
+    { from: "Deployment", to: "Kubelet", label: "new pod starts" },
+    { from: "Kubelet", to: "Kubelet", label: "startup, then readiness passes" },
+    { from: "Deployment", to: "Old pod", label: "delete: Terminating" },
+    { from: "Old pod", to: "Endpoints", label: "removed from EndpointSlice", kind: "async" },
+    { from: "Kubelet", to: "Old pod", label: "run preStop: sleep 10 s" },
+    { from: "Endpoints", to: "Proxy", label: "rules updated, no new traffic", kind: "async" },
+    { note: "Without preStop, SIGTERM lands here, before the proxies have caught up." },
+    { from: "Kubelet", to: "Old pod", label: "SIGTERM" },
+    { from: "Old pod", to: "Old pod", label: "refuse new, finish in-flight" },
+    { from: "Old pod", to: "Kubelet", label: "process exits", kind: "reply" },
+    { note: "If still running at terminationGracePeriodSeconds: SIGKILL." },
+  ]}
+  caption="Endpoint removal and SIGTERM start at the same moment. The preStop sleep gives the proxies time to stop routing before the server stops accepting."
+/>
+
+Removing the pod from the Service's EndpointSlice and running its shutdown happen concurrently. kube-proxy on every node, and any ingress controller, learn about the removal a little later. If the JVM gets SIGTERM straight away, Tomcat refuses new connections while some proxies still send them there: those are your 502s. A `preStop` hook runs before SIGTERM, and the `sleep` action (stable since Kubernetes 1.34) needs no shell in the image. The grace period covers both: `terminationGracePeriodSeconds` must exceed the preStop sleep plus Boot's 30-second phase timeout, or the kubelet sends SIGKILL mid-request.
+
+Two details make the signal reach Java at all. The image's `ENTRYPOINT` must use exec form, `["java", ...]`, so the JVM is PID 1 and receives SIGTERM; with shell form, `/bin/sh` receives it and does not forward it. And nothing in the request path may hold a request longer than the grace period.
+
+## Configuration, resources and scaling
+
+Kubernetes gives configuration to a container two ways, and Spring Boot reads both. **Environment variables** from a ConfigMap (`envFrom`) map through relaxed binding: `MANAGEMENT_TRACING_SAMPLING_PROBABILITY` sets `management.tracing.sampling.probability`. **Mounted files** from a ConfigMap or Secret become a directory with one file per key; `spring.config.import=optional:configtree:/etc/orders/` turns each file name into a property name and its content into the value, so a file `orders.export-time` containing `12s` sets `orders.export-time`. Secrets are better mounted than put in environment variables: environment variables show up in crash dumps, `/proc` and the `env` endpoint if someone exposes it. Keep secrets out of the image and out of Git entirely; [Secrets, keys and encryption](/learn/security/secrets-and-encryption) covers where they should live.
+
+**Memory.** The JVM sizes its default maximum heap from the container's memory limit: 25% of it. In a container limited to 512 MiB, `java -XX:+PrintFlagsFinal` reported `MaxHeapSize = 134217728` (128 MiB); with `-XX:MaxRAMPercentage=75.0` it reported `402653184` (384 MiB). The rest of the limit holds metaspace, thread stacks, direct buffers and the code cache. Set the memory request equal to the limit, so the pod is never placed on a node that cannot hold it, and treat `OOMKilled` in `kubectl describe pod` as a sizing signal, not bad luck.
+
+**CPU.** A CPU limit is enforced by the kernel's CFS quota: a container limited to 1.5 CPUs that uses its quota early in a 100 ms period is throttled for the rest of it, which shows up as latency spikes during startup and garbage collection rather than as high CPU. The JVM also reads the limit: with `--cpus=1.5`, `java -XshowSettings:system` reported `Effective CPU Count: 2`, which sizes GC and common-pool threads. Many teams set a CPU request and no CPU limit for JVM services; if policy requires a limit, set it well above the request and watch `container_cpu_cfs_throttled_periods_total`.
+
+**Stateless instances.** Kubernetes replaces pods freely, so nothing a request needs may live only in one pod's memory: sessions, uploaded files and caches that must be consistent go to a shared store. Then a HorizontalPodAutoscaler can add replicas on CPU or a custom metric, and any replica can serve any request. [Stateless services](/learn/scaling/stateless-services) covers the design side.
+
+## Traces and logs that cross services
+
+With `spring-boot-starter-opentelemetry` on the classpath, Spring Boot 4 starts a trace for each incoming request, propagates it on outgoing calls made through the auto-configured `RestClient.Builder` (or `KafkaTemplate` with observation enabled), and exports spans over OTLP to the endpoint in `management.opentelemetry.tracing.export.otlp.endpoint` (the Boot 3 name, `management.otlp.tracing.endpoint`, is deprecated). The default sampling probability is 0.1; the configuration above samples everything, which suits a demo, not production traffic.
+
+The trace id also goes into every log line. A request into orders that called inventory produced these two lines, the second logged by the receiving side; it printed the `traceparent` header it was sent:
+
+```text
+INFO 1 --- [orders] [nio-8080-exec-1] [3d53537fe187ef22bb1b3001c7fb1959-d352e220c126783b] c.e.orders.EchoCheck : outer
+INFO 1 --- [orders] [nio-8080-exec-2] [3d53537fe187ef22bb1b3001c7fb1959-06950fe334f4828b] c.e.orders.EchoCheck : inner traceparent=00-3d53537fe187ef22bb1b3001c7fb1959-9f34df861b82df24-03
+```
+
+Same trace id, different span ids. In inventory, which has the same starter, that id appears in its logs too, so searching your log store for one trace id returns every line from every service that handled the request. A client created with `RestClient.create()` or `new RestTemplate()` bypasses the instrumentation and the trail stops there. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) covers the Actuator side in depth.
+
+The service's dashboard, in the order you look at it during an incident:
+
+- **Rate, errors and duration** per endpoint: `http.server.requests` count, 5xx ratio and p99.
+- **Saturation**: Tomcat busy threads against the maximum, connection-pool active and pending, CPU throttling.
+- **JVM**: heap after GC, GC pause time, and restarts with their reason (`OOMKilled`, liveness failure).
+- **Dependencies**: client-side latency and errors for inventory and the database, and consumer lag if the service reads from Kafka.
+- **Deploys** as annotations, so a step change lines up with the release that caused it.
+
+## The Deployment and Service
+
+The image, in a multi-stage `Dockerfile` ([Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers) refines it with layers):
+
+```dockerfile
+FROM eclipse-temurin:25-jdk AS build
+WORKDIR /src
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN ./mvnw -q dependency:go-offline
+COPY src/ src/
+RUN ./mvnw -q -DskipTests package
+
+FROM eclipse-temurin:25-jre
+WORKDIR /app
+COPY --from=build /src/target/orders-0.0.1-SNAPSHOT.jar app.jar
+USER 10001
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
+```
+
+The configuration, in `k8s/config.yaml`:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orders-env
+data:
+  MANAGEMENT_TRACING_SAMPLING_PROBABILITY: "0.1"
+  OTLP_TRACES_ENDPOINT: "http://otel-collector:4318/v1/traces"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orders-files
+data:
+  orders.export-time: "8s"
+```
+
+The Deployment, in `k8s/deployment.yaml`, first the pod-level settings:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  labels:
+    app: orders
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: config
+          configMap:
+            name: orders-files
+        - name: tmp
+          emptyDir: {}
+```
+
+Then the container, which continues the same file under `spec.template.spec`:
+
+```yaml
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: orders-env
+          volumeMounts:
+            - name: config
+              mountPath: /etc/orders
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 500m
+              memory: 768Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+```
+
+And the probes and hook, the last part of the same container entry:
+
+```yaml
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+```
+
+`maxUnavailable: 0` means a new pod must be ready before an old one is removed. `terminationGracePeriodSeconds: 45` covers the 10-second sleep plus Boot's 30-second shutdown phase with 5 seconds to spare. `readOnlyRootFilesystem` needs the `emptyDir` at `/tmp`, where Tomcat writes its work directory. The image's `USER 10001` and the pod's `runAsUser: 10001` agree, and `runAsNonRoot` makes the kubelet refuse to start the container if they ever stop agreeing.
+
+The Service, in `k8s/service.yaml`. It selects pods by label and routes only to ready ones:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  selector:
+    app: orders
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+```
+
+[Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services) explains each of these objects.
+
+<Callout kind="production">
+The most common probe outage looks like this: liveness points at `/actuator/health`, which includes the database. The database fails over for 40 seconds, every pod fails three liveness checks, every pod restarts together, and the service is down for minutes instead of slow for seconds. Point liveness at the liveness group and nothing else.
+</Callout>
+
+## Hands-on
+
+You need a JDK 25, Docker and `curl`. Start from the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). Steps 1 to 6 run in Docker; step 7 needs a local cluster. Allow 25 minutes.
+
+1. Add Actuator and OpenTelemetry to `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-opentelemetry</artifactId>
+</dependency>
+```
+
+2. Add `ExportController.java`, replace `application.properties` with the version above, and add the `Dockerfile`. Build the image:
+
+```bash
+docker build -t orders:1.0.0 .
+```
+
+3. Create a configuration directory with one file per property, and run the container with a 512 MiB limit. There is no OpenTelemetry collector here, so turn off metric export to keep the log readable:
+
+```bash
+mkdir -p config
+printf '12s' > config/orders.export-time
+docker run -d --name orders -p 8080:8080 --memory=512m -e MANAGEMENT_OTLP_METRICS_EXPORT_ENABLED=false -v "$PWD/config:/etc/orders:ro" orders:1.0.0
+```
+
+4. Hit the probes:
+
+```bash
+curl -i localhost:8080/livez
+curl -i localhost:8080/readyz
+curl localhost:8080/actuator/health
+```
+
+```text
+HTTP/1.1 200
+Content-Type: application/vnd.spring-boot.actuator.v3+json
+
+{"status":"UP"}
+HTTP/1.1 200
+Content-Type: application/vnd.spring-boot.actuator.v3+json
+
+{"status":"UP"}
+{"groups":["liveness","readiness"],"status":"UP"}
+```
+
+5. Start a slow export, and two seconds later stop the container the way the kubelet does, with SIGTERM and a 40-second grace period:
+
+```bash
+curl -i localhost:8080/orders/export &
+sleep 2
+docker stop -t 40 orders
+```
+
+The export completes with a 200 after the stop was issued:
+
+```text
+HTTP/1.1 200
+Content-Type: text/plain;charset=UTF-8
+Content-Length: 9
+
+exported
+```
+
+6. Read the log. The export took the 12 seconds from the mounted file, shutdown began two seconds in, and the server waited for the request before it stopped:
+
+```bash
+docker logs orders
+```
+
+```text
+18:33:16.068Z INFO 1 --- [orders] [           main] c.e.orders.OrdersApplication : Started OrdersApplication in 8.508 seconds
+18:33:18.881Z INFO 1 --- [orders] [nio-8080-exec-1] c.e.orders.ExportController : Export started, will take PT12S
+18:33:20.934Z INFO 1 --- [orders] [ionShutdownHook] o.s.boot.tomcat.GracefulShutdown : Commencing graceful shutdown. Waiting for active requests to complete
+18:33:30.882Z INFO 1 --- [orders] [nio-8080-exec-1] c.e.orders.ExportController : Export finished
+18:33:30.957Z INFO 1 --- [orders] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown : Graceful shutdown complete
+```
+
+Lines trimmed of the date and the empty trace-id column. Repeat step 5 with `docker stop -t 5 orders`: Docker sends SIGKILL after 5 seconds, curl reports `Empty reply from server`, and there is no "Graceful shutdown complete". That is what a too-short `terminationGracePeriodSeconds` does. Clean up with `docker rm -f orders`.
+
+7. With a local cluster (`kind` or `minikube`), load the image and apply the manifests:
+
+```bash
+kind load docker-image orders:1.0.0
+kubectl apply -f k8s/
+kubectl rollout status deployment/orders
+kubectl get pods -l app=orders
+```
+
+For minikube, use `minikube image load orders:1.0.0` instead of the `kind` line. `kubectl apply` prints one line per object (`configmap/orders-env created`, `deployment.apps/orders created`, `service/orders created`), and `rollout status` ends with `deployment "orders" successfully rolled out` once three pods are ready. Then run `kubectl rollout restart deployment/orders` while a loop of `curl` runs through `kubectl port-forward svc/orders 8080:80`, and watch pods replaced one at a time.
+
+## Common mistakes
+
+**Dependencies in liveness.** Symptom: every pod restarts together during a database failover; `kubectl describe pod` shows `Liveness probe failed: HTTP probe failed with statuscode: 503`. Fix: liveness on the liveness group only.
+
+**No startup probe on a slow starter.** Symptom: `CrashLoopBackOff` after a change that added 20 seconds of startup, with liveness failures in the events before the app ever logs `Started`. Fix: a startup probe with a budget well above the slowest start.
+
+**Shell-form entrypoint.** Symptom: every stop takes the full grace period and ends in SIGKILL, and the log never shows `Commencing graceful shutdown`. `/bin/sh` received SIGTERM and did not pass it on. Fix: exec form, `ENTRYPOINT ["java", ...]`.
+
+**No preStop delay.** Symptom: a handful of 502 or connection-refused errors at the ingress on every deploy, even with graceful shutdown on. Fix: `preStop` sleep of 5 to 10 seconds, and a grace period that covers it.
+
+**Heap at the JVM default.** Symptom: `OutOfMemoryError: Java heap space` in a pod whose memory graph sits at a quarter of its limit. Fix: `-XX:MaxRAMPercentage=75.0` or similar, and a limit sized from measured usage.
+
+**A tight CPU limit.** Symptom: p99 latency spikes with CPU usage well under the limit, and a rising throttled-periods counter. Fix: raise or remove the CPU limit, keep the request.
+
+## Checklist
+
+- [ ] Liveness checks only in-process state; no database, broker or downstream service.
+- [ ] Readiness flips off on shutdown, and contains no dependency shared by every pod.
+- [ ] A startup probe covers the slowest observed start with margin.
+- [ ] The image uses an exec-form entrypoint and runs as a non-root user.
+- [ ] `terminationGracePeriodSeconds` exceeds the preStop sleep plus `spring.lifecycle.timeout-per-shutdown-phase`.
+- [ ] Memory request equals limit, and the heap is set as a percentage of it.
+- [ ] Configuration arrives by environment or config tree, and secrets are mounted files, never baked into the image.
+- [ ] Trace ids appear in every log line, and outgoing calls use the instrumented client builders.
+- [ ] The dashboard shows rate, errors, duration, saturation, JVM health, dependencies and deploy markers.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Liveness points at /actuator/health, which includes the database indicator. Postgres fails over and is unreachable for 45 seconds. Liveness runs every 10 seconds with failureThreshold 3. What happens?",
+      options: [
+        "Pods are taken out of the Service until Postgres returns",
+        "Every orders pod is restarted at about the same time",
+        "Nothing, because liveness ignores 503 responses",
+        "Only the pod that first noticed the failure restarts",
+      ],
+      answer: 1,
+      why: "Liveness failure means restart, and every pod sees the same database. Three failures in 30 seconds restarts them all together, turning a slow minute into an outage. Removal from the Service is what readiness does.",
+    },
+    {
+      q: "A Deployment has terminationGracePeriodSeconds 30, a preStop sleep of 10 seconds, and Boot's default shutdown phase timeout. A 25-second request is in flight when the pod is deleted. What does the client see?",
+      options: [
+        "A normal response, because graceful shutdown waits up to 30 seconds",
+        "A 503 from Spring, because readiness is down",
+        "The connection dropped, because SIGKILL arrives 20 seconds after SIGTERM",
+        "A redirect to another pod",
+      ],
+      answer: 2,
+      why: "The grace period counts from deletion and includes the preStop sleep, so the JVM has only 20 seconds after SIGTERM. The fix is a grace period above sleep plus shutdown timeout, 45 seconds in this lesson.",
+    },
+    {
+      q: "Graceful shutdown is on and logs show every request completing, yet the ingress reports a few 502s on each deploy. What is the most likely cause?",
+      options: [
+        "The readiness probe period is too long",
+        "Proxies still route new connections to the pod after Tomcat has stopped accepting them",
+        "maxSurge is set to 1",
+        "The JVM heap is too small",
+      ],
+      answer: 1,
+      why: "Endpoint removal propagates to proxies while SIGTERM is delivered. A preStop sleep delays SIGTERM until routing has caught up. Readiness cannot help here: the pod was removed from the endpoints at deletion, and the problem is how long the removal takes to propagate.",
+    },
+    {
+      q: "A pod has a 1 GiB memory limit and no JVM flags. Under load it throws OutOfMemoryError: Java heap space while the container uses about 400 MiB. Why?",
+      options: [
+        "The container limit is ignored by the JVM",
+        "The default maximum heap is 25% of the limit, about 256 MiB",
+        "Kubernetes reserves half the limit for the kubelet",
+        "Metaspace is counted as heap",
+      ],
+      answer: 1,
+      why: "The JVM reads the cgroup limit and defaults MaxRAMPercentage to 25. Set it explicitly, around 70 to 75% for a typical service, and leave the rest for non-heap memory.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Kubernetes probes](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes), Spring Boot reference. The liveness and readiness groups, additional paths, and the warning about external checks.
+- [Graceful shutdown](https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html), Spring Boot reference. How each embedded server stops and the shutdown phase timeout.
+- [Configure liveness, readiness and startup probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/), Kubernetes documentation. Probe fields and their semantics.
+- [Container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/), Kubernetes documentation. preStop handlers, including sleep, and how they count against the grace period.
+- [Pod lifecycle: termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination), Kubernetes documentation. The exact order of endpoint removal, preStop, SIGTERM and SIGKILL.

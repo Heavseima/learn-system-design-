@@ -123,7 +123,7 @@ jobs:
 
 4. **Scan what you ship.** A software composition scan of the built image finds vulnerable packages in all three layers, including ones no manifest in your repository mentions. The hands-on runs Trivy against the order service image.
 
-Leaked credentials are the other half. GitHub secret scanning runs automatically and free on public repositories, across the full Git history, issues and pull requests; private organisation repositories need GitHub Secret Protection. Push protection goes further and rejects a push that contains a recognised secret before it lands; it is on by default for your own pushes to public repositories and must be enabled per repository or organisation otherwise. A secret that reached Git has to be rotated, because deleting the commit does not remove it from clones. [Secrets and encryption](/learn/security/secrets-and-encryption) covers storage and rotation.
+Leaked credentials are the other half. GitHub secret scanning runs free on public repositories across the full Git history; private organisation repositories need GitHub Secret Protection. Push protection rejects a push containing a recognised secret before it lands; enable it per repository or organisation. A secret that reached Git must be rotated, because deleting the commit does not remove it from clones. [Secrets and encryption](/learn/security/secrets-and-encryption) covers storage and rotation.
 
 ## SBOMs, provenance and signatures
 

@@ -241,8 +241,8 @@ spec:
       serviceAccountName: orders
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
+        runAsUser: 10001
+        runAsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -263,7 +263,7 @@ spec:
         emptyDir: {}
 ```
 
-Line by line: `runAsNonRoot` makes the kubelet refuse to start a container whose user is root, and `runAsUser: 1000` gives it a numeric user to check (an image whose `USER` is a name cannot be verified and is refused). `allowPrivilegeEscalation: false` sets the kernel's `no_new_privs`, so a setuid binary cannot raise privileges. Dropping `ALL` capabilities removes root-like powers such as changing file ownership; a Java service on port 8080 needs none. `RuntimeDefault` applies the container runtime's seccomp filter, which blocks rarely used system calls.
+Line by line: `runAsNonRoot` makes the kubelet refuse to start a container whose user is root, and `runAsUser: 10001` (the user the track's Dockerfile creates) gives it a numeric user to check (an image whose `USER` is a name cannot be verified and is refused). `allowPrivilegeEscalation: false` sets the kernel's `no_new_privs`, so a setuid binary cannot raise privileges. Dropping `ALL` capabilities removes root-like powers such as changing file ownership; a Java service on port 8080 needs none. `RuntimeDefault` applies the container runtime's seccomp filter, which blocks rarely used system calls.
 
 `readOnlyRootFilesystem` is not required by `restricted`, but it stops an attacker writing binaries into the image's filesystem. Spring Boot's embedded Tomcat needs a writable `java.io.tmpdir`, hence the `emptyDir` at `/tmp`. Without it the service fails at startup with:
 
@@ -300,16 +300,9 @@ Pod Security Admission covers pod-level escalation and nothing else. Rules such 
 
 ## Hands-on
 
-You need Docker, `kind` 0.33 (its default node image is Kubernetes 1.37.0), `kubectl` 1.37 and the `orders:1.0.0` image built in [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers). The steps take about 20 minutes. Save the YAML files from the sections above into one directory first.
+Start from the kind cluster (kind 0.33, Kubernetes 1.37.0) with the `orders:1.0.0` image loaded, from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture). The steps take about 20 minutes. Save the YAML files from the sections above into one directory first.
 
-1. Create a cluster and load the image into its node, since kind cannot pull from your local Docker:
-
-```bash
-kind create cluster --name security-lab
-kind load docker-image orders:1.0.0 --name security-lab
-```
-
-2. Create the namespace without any labels yet, then the identities and roles:
+1. Create the namespace without any labels yet, then the identities and roles:
 
 ```bash
 kubectl create namespace shop
@@ -317,12 +310,12 @@ kubectl apply -f ci-deployer-role.yaml -f ci-deployer-binding.yaml -f orders-rba
 kubectl patch serviceaccount default -n shop -p '{"automountServiceAccountToken": false}'
 ```
 
-3. Test each grant from the outside:
+2. Test each grant from the outside:
 
 ```bash
 kubectl auth can-i patch deployments -n shop --as=system:serviceaccount:shop:ci-deployer
 kubectl auth can-i delete services -n shop --as=system:serviceaccount:shop:ci-deployer
-kubectl auth can-i create pods/exec -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i create pods --subresource=exec -n shop --as=system:serviceaccount:shop:ci-deployer
 kubectl auth can-i get configmaps/orders-config -n shop --as=system:serviceaccount:shop:orders
 kubectl auth can-i get configmaps/payments-config -n shop --as=system:serviceaccount:shop:orders
 kubectl auth can-i patch deployments -n default --as=system:serviceaccount:shop:ci-deployer
@@ -330,13 +323,13 @@ kubectl auth can-i patch deployments -n default --as=system:serviceaccount:shop:
 
 You should see `yes`, `no`, `no`, `yes`, `no`, `no`: one verb on one object for the service, and nothing outside `shop` for the pipeline.
 
-4. Turn on `restricted` enforcement. This is the same labelling as `shop-namespace.yaml`, applied to the existing namespace:
+3. Turn on `restricted` enforcement. This is the same labelling as `shop-namespace.yaml`, applied to the existing namespace:
 
 ```bash
 kubectl label --overwrite namespace shop pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.37 pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/warn-version=v1.37
 ```
 
-5. Try a pod written the way most first manifests are. In `orders-pod.yaml`:
+4. Try a pod written the way most first manifests are. In `orders-pod.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -360,20 +353,20 @@ It is refused. The message has this documented shape, with one entry per violate
 Error from server (Forbidden): error when creating "orders-pod.yaml": pods "orders-debug" is forbidden: violates PodSecurity "restricted:v1.37": allowPrivilegeEscalation != false (container "orders" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "orders" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "orders" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "orders" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
 ```
 
-6. Fix it with the compliant template: apply `orders-deployment.yaml` and watch the pods start.
+5. Fix it with the compliant template: apply `orders-deployment.yaml` and watch the pods start.
 
 ```bash
 kubectl apply -f orders-deployment.yaml
 kubectl get pods -n shop -l app=orders
 ```
 
-Both pods reach `Running` with `READY 1/1`. Then confirm the service runs as user 1000:
+Both pods reach `Running` with `READY 1/1`. Then confirm the service runs as user 10001:
 
 ```bash
 kubectl exec -n shop deploy/orders -- id
 ```
 
-The output starts with `uid=1000`. If your image is distroless and has no `id` binary, skip this; [Debugging workloads in Kubernetes](/learn/kubernetes/debugging-kubernetes) shows how to look inside such a container. Delete the cluster with `kind delete cluster --name security-lab` when you are done.
+The output starts with `uid=10001(orders) gid=10001(orders)`. If your image is distroless and has no `id` binary, skip this; [Debugging workloads in Kubernetes](/learn/kubernetes/debugging-kubernetes) shows how to look inside such a container. When you are done, remove the namespace and everything in it with `kubectl delete namespace shop`, and keep the cluster.
 
 ## Common mistakes
 

@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service runs on Kubernetes with no probes and no resource settings. Last month the database failed over, which took about 20 seconds. Someone had since added a liveness probe that checks the database, so every order-service pod failed it, every pod was restarted at once, and a 20-second database blip became several minutes of total outage while JVMs warmed up. The week after, a node ran short of memory and the kernel killed the service mid-request with no warning in its logs.
 
-This lesson fixes both. By the end you will have the order service deployed with startup, liveness and readiness probes wired to Spring Boot Actuator, requests and limits sized for the JVM, a HorizontalPodAutoscaler, a PodDisruptionBudget, and a shutdown sequence that does not drop requests. Written against Kubernetes 1.37 and Spring Boot 4.2 on Java 25. The hands-on part needs a free local cluster (`kind` or `minikube`) and the `orders:1.0.0` image: the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), built with the `actuator` dependency added and packaged as in [Writing good Dockerfiles](/learn/containers/writing-dockerfiles).
+This lesson fixes both. By the end you will have the order service deployed with startup, liveness and readiness probes wired to Spring Boot Actuator, requests and limits sized for the JVM, a HorizontalPodAutoscaler, a PodDisruptionBudget, and a shutdown sequence that does not drop requests. Written against Kubernetes 1.37 and Spring Boot 4.2 on Java 25. The hands-on part uses the kind cluster and the `orders:1.0.0` image, with Actuator, from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture).
 
 ## Three probes, three questions
 
@@ -185,24 +185,24 @@ The order service's half of this is already there: Spring Boot's graceful shutdo
 
 ## Hands-on
 
-Start a `kind` cluster, load the image and install metrics-server (needed by the HPA; the patch lets it talk to kind's kubelets, whose certificates it cannot verify):
+Start from the kind cluster, the `orders:1.0.0` image and the `orders` Service from [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services). Install metrics-server, which the HPA needs (v0.9.1 is the current release as of December 2026; the patch lets it talk to kind's kubelets, whose certificates it cannot verify):
 
 ```bash
-kind create cluster --name health-lab
-kind load docker-image orders:1.0.0 --name health-lab
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
 kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
 ```
 
 On minikube, use `minikube addons enable metrics-server` instead. Nothing here was run on a live cluster while writing: manifests and commands are checked against the Kubernetes 1.37 documentation and API schema, and the Spring Boot behaviour (probe groups, the disk-space readiness check, the 128 MiB OOM kill) was run against the order service in Docker.
 
-1. Create `deployment.yaml`. The first block holds the container, its JVM setting and resources. The three `MANAGEMENT_` variables add Spring Boot's disk-space check, pointed at a 16 MiB scratch volume, to the readiness group, which gives you something to break from outside:
+1. Replace `orders-deployment.yaml` (the ConfigMap wiring from [ConfigMaps, Secrets and configuration](/learn/kubernetes/configuration-and-secrets) is left out for brevity). The first block holds the container, its JVM setting and resources. The three `MANAGEMENT_` variables add Spring Boot's disk-space check, pointed at a 16 MiB scratch volume, to the readiness group, which gives you something to break from outside:
 
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: orders
+  labels:
+    app: orders
 spec:
   replicas: 2
   selector:
@@ -217,6 +217,7 @@ spec:
       containers:
         - name: orders
           image: orders:1.0.0
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 8080
@@ -254,29 +255,14 @@ Then paste the probe block from the first section, and finish the container and 
             sizeLimit: 16Mi
 ```
 
-2. Create `service.yaml`:
-
-```yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: orders
-spec:
-  selector:
-    app: orders
-  ports:
-    - port: 80
-      targetPort: http
-```
-
-3. Apply both and wait for the rollout. `kubectl get pods -l app=orders` should show both pods `1/1` Running:
+2. Apply it and wait for the rollout. The existing `orders` Service already selects these pods. `kubectl get pods -l app=orders` should show both pods `1/1` Running:
 
 ```bash
-kubectl apply -f deployment.yaml -f service.yaml
+kubectl apply -f orders-deployment.yaml
 kubectl rollout status deployment/orders
 ```
 
-4. Break readiness on one pod by filling its scratch volume past the threshold, then watch it leave the Service:
+3. Break readiness on one pod by filling its scratch volume past the threshold, then watch it leave the Service:
 
 ```bash
 POD=$(kubectl get pods -l app=orders -o jsonpath='{.items[0].metadata.name}')
@@ -286,7 +272,7 @@ kubectl get pods -l app=orders --watch
 
 Within about 10 seconds that pod shows `0/1` with no restart. `kubectl get endpointslices -l kubernetes.io/service-name=orders -o yaml` lists its address with `ready: false`; traffic now goes to the other pod. Liveness is unaffected, so nothing restarts. Remove the file with `kubectl exec "$POD" -- rm /drain/fill` and it returns to `1/1`.
 
-5. Set a memory limit the JVM cannot live in, and watch the kill:
+4. Set a memory limit the JVM cannot live in, and watch the kill:
 
 ```bash
 kubectl set resources deployment orders --requests=memory=128Mi --limits=memory=128Mi
@@ -295,7 +281,7 @@ kubectl get pods -l app=orders --watch
 
 The new pod cycles through `OOMKilled` and `CrashLoopBackOff` while the old pods keep serving, because the rollout waits for readiness. Confirm with `kubectl get pod <new-pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason} {.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'`, which prints `OOMKilled 137`. Restore the limit with `kubectl rollout undo deployment/orders`.
 
-6. Apply `hpa.yaml` and `pdb.yaml`, then generate load from a second terminal and watch:
+5. Apply `hpa.yaml` and `pdb.yaml`, then generate load from a second terminal and watch:
 
 ```bash
 kubectl apply -f hpa.yaml -f pdb.yaml
@@ -303,7 +289,7 @@ kubectl run load --image=busybox:1.37 --restart=Never -- /bin/sh -c "while true;
 kubectl get hpa orders --watch
 ```
 
-The `TARGETS` column shows current CPU utilisation against 70%, and `REPLICAS` rises once the average passes it. If it stays below, start a second load pod with another name. Delete the load pods and watch replicas fall, one per minute, after the five-minute window. Finish with `kind delete cluster --name health-lab`.
+The `TARGETS` column shows current CPU utilisation against 70%, and `REPLICAS` rises once the average passes it. If it stays below, start a second load pod with another name. Delete the load pods (`kubectl delete pod load`) and watch replicas fall, one per minute, after the five-minute window. Then run `kubectl delete -f hpa.yaml -f pdb.yaml` and keep the cluster; metrics-server stays, so `kubectl top` works.
 
 ## Common mistakes
 

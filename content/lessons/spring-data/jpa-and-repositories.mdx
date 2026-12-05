@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service works, until it restarts. Every order lives in a `ConcurrentSkipListMap`, so a deploy deletes the morning's sales, and two instances behind a load balancer each see half the orders. The task: keep the HTTP contract exactly as it is and put the orders in Postgres.
 
-By the end you will have the service from [REST controllers](/learn/spring-core/rest-controllers) running against a real Postgres in Docker, with `Order` and its line items mapped as entities, a Spring Data repository in place of the in-memory one, and every SQL statement Hibernate sends visible in the log. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4, PostgreSQL JDBC driver 42.7), Java 25 and PostgreSQL 18.
+By the end you will have the order service, as the Spring core track left it, running against a real Postgres in Docker, with `Order` and its line items mapped as entities, a Spring Data repository in place of the in-memory one, and every SQL statement Hibernate sends visible in the log. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4, PostgreSQL JDBC driver 42.7), Java 25 and PostgreSQL 18.
 
 ## Three layers with three jobs
 
@@ -372,11 +372,13 @@ Set `spring.jpa.open-in-view=false` in every new service on day one. Turning it 
 
 ## Hands-on
 
-Start from the finished project of [REST controllers](/learn/spring-core/rest-controllers). You need Docker running.
+Start from the order service as the Spring core track leaves it: the [REST lesson](/learn/spring-core/rest-controllers)'s project with the changes from [configuration and profiles](/learn/spring-core/configuration-and-profiles) and [validation and error handling](/learn/spring-core/validation-and-error-handling) (this lesson uses that lesson's validation starter, `OrderNotFoundException`, `IllegalOrderStateException` and `ApiExceptionHandler`). You need Docker running.
 
 1. Add the two dependencies to `pom.xml`, start Postgres with the `docker run` command, and replace `application.properties`, all from the sections above.
 
-2. Replace `Order.java` (its four blocks in order), `OrderRepository.java` and `OrderService.java` (two blocks), and delete `InMemoryOrderRepository.java`. Leave `CreateOrderRequest.java`, `OrderResponse.java` and `OrderPage.java` exactly as they are.
+2. Replace `Order.java` (its four blocks in order), `OrderRepository.java` and `OrderService.java` (two blocks), and delete `InMemoryOrderRepository.java`. Leave `CreateOrderRequest.java`, `OrderResponse.java` and `OrderPage.java` exactly as they are. `DevDataLoader` from the configuration lesson still compiles, because `place` keeps its parameters.
+
+The tests from [testing Spring applications](/learn/spring-core/testing-spring-applications) were written against the in-memory repository: `OrderBuilder`, `OrderServiceTest` and `OrderControllerTest` no longer compile, so `./mvnw verify` fails while `./mvnw spring-boot:run` (which compiles no tests) works. Delete those three files for now; that lesson's Testcontainers section is how you test this version against Postgres.
 
 3. The service now returns records, so the controller gets simpler. It keeps every constraint from the validation lesson. Replace `OrderController.java`; the imports and the first two methods:
 

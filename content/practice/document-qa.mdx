@@ -79,7 +79,7 @@ At query time the service expands the asker into principals: their user id plus 
 
 Filtering after generation is not a fix at all: the model has already read the restricted text, and any sentence it writes can carry it, citation or not. The rule is that a chunk the asker cannot open never enters the prompt.
 
-The index is only as fresh as the last permission event. So before generation, the service checks the eight documents it is about to use against each source's permission API. That costs eight calls and about 150 ms (assumed), and turns "stale by up to 15 minutes" into "checked now" for the documents that matter.
+The index is only as fresh as the last permission event. So before generation, the service checks the eight documents it is about to use against each source's permission API. That costs eight calls and about 150 ms (assumed), and turns "stale by up to 15 minutes" into "checked now" for the documents that matter. It also covers a missed delete event, which the weekly reconciler alone would leave answerable for days: a "not found" from the source drops that chunk from the answer and queues the document's deletion.
 
 ### The request path
 
@@ -89,10 +89,10 @@ The index is only as fresh as the last permission event. So before generation, t
     { id: "sources", label: "Source systems", kind: "external", col: 1, row: 1 },
     { id: "conn", label: "Connectors", kind: "worker", col: 2, row: 1, note: "changes, ACLs, deletes" },
     { id: "pipe", label: "Parse, chunk, embed", kind: "worker", col: 3, row: 1 },
-    { id: "index", label: "Hybrid index", kind: "database", col: 3, row: 2, note: "BM25 + vectors + ACL" },
+    { id: "index", label: "Hybrid index", kind: "database", col: 3, row: 2 },
     { id: "user", label: "Employee", kind: "client", col: 1, row: 3 },
-    { id: "qa", label: "QA service", kind: "service", col: 2, row: 3, note: "expands principals" },
-    { id: "retr", label: "Retriever", kind: "service", col: 3, row: 3, note: "hybrid + fusion" },
+    { id: "qa", label: "QA service", kind: "service", col: 2, row: 3 },
+    { id: "retr", label: "Retriever", kind: "service", col: 3, row: 3 },
     { id: "rerank", label: "Reranker", kind: "model", col: 4, row: 3 },
     { id: "llm", label: "LLM", kind: "model", col: 2, row: 4, note: "no tools" },
     { id: "acl", label: "Source ACL API", kind: "external", col: 3, row: 4, note: "live check, top 8" },

@@ -283,7 +283,7 @@ A snapshot of a running database is crash-consistent at best: what you would hav
 
 This is the failure that surprises people. The node stops responding. The node controller marks it unreachable, and every pod on it carries a default toleration of 300 seconds for that condition, so for five minutes nothing moves. Then the pods are marked for deletion, but the kubelet that would confirm the deletion is dead, so they stay `Terminating`.
 
-For a StatefulSet, that is where it stops: the controller will not create a second `postgres-0` while the first one might still be running, because two Postgres processes writing to one disk would corrupt it. For a Deployment, the replacement pod is created but waits in `ContainerCreating` with a `Multi-Attach error` event, because the RWO disk is still attached to the dead node. Kubernetes force-detaches a volume after the pod's deletion has failed for 6 minutes on an unhealthy node, and the documentation warns this can corrupt data if the node was in fact still writing.
+For a StatefulSet, that is where it stops: the controller will not create a second `postgres-0` while the first one might still be running, because two Postgres processes writing to one disk would corrupt it. For a Deployment, the replacement pod is created but waits in `ContainerCreating` with a `FailedAttachVolume` warning saying the volume is already exclusively attached to another node and is waiting for it to detach, because the RWO disk is still attached to the dead node. Kubernetes force-detaches a volume after the pod's deletion has failed for 6 minutes on an unhealthy node, and the documentation warns this can corrupt data if the node was in fact still writing.
 
 The supported fast path, once you have confirmed the node is really powered off, is to taint it out of service:
 
@@ -295,12 +295,11 @@ The pods are force-deleted, the volumes detach immediately, and `postgres-0` sta
 
 ## Hands-on
 
-You need Docker, `kind` and `kubectl`. Nothing here was run on a live cluster while writing; commands and manifests are checked against the Kubernetes 1.37 documentation, and the Postgres container behaviour was run locally with the same image.
+Start from the kind cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture); everything here goes in the `default` namespace beside the order service. Nothing here was run on a live cluster while writing; commands and manifests are checked against the Kubernetes 1.37 documentation, and the Postgres container behaviour was run locally with the same image.
 
-1. Create a cluster and look at its default StorageClass:
+1. Look at the cluster's default StorageClass, which kind installs:
 
 ```bash
-kind create cluster --name storage-lab
 kubectl get storageclass standard -o jsonpath='{.provisioner} {.volumeBindingMode}{"\n"}'
 ```
 
@@ -358,7 +357,14 @@ kubectl exec postgres-0 -- psql -U postgres -d orders -c "select * from notes;"
 
 `kubectl logs postgres-0` on the new pod includes `Skipping initialization`: the image found an existing database on the claim.
 
-6. Delete the StatefulSet, confirm `data-postgres-0` is still there with `kubectl get pvc`, then remove everything with `kind delete cluster --name storage-lab`.
+6. Delete the StatefulSet with `kubectl delete statefulset postgres` and confirm with `kubectl get pvc` that `data-postgres-0` is still there. Then clean up what this lesson created, keeping the cluster for the next one:
+
+```bash
+kubectl delete pod writer
+kubectl delete service postgres
+kubectl delete pvc demo-data data-postgres-0
+kubectl delete secret postgres-credentials
+```
 
 ## Common mistakes
 
@@ -366,7 +372,7 @@ kubectl exec postgres-0 -- psql -U postgres -d orders -c "select * from notes;"
 
 **`Immediate` binding with zonal disks.** Symptom: the pod stays `Pending` and its events say `0/3 nodes are available: 3 node(s) had volume node affinity conflict`. The disk was created in a zone with no room for the pod. Fix: `volumeBindingMode: WaitForFirstConsumer`.
 
-**A Deployment with an RWO claim.** Symptom: every rollout hangs, with the new pod in `ContainerCreating` and a `Multi-Attach error for volume` event, because the default rolling update starts the new pod before the old one releases the disk on another node. Fix: a StatefulSet, or `strategy.type: Recreate` if one pod is all you want.
+**A Deployment with an RWO claim.** Symptom: every rollout hangs, with the new pod in `ContainerCreating` and a `FailedAttachVolume` event saying the volume is already used by the old pod and is waiting for detach, because the default rolling update starts the new pod before the old one releases the disk on another node. Fix: a StatefulSet, or `strategy.type: Recreate` if one pod is all you want.
 
 **The old Postgres mount path.** Symptom: `CrashLoopBackOff`, and the log starts `Error: in 18+, these Docker images are configured to store database data in a format which is compatible with "pg_ctlcluster"`. Fix: mount at `/var/lib/postgresql`.
 

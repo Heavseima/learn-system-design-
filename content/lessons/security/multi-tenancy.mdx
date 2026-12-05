@@ -95,12 +95,12 @@ That shard runs out of disk and CPU eight times sooner. The fixes are to give th
   title="Routing by tenant: pool, limits and a silo"
   nodes={[
     { id: "client", label: "Tenant client", kind: "client", col: 1, row: 2 },
-    { id: "gw", label: "Gateway and tenant router", kind: "gateway", col: 2, row: 2, note: "placement map" },
-    { id: "limits", label: "Per-tenant limits", kind: "cache", col: 2, row: 1, note: "token bucket each" },
+    { id: "gw", label: "Gateway, placement map", kind: "gateway", col: 2, row: 2 },
+    { id: "limits", label: "Per-tenant token buckets", kind: "cache", col: 2, row: 1 },
     { id: "pool", label: "Pooled service", kind: "service", col: 3, row: 2 },
     { id: "pooldb", label: "Shared Postgres", kind: "database", col: 4, row: 2, note: "RLS on tenant_id" },
-    { id: "silo", label: "Silo stack, tenant X", kind: "service", col: 3, row: 4 },
-    { id: "silodb", label: "Dedicated database", kind: "database", col: 4, row: 4 },
+    { id: "silo", label: "Silo stack, tenant X", kind: "service", col: 3, row: 3 },
+    { id: "silodb", label: "Dedicated database", kind: "database", col: 4, row: 3 },
   ]}
   edges={[
     { from: "client", to: "gw", label: "request", both: true },
@@ -172,12 +172,12 @@ The [multi-tenant data layer exercise](/practice/multi-tenant-database) asks you
     {
       q: "Your API reads the tenant from an X-Tenant-Id header set by the frontend, and every query filters on it. Is that sufficient isolation?",
       options: [
-        "Yes, every query is filtered by tenant",
         "No, the client controls the header, so any user can name any tenant; derive the tenant from the verified identity",
+        "Yes, every query is filtered by tenant",
         "Yes, as long as the header is sent over TLS",
         "No, the tenant should be in the query string instead",
       ],
-      answer: 1,
+      answer: 0,
       why: "Filtering is only as good as the value filtered on. A header, path or body value is attacker-controlled input; TLS protects it in transit but not from the user who sends it. The tenant must come from the session or token and be checked against memberships.",
     },
     {
@@ -193,7 +193,7 @@ The [multi-tenant data layer exercise](/practice/multi-tenant-database) asks you
     },
     {
       q: "You shard by tenant_id across 10 shards. One tenant holds 46% of all rows; the rest are spread evenly. Roughly how much more data does that tenant's shard hold than the others?",
-      options: ["About 1.5 times", "About 4.6 times", "About 9 times", "About 46 times"],
+      options: ["About 1.5 times", "About 4.6 times", "About 9.5 times", "About 46 times"],
       answer: 2,
       why: "Each shard gets 54% / 10 = 5.4% from the other tenants, so the big tenant's shard holds 46% + 5.4% = 51.4%, about 9.5 times 5.4%. More shards do not help; the tenant needs its own shard or a finer shard key.",
     },
@@ -202,10 +202,10 @@ The [multi-tenant data layer exercise](/practice/multi-tenant-database) asks you
       options: [
         "Move every tenant to a silo",
         "Add more workers to the shared queue",
-        "Give each tenant a logical queue with fair scheduling across tenants, plus an export quota per tier",
         "Raise the job timeout",
+        "Give each tenant a logical queue with fair scheduling across tenants, plus an export quota per tier",
       ],
-      answer: 2,
+      answer: 3,
       why: "Fair scheduling bounds how much one tenant's backlog delays others, and a quota caps the expensive operation. More workers only shortens the queue until the next bigger export; silos for free tenants cost far more than the problem.",
     },
   ]}

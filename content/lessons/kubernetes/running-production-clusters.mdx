@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service is one of thirteen services your company wants on Kubernetes by spring, and the tech lead asks you for a plan: which managed offering, how many clusters, who upgrades them and when, and how the finance team will know which team spends what. The first draft from a vendor deck says "managed Kubernetes handles operations for you". That sentence is the thing to take apart.
 
-This lesson gives you what a managed control plane does and does not include, the upgrade cycle you are signing up for, how nodes, tenants and cost are managed inside a cluster, and a production-readiness table to review a cluster against. The hands-on runs on a four-node `kind` cluster: you apply quotas and limits to a namespace, then drain a node and watch a PodDisruptionBudget hold it. Written against Kubernetes 1.37 (current in December 2026), `kubectl` 1.37 and `kind` 0.33. Provider facts were checked against their documentation in December 2026 and change often; prices are deliberately left out.
+This lesson gives you what a managed control plane does and does not include, the upgrade cycle you are signing up for, how nodes, tenants and cost are managed inside a cluster, and a production-readiness table to review a cluster against. The hands-on runs on the three-node `kind` cluster from earlier in the track: you apply quotas and limits to a namespace, then drain a node and watch a PodDisruptionBudget hold it. Written against Kubernetes 1.37 (current in December 2026), `kubectl` 1.37 and `kind` 0.33. Provider facts were checked against their documentation in December 2026 and change often; prices are deliberately left out.
 
 ## What managed means, and what it does not
 
@@ -15,7 +15,7 @@ You still own everything that runs on the cluster: node versions (unless you cho
 | Standard support per minor version | 14 months from EKS release | About 14 months | About 12 months; three GA minors supported |
 | Longer support | 12 months extended support, extra cost, on by default | About 10 months extended support (Extended channel) | One year Long Term Support, must be enabled |
 | At end of support | Control plane auto-upgraded; managed node groups are not | Control plane and nodes auto-upgraded | 60-day grace period, then platform-initiated upgrade |
-| Deprecated API protection | End-of-support upgrade runs regardless, with no advance notice of the exact time | Auto-upgrades pause on deprecated API use until end of extended support | Azure Advisor warns; platform-initiated upgrades skip the check |
+| Deprecated API protection | End-of-support upgrade runs regardless, with no advance notice of the exact time | Auto-upgrades pause on deprecated API use until end of standard support (extended, on the Extended channel) | Azure Advisor warns; platform-initiated upgrades skip the check |
 | Provider-managed nodes | EKS Auto Mode | Autopilot | AKS Automatic |
 
 Sources for each cell are the providers' version-support pages listed under Further reading. Two details deserve emphasis. AKS documents that its platform-initiated upgrades, starting June 2027, do not follow your maintenance window and can override a PodDisruptionBudget that blocks a drain. EKS documents that extended support costs more per cluster hour, so staying behind has a line item.
@@ -71,7 +71,7 @@ Node upgrades replace nodes rather than patch them. A **surge upgrade** adds a n
 
 A **node pool** is a group of identical nodes: one instance type, one OS image, one version, with labels and taints. Separate pools let you isolate workloads (a tainted pool for a noisy batch job), mix instance types, and upgrade in stages.
 
-Node autoscaling adds nodes when pods are `Pending` for lack of capacity and removes underused ones. The Kubernetes documentation describes the two autoscalers sponsored by SIG Autoscaling. **Cluster Autoscaler** resizes node groups you configure in advance, choosing the group that best fits the pending pods, and integrates with many providers. **Karpenter** provisions individual machines chosen from constraints in a `NodePool` (instance families, zones, capacity type), and also manages node lifecycle: it consolidates underused nodes, replaces nodes that drift from their configuration, and expires nodes after a maximum lifetime (720 hours by default in its v1.15 documentation). Both decide from pod **requests**, not real usage, so wrong requests produce wrong scaling.
+Node autoscaling adds nodes when pods are `Pending` for lack of capacity and removes underused ones. The Kubernetes documentation describes the two autoscalers sponsored by SIG Autoscaling. **Cluster Autoscaler** resizes node groups you configure in advance, choosing the group that best fits the pending pods, and integrates with many providers. **Karpenter** provisions individual machines chosen from constraints in a `NodePool` (instance families, zones, capacity type), and also manages node lifecycle: it consolidates underused nodes, replaces nodes that drift from their configuration, and expires nodes after a maximum lifetime (720 hours by default in its v1 API). Both decide from pod **requests**, not real usage, so wrong requests produce wrong scaling.
 
 **Spot or preemptible** capacity is unused cloud capacity sold cheaper and reclaimable at short notice (AWS documents a two-minute warning, which Karpenter turns into a cordon and drain). It suits stateless services with several replicas spread across zones and a PodDisruptionBudget, CI runners, and batch jobs that checkpoint. It does not suit singletons, stateful workloads with slow failover, or anything whose startup takes longer than the warning.
 
@@ -138,23 +138,11 @@ Every production cluster ends up running the same add-ons, and each is software 
 
 ## Hands-on
 
-You need Docker, `kind` 0.33, `kubectl` 1.37 and the `orders:1.0.0` image from [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), with Actuator. Allow 25 minutes.
+Start from the kind cluster (one control plane, two workers) with the `orders:1.0.0` image, which includes Actuator, from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture). Allow 25 minutes.
 
-1. Create a cluster with one control plane and three workers. In `kind-prod-lab.yaml`:
-
-```yaml
-kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-nodes:
-- role: control-plane
-- role: worker
-- role: worker
-- role: worker
-```
+1. Create a fresh tenant namespace. If `shop` is left over from [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security), delete it first with `kubectl delete namespace shop`, because its `restricted` labels would reject this lesson's pods before the quota is reached:
 
 ```bash
-kind create cluster --name prod-lab --config kind-prod-lab.yaml
-kind load docker-image orders:1.0.0 --name prod-lab
 kubectl create namespace shop
 ```
 
@@ -275,11 +263,11 @@ NAME     MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
 orders   3               N/A               0                     <age>
 ```
 
-5. Cordon and drain a worker that runs an order pod (`prod-lab-worker2` here; pick one from the `NODE` column):
+5. Cordon and drain a worker that runs an order pod (`kind-worker2` here; pick one from the `NODE` column):
 
 ```bash
-kubectl cordon prod-lab-worker2
-kubectl drain prod-lab-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=60s
+kubectl cordon kind-worker2
+kubectl drain kind-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=60s
 ```
 
 `cordon` marks the node unschedulable. `drain` skips the DaemonSet pods (kindnet and kube-proxy), then asks the Eviction API to remove each other pod. For the order pod, the API refuses, and `drain` retries every five seconds with lines of this shape until the timeout:
@@ -294,11 +282,11 @@ The budget holds: three replicas must be available and there are exactly three. 
 
 ```bash
 kubectl apply -f orders-ha.yaml
-kubectl drain prod-lab-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=120s
+kubectl drain kind-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=120s
 kubectl get pods -n shop -o wide
 ```
 
-The drain finishes with `node/prod-lab-worker2 drained`. The evicted pod was recreated on another worker and passed its readiness probe. Run `kubectl uncordon prod-lab-worker2`, then `kind delete cluster --name prod-lab`.
+The drain finishes with `node/kind-worker2 drained`. The evicted pods were recreated on the other worker and passed their readiness probe; with only two workers, all three now share one node. Run `kubectl uncordon kind-worker2`, then `kubectl delete namespace shop`. When you have finished the track, `kind delete cluster` removes the cluster.
 
 ## Common mistakes
 

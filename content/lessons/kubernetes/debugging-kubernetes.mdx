@@ -155,13 +155,11 @@ For the postmortem, capture before anything is deleted: `kubectl get pod <pod-na
 
 ## Hands-on
 
-You need Docker, `kind` 0.33, `kubectl` 1.37 and the `orders:1.0.0` image built in [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), with Spring Boot Actuator included so `/actuator/health/readiness` exists. Allow 30 minutes. For each manifest, apply it, use the method (desired, actual, events, logs, inside) to find the fault before reading the diagnosis, then fix it.
+Start from the kind cluster with the `orders:1.0.0` image, which includes Actuator, from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture). Allow 30 minutes. For each manifest, apply it, use the method (desired, actual, events, logs, inside) to find the fault before reading the diagnosis, then fix it.
 
-1. Create the cluster, load the image and make a namespace:
+1. Make a namespace for the broken manifests, so they stay apart from the order service:
 
 ```bash
-kind create cluster --name debug-lab
-kind load docker-image orders:1.0.0 --name debug-lab
 kubectl create namespace debug-lab
 ```
 
@@ -196,7 +194,7 @@ spec:
             memory: 512Gi
 ```
 
-**Diagnosis:** the pod stays `Pending`; `describe` shows a `FailedScheduling` event of the shape `0/1 nodes are available: 1 Insufficient memory`, because no node has 512 GiB to offer. The author meant `512Mi`. **Fix:** set both to `512Mi` and apply again.
+**Diagnosis:** the pod stays `Pending`; `describe` shows a `FailedScheduling` event of the shape `0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient memory`, because no worker has 512 GiB to offer. The author meant `512Mi`. **Fix:** set both to `512Mi` and apply again.
 
 3. Manifest B, in `orders-b.yaml`:
 
@@ -218,7 +216,7 @@ spec:
     spec:
       containers:
       - name: orders
-        image: orders:1.0.1
+        image: orders:2.0.0
         ports:
         - containerPort: 8080
         resources:
@@ -229,7 +227,7 @@ spec:
             memory: 512Mi
 ```
 
-**Diagnosis:** `ErrImagePull`, then `ImagePullBackOff`. The event says the kubelet failed to pull `orders:1.0.1`: there is no such tag on the node, so it tried Docker Hub and was refused. **Fix:** `image: orders:1.0.0`. Pin images by tag your pipeline actually pushed, or by digest.
+**Diagnosis:** `ErrImagePull`, then `ImagePullBackOff`. The event says the kubelet failed to pull `orders:2.0.0`: there is no such tag on the node, so it tried Docker Hub and was refused. **Fix:** `image: orders:1.0.0`. Pin images by tag your pipeline actually pushed, or by digest.
 
 4. Manifest C, in `orders-c.yaml`:
 
@@ -263,11 +261,7 @@ spec:
             memory: 512Mi
 ```
 
-**Diagnosis:** `CrashLoopBackOff`, last state `Terminated`, reason `Error`, exit code 1. `kubectl logs --previous` ends with:
-
-```text
-Caused by: org.springframework.util.PlaceholderResolutionException: Could not resolve placeholder 'PORT' in value "${PORT}"
-```
+**Diagnosis:** `CrashLoopBackOff`, last state `Terminated`, reason `Error`, exit code 1. `kubectl logs --previous` ends with Spring Boot's startup failure report about `server.port`: the value it received is the literal text `${PORT}`, which is neither a resolvable placeholder nor a number.
 
 Kubernetes expands `$(VAR)` in `env` values, not shell-style `${VAR}`, so Spring received the literal text and failed to resolve it. **Fix:** set `value: "8080"`, or remove the variable since 8080 is the default.
 
@@ -353,7 +347,7 @@ spec:
 
 **Diagnosis:** both pods are `Running` with `READY 0/1` and `RESTARTS 0`. `kubectl get endpointslices -n debug-lab -l kubernetes.io/service-name=orders-e` lists the pod IPs as not ready, and `describe pod` repeats `Readiness probe failed: HTTP probe failed with statuscode: 404`. Port-forward to a pod and `curl localhost:8080/actuator/health/readiness` returns `{"status":"UP"}`: the application is fine and the probe path is missing `/actuator`. **Fix:** `path: /actuator/health/readiness`; both pods turn `1/1` and the slice reports them ready.
 
-7. Clean up with `kind delete cluster --name debug-lab`.
+7. Clean up with `kubectl delete namespace debug-lab`, and keep the cluster for the last lesson.
 
 ## Common mistakes
 

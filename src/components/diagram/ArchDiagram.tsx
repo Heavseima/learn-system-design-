@@ -7,6 +7,7 @@ import styles from "./diagram.module.css";
 
 const HW = NODE_W / 2;
 const HH = NODE_H / 2;
+const NOTE_CHAR = 6.7;
 
 /** The outline of one node, centred on the origin. Line only, per the sheet. */
 function Shape({ kind }: { kind: NodeKind }) {
@@ -91,9 +92,13 @@ function NodeMark({ node, dim }: { node: DiagramNode; dim: boolean }) {
         ))}
       </text>
       {node.note && (
-        <text className={styles.nodeNote} textAnchor="middle" y={HH + 18}>
-          {node.note}
-        </text>
+        <>
+          {/* A paper backing so an edge leaving the bottom of the box does not run through the note. Mono at 11px is about 6.7px a character. */}
+          <rect className={styles.nodeNoteBg} x={-(node.note.length * NOTE_CHAR + 8) / 2} y={HH + 7} width={node.note.length * NOTE_CHAR + 8} height={15} />
+          <text className={styles.nodeNote} textAnchor="middle" y={HH + 18}>
+            {node.note}
+          </text>
+        </>
       )}
     </g>
   );

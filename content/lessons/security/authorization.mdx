@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 A support ticket arrives on a Friday: a customer opened `/invoices/48213`, changed the last digit, and was looking at another company's invoice. Every request in the log carried a valid session. The login system worked perfectly. The handler loaded the invoice by id and never asked whether it belonged to the caller.
 
-That bug is not exotic. Broken access control is A01 in the OWASP Top 10 for 2025, and OWASP reports that 100% of the applications in its dataset had some form of it. This lesson gives you the question every request must answer, the three models for answering it, where to put the checks so one missed line does not leak data, and how to prove with tests that it holds.
+That bug is not exotic. Broken access control is A01 in the OWASP Top 10 for 2025, and OWASP reports that 100% of the applications tested had some form of it. This lesson gives you the question every request must answer, the three models for answering it, where to put the checks so one missed line does not leak data, and how to prove with tests that it holds.
 
 ## The question every request must answer
 
@@ -61,7 +61,7 @@ One check in one place is necessary. It is not sufficient, because a new endpoin
     { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
     { id: "gw", label: "API gateway", kind: "gateway", col: 2, row: 2, note: "token, scope" },
     { id: "svc", label: "Invoice service", kind: "service", col: 3, row: 2 },
-    { id: "pdp", label: "Policy decision point", kind: "service", col: 3, row: 1, note: "default deny" },
+    { id: "pdp", label: "Policy decision point", kind: "service", col: 3, row: 1 },
     { id: "db", label: "Postgres", kind: "database", col: 4, row: 2, note: "row-level security" },
     { id: "audit", label: "Decision log", kind: "storage", col: 3, row: 3 },
   ]}
@@ -226,12 +226,12 @@ Generate the endpoint list from the router so a new route without a negative tes
     {
       q: "During a latency incident the policy engine times out on 2% of checks. An engineer suggests treating timeouts as allow until it recovers. What is the right call?",
       options: [
+        "Refuse: fail closed, and fix the engine's capacity and placement",
         "Agree for read endpoints only",
         "Agree, since 98% of checks still run",
-        "Refuse: fail closed, and fix the engine's capacity and placement",
         "Cache every decision for 24 hours instead",
       ],
-      answer: 2,
+      answer: 0,
       why: "Fail-open turns an availability incident into a data exposure for whatever those 2% of requests touched. Fail closed and treat the engine as a tier-one dependency. Long decision caches recreate the stale-permission problem.",
     },
   ]}

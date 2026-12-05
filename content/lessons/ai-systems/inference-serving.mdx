@@ -132,7 +132,7 @@ Requests to a model differ in cost by a factor of hundreds. A rate limit of 100 
     { id: "router", label: "Router and queue", kind: "queue", col: 3, row: 2, note: "deadline-aware" },
     { id: "a", label: "Model server A", kind: "model", col: 4, row: 1 },
     { id: "b", label: "Model server B", kind: "model", col: 4, row: 2 },
-    { id: "c", label: "Model server C", kind: "model", col: 4, row: 3, note: "starting" },
+    { id: "c", label: "Model server C", kind: "model", col: 4, row: 3, note: "routed once ready" },
     { id: "weights", label: "Weight cache", kind: "storage", col: 5, row: 3, note: "local NVMe" },
     { id: "scaler", label: "Autoscaler", kind: "worker", col: 3, row: 4 },
   ]}
@@ -141,7 +141,6 @@ Requests to a model differ in cost by a factor of hundreds. A rate limit of 100 
     { from: "gw", to: "router", label: "admit", both: true },
     { from: "router", to: "a", label: "least loaded", via: "v", both: true },
     { from: "router", to: "b", label: "route", both: true },
-    { from: "router", to: "c", label: "after ready", via: "v", both: true },
     { from: "router", to: "scaler", label: "queue depth", style: "async" },
     { from: "scaler", to: "c", label: "add replica" },
     { from: "c", to: "weights", label: "load" },

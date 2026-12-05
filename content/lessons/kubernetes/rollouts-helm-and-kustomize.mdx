@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service now runs in three environments: dev, staging and production. Each has a directory of YAML that started as a copy of the others and has drifted: production has four replicas and a memory fix that staging never got, and last Tuesday a release with a broken configuration went out by `kubectl apply` and took production down for twenty minutes, because nobody knew the rollout could have stopped itself.
 
-By the end of this lesson you will be able to predict exactly how many pods exist at each moment of a rolling update, watch a broken release stall while the old version keeps serving, roll it back, and manage two environments from one base with Kustomize, with Helm as the alternative and a reasoned choice between them. Written against Kubernetes 1.37, Kustomize 5.8 (built into `kubectl` as `kubectl kustomize` and `kubectl apply -k`) and Helm 4.3. The hands-on part needs a free local cluster (`kind` or `minikube`) and the `orders:1.0.0` image of the order service with Actuator, as used in [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
+By the end of this lesson you will be able to predict exactly how many pods exist at each moment of a rolling update, watch a broken release stall while the old version keeps serving, roll it back, and manage two environments from one base with Kustomize, with Helm as the alternative and a reasoned choice between them. Written against Kubernetes 1.37, Kustomize 5.8 (5.8.1 is built into `kubectl` 1.37 as `kubectl kustomize` and `kubectl apply -k`) and Helm 4.3. The hands-on part uses the kind cluster and the `orders:1.0.0` image, with Actuator, from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture).
 
 ## How a rolling update actually proceeds
 
@@ -222,7 +222,7 @@ helm history orders --namespace orders-dev
 helm rollback orders --namespace orders-dev
 ```
 
-`helm rollback` with no revision returns to the previous one. Helm 4, released in November 2025, changed defaults worth knowing as of 4.3: new installs use server-side apply (upgrades keep the method the release was installed with), `--atomic` is now `--rollback-on-failure` and `--force` is `--force-replace` (the old names still work with a deprecation warning), and bare `--wait` uses a status watcher. Charts with `apiVersion: v2` keep working. Helm 3 received its last security fixes in November 2026.
+`helm rollback` with no revision returns to the previous one. Helm 4, released in November 2025, changed defaults worth knowing as of 4.3: new installs use server-side apply (upgrades keep the method the release was installed with), `--atomic` is now `--rollback-on-failure` and `--force` is `--force-replace` (the old names still work with a deprecation warning), and bare `--wait` uses a status watcher. Charts with `apiVersion: v2` keep working. Helm 3 had its final feature release in September 2026 and, per the Helm blog, receives security fixes only until February 10, 2027.
 
 The caveats come from templating text rather than objects. Indentation is your job (`nindent 12` above must match the nesting exactly). Values are untyped until rendered, so a tag of `1.10` in values.yaml becomes the number 1.1 unless quoted. A chart that exposes every field through values becomes a second, worse Kubernetes API. And a typo produces valid-looking YAML that fails at apply time, so `helm template` and `helm lint` belong in CI.
 
@@ -245,14 +245,13 @@ Whichever you choose, render in CI. A pipeline step runs `kubectl kustomize over
 
 ## Hands-on
 
-You need Docker, `kind`, `kubectl` and the `orders:1.0.0` image. Nothing here was run on a live cluster while writing: manifests and commands were checked against the Kubernetes 1.37 documentation and API schema, and the Kustomize output was worked out from its documentation rather than rendered.
+Start from the kind cluster with `orders:1.0.0` loaded. This lesson works in two new namespaces, `orders-dev` and `orders-prod`, so it does not touch the order service in `default`. Nothing here was run on a live cluster while writing: manifests and commands were checked against the Kubernetes 1.37 documentation and API schema, and the Kustomize output was worked out from its documentation rather than rendered.
 
-1. Create a cluster and load the image twice, under two tags, so you have a "new version" to roll out:
+1. Tag the image a second time and load it, so you have a "new version" to roll out, then create the namespaces:
 
 ```bash
-kind create cluster --name rollout-lab
 docker tag orders:1.0.0 orders:1.0.1
-kind load docker-image orders:1.0.0 orders:1.0.1 --name rollout-lab
+kind load docker-image orders:1.0.1
 kubectl create namespace orders-dev
 kubectl create namespace orders-prod
 ```
@@ -355,7 +354,7 @@ kubectl -n orders-dev set env deployment/orders SERVER_PORT=9090
 kubectl -n orders-dev rollout status deployment/orders
 ```
 
-You see `Waiting for rollout to finish: 1 out of 2 new replicas have been updated...`, and after two minutes `error: deployment "orders" exceeded its progress deadline`. Meanwhile `kubectl -n orders-dev get pods` shows two Ready 1.0.1 pods still serving and one new pod at `0/1`.
+You see `Waiting for deployment "orders" rollout to finish: 1 out of 2 new replicas have been updated...`, and after two minutes `error: deployment "orders" exceeded its progress deadline`. Meanwhile `kubectl -n orders-dev get pods` shows two Ready 1.0.1 pods still serving and one new pod at `0/1`.
 
 9. Undo it, then apply prod:
 
@@ -366,7 +365,7 @@ kubectl apply -k overlays/prod
 kubectl -n orders-prod get deployment orders -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
 ```
 
-The last command prints `4 orders:1.0.1`. Remove everything with `kind delete cluster --name rollout-lab`.
+The last command prints `4 orders:1.0.1`. Remove both environments, and keep the cluster, with `kubectl delete namespace orders-dev orders-prod`.
 
 ## Common mistakes
 

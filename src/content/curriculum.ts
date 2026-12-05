@@ -141,7 +141,7 @@ export const tracks: Track[] = [
     summary:
       "LLM applications are distributed systems with a slow, costly, non-deterministic dependency. Design them like one.",
     lessons: [
-      { slug: "llm-app-architecture", title: "Anatomy of an LLM application", summary: "Lay out the request path of a production LLM feature and name what is different from a normal service.", minutes: 16, level: "core" },
+      { slug: "llm-app-architecture", title: "Anatomy of an LLM application", summary: "Lay out the request path of a production LLM feature and name what is different from a normal service.", minutes: 16, level: "core", labs: ["llm-cost"] },
       { slug: "model-gateway", title: "Model gateways, routing and fallbacks", summary: "Put one gateway in front of every model call for routing, quotas, fallbacks, logging and key isolation.", minutes: 16, level: "core" },
       { slug: "rag-pipelines", title: "Retrieval-augmented generation, end to end", summary: "Build ingestion, chunking, retrieval and reranking as a pipeline you can measure stage by stage.", minutes: 20, level: "core" },
       { slug: "vector-search", title: "Embeddings and vector search", summary: "Choose an index, a distance metric and a filtering strategy, and know when Postgres is enough.", minutes: 17, level: "core" },

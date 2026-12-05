@@ -1,6 +1,6 @@
 ## The brief
 
-You lead the platform team of a field-service SaaS: scheduling, work orders, invoices. Every customer lives in one Postgres cluster, in shared tables with a `tenant_id` column. It is 30 TB and growing, the largest customer's month-end reports slow everyone down, a restore for one customer means restoring everything, and last quarter a query that forgot its `tenant_id` filter showed one customer's work orders to another for 40 minutes. The CTO's ticket:
+You lead the platform team of a field-service SaaS: scheduling, work orders, invoices. Every customer lives in one Postgres cluster, in shared tables with a `tenant_id` column. It is 67 TB and growing, the largest customer's month-end reports slow everyone down, a restore for one customer means restoring everything, and last quarter a query that forgot its `tenant_id` filter showed one customer's work orders to another for 40 minutes. The CTO's ticket:
 
 > **A data layer that fits every customer we have and the ones we are about to sign.**
 >
@@ -48,11 +48,11 @@ Write your design below before you open the model answer. Bullet points are fine
 small:  38,000 * 0.2 GB = 7.6 TB
 mid:     1,900 * 10 GB  = 19 TB
 large:     100 * 400 GB = 40 TB
-total                   = about 67 TB, against 30 TB in today's single cluster
+total                   = about 67 TB, all of it in today's single cluster
 largest tenant: 4 TB now, 6 TB next year, 9 TB the year after
 ```
 
-Two thirds of the data sits in 100 tenants; 99.7% of tenants hold the other third. That split decides everything: one model cannot be right for both ends.
+Three fifths of the data sits in 100 tenants; the other 99.75% of tenants hold the remaining two fifths. That split decides everything: one model cannot be right for both ends.
 
 ### Isolation model per tier
 

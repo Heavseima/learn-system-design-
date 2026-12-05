@@ -8,9 +8,9 @@ The lesson starts from the order service in [Building REST APIs with Spring MVC]
 
 ## What the pool does for you
 
-Opening a Postgres connection is expensive: a TCP handshake, usually TLS, authentication, and a new backend process forked on the server, which then holds its own memory for as long as the connection lives. A service that opened one per request would spend more time connecting than querying, and a traffic spike would fork hundreds of processes on the database.
+Opening a Postgres connection costs a TCP handshake, usually TLS, authentication and a new backend process forked on the server. Opening one per request would spend more time connecting than querying, and a spike would fork hundreds of processes on the database.
 
-HikariCP, Spring Boot's default pool, opens connections up front and lends them out. `getConnection()` takes an idle connection from the pool, or waits up to `connection-timeout` for one to be returned. `close()` on the borrowed connection does not close anything: it resets the connection's state and puts it back. In a Spring service you never call either; the transaction manager borrows a connection when a `@Transactional` method starts and returns it when the transaction ends. A connection's time out of the pool is therefore the length of your transaction, and that is the number to keep small.
+HikariCP, Spring Boot's default pool, opens connections up front and lends them out. `getConnection()` takes an idle one or waits up to `connection-timeout`; `close()` resets it and puts it back. In a Spring service the transaction manager does both, at the start and end of each `@Transactional` method, so a connection's time out of the pool is the length of your transaction. Keep that small.
 
 <ArchDiagram
   title="Request threads, the pool and the database"
@@ -58,7 +58,7 @@ spring.datasource.hikari.leak-detection-threshold=5000
 
 ## Sizing: why a bigger pool is usually worse
 
-A connection is a Postgres backend process. More of them than the server has cores to run means they take turns: queries queue on CPU and disk inside Postgres instead of in your pool, each one runs slower, and lock contention rises. The HikariCP wiki page "About Pool Sizing" quotes the PostgreSQL project's starting formula, `connections = (core_count * 2) + effective_spindle_count`, which for a 4-core database on SSD suggests about 10 for the whole database, not per instance. Treat it as a starting point and measure.
+A connection is a Postgres backend process. More of them than the server has cores means they take turns: queries queue inside Postgres instead of in your pool, each runs slower, and lock contention rises. The HikariCP wiki page "About Pool Sizing" quotes the PostgreSQL project's starting formula, `connections = (core_count * 2) + effective_spindle_count`, which for a 4-core database on SSD suggests about 10 for the whole database, not per instance. Treat it as a starting point and measure.
 
 The constraint you cannot negotiate is the database's `max_connections`, shared by every instance of every service. Worked arithmetic, as an illustration with Postgres 19's defaults (`max_connections` 100, of which `superuser_reserved_connections` keeps 3):
 
@@ -71,9 +71,9 @@ usable connections            = 100 - 3                 = 97
                               = 120 client connections, 40 on Postgres
 ```
 
-Autoscaling is what trips this: the scaler adds instances during a spike, each brings ten connections, and the new ones cannot connect at the moment you need them. Either cap the instance count at what the database allows or put a pooler such as PgBouncer in front. In transaction mode a server connection is shared between transactions, so session state (`SET`, advisory locks, and prepared statements on PgBouncer versions without protocol-level support) does not survive between them.
+Autoscaling trips this: each instance added during a spike brings ten connections, and the new ones cannot connect when you need them. Cap the instance count, or put a pooler such as PgBouncer in front. In transaction mode a server connection is shared between transactions, so session state (`SET`, advisory locks, and prepared statements on PgBouncer versions without protocol-level support) does not survive between them.
 
-The pool size also has nothing to do with the number of request threads. Tomcat runs 200 threads by default, and with `spring.threads.virtual.enabled=true` there can be thousands, but only ten of them can be in a transaction at once. The rest wait in the pool. That is the pool doing its job as a limiter, as long as each holder gives the connection back quickly. [Virtual threads and performance tuning](/learn/spring-production/virtual-threads-and-performance) covers why virtual threads make a small pool and a short `connection-timeout` more important, not less.
+Pool size is not the number of request threads. Tomcat runs 200 by default, and with `spring.threads.virtual.enabled=true` there can be thousands, but only ten can be in a transaction at once; the rest wait in the pool. That is the pool doing its job, as long as holders return connections quickly. [Virtual threads and performance tuning](/learn/spring-production/virtual-threads-and-performance) covers why virtual threads make a small pool and a short `connection-timeout` more important, not less.
 
 ## Pool exhaustion: the exception, the causes, the fix
 
@@ -84,7 +84,7 @@ org.springframework.transaction.CannotCreateTransactionException: Could not open
 Caused by: java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 2000ms (total=2, active=2, idle=0, waiting=0)
 ```
 
-`total=2, active=2, idle=0` says every connection was lent out. The question is always who is holding them and why so long. The usual answers:
+`total=2, active=2, idle=0` says every connection was lent out. The question is who holds them, and why so long:
 
 - **Slow work inside a transaction.** An HTTP call, a message publish, a file upload or a `Thread.sleep` between the first SQL statement and the commit. The connection is held for the whole call.
 - **Long transactions.** A `@Transactional` method that loops over 50,000 rows, or a batch job sharing the web pool.
@@ -99,9 +99,9 @@ java.lang.Exception: Apparent connection leak detected
 	at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:127)
 ```
 
-Despite the wording, it fires for slow holders as well as true leaks, which is exactly what you want. And Actuator publishes the pool's state: `hikaricp.connections.active` and `hikaricp.connections.pending` (threads waiting), plus timers `hikaricp.connections.acquire` and `hikaricp.connections.usage`. Pending above zero for more than a moment, or a usage p99 far above your query times, is the early warning before the exceptions start.
+It fires for slow holders as well as true leaks, which is what you want. Actuator publishes the pool's state: `hikaricp.connections.active` and `hikaricp.connections.pending` (threads waiting), plus timers `hikaricp.connections.acquire` and `hikaricp.connections.usage`. Pending above zero for more than a moment, or a usage p99 far above your query times, is the early warning before the exceptions start.
 
-The fix for slow work is ordering: do it before the transaction begins or after it commits, never in the middle. The fraud check in this lesson moves out of the transaction, and the insert keeps the repository's own short transaction. If the slow call must decide whether to write, call it first; if it reacts to a write, publish an event after commit, as [the outbox pattern](/learn/distributed/outbox-and-sagas) describes. A timeout on the call itself is the other half, covered in [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience).
+The fix for slow work is ordering: before the transaction or after the commit, never in the middle. If the slow call decides whether to write, call it first; if it reacts to a write, publish an event after commit, as [the outbox pattern](/learn/distributed/outbox-and-sagas) describes. A timeout on the call itself is the other half, covered in [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience).
 
 <Callout kind="failure">
 Raising `maximum-pool-size` to make the exception go away only buys time. With a three-second call inside each transaction, 50 connections serve about 17 orders a second instead of about 3, and the next slowdown exhausts them again, this time with 50 idle backends on the database.
@@ -121,17 +121,17 @@ spring.datasource.hikari.data-source-properties.reWriteBatchedInserts=true
 - **`hibernate.order_inserts`** sorts inserts by entity type before flushing, so a graph of parents and children does not alternate statements and break every batch into ones and twos.
 - **`reWriteBatchedInserts`** is a PostgreSQL driver property; Hikari passes it through to the driver. Without it, pgjdbc sends a batch in one round trip but Postgres still executes each row as its own statement. With it, the driver rewrites the batch into multi-row `INSERT ... VALUES (...), (...)` statements.
 
-`pg_stat_statements` shows the difference from the database's side. Without the rewrite, `insert into orders` ran with 10,000 calls for 10,000 rows; with it, 400 calls in two shapes (32 rows and 16 rows per statement) for the same 10,000 rows.
+`pg_stat_statements` shows the difference from the database's side. Without the rewrite, `insert into orders` ran with 10,000 calls for 10,000 rows; with it, 600 calls in three shapes (32, 16 and 2 rows per statement, because the driver splits each batch of 50 into power-of-two chunks) for the same 10,000 rows.
 
 Identity columns switch insert batching off. With `GenerationType.IDENTITY`, Hibernate must run each `INSERT` immediately to learn the generated id, so it cannot queue them. Measured with the same import and `batch_size=50`: 10,000 single-row order inserts, and only the line items batched. Use a sequence with an `allocationSize` (50 in this service's `Order`), so Hibernate fetches ids 50 at a time and keeps inserts batchable.
 
-A long batch in one transaction also grows the persistence context: every saved entity stays managed until the commit. For imports of hundreds of thousands of rows, flush and clear every few thousand, or use `JdbcClient` and skip entities altogether.
+Every saved entity stays managed until the commit, so for hundreds of thousands of rows flush and clear every few thousand, or use `JdbcClient`.
 
 ## Statement caching, read replicas and finding slow queries
 
 **Statement caching** lives in the driver, not the pool; HikariCP deliberately has none. pgjdbc keeps up to 256 statements per connection (`preparedStatementCacheQueries`, 5 MiB by `preparedStatementCacheSizeMiB`) and switches a statement to a server-side prepared statement after it runs 5 times (`prepareThreshold`). Hibernate's SQL is stable text with placeholders, so the defaults suit it; the setting to watch is `prepareThreshold=0` when a transaction-mode pooler cannot handle prepared statements.
 
-**Read-only routing** sends `@Transactional(readOnly = true)` work to a replica. Spring Framework 7 does this with `LazyConnectionDataSourceProxy`, whose `setReadOnlyDataSource` picks the replica's pool when the transaction is read-only. Each replica needs its own pool sized against its own `max_connections`, and reads can lag writes, so a user may not see the order they just placed; [replication](/learn/data/replication) covers designing around that.
+**Read-only routing** sends `@Transactional(readOnly = true)` work to a replica. Spring Framework 7 does this with `LazyConnectionDataSourceProxy`, whose `setReadOnlyDataSource` picks the replica's pool when the transaction is read-only. Each replica needs its own pool, and replica reads can lag writes; [replication](/learn/data/replication) covers designing around that.
 
 **Slow queries** show up in three places:
 
@@ -434,18 +434,20 @@ curl -X POST 'localhost:8080/orders/import?count=10000'
 docker exec orders-db psql -U orders -d orders -c "select calls, rows, left(query, 50) as query from pg_stat_statements where query like 'insert%' order by rows desc;"
 ```
 
-On the machine this lesson was checked on, the median of five warm imports went from 3,746 ms without batching to 750 ms with `batch_size` and `order_inserts`. The rewrite flag made no reliable difference to wall time over a loopback connection (runs ranged from 531 to 2,153 ms on a shared machine), but it cut the statements Postgres executed from 20,000 to 800:
+On the machine this lesson was checked on, the median of five warm imports went from 3,746 ms without batching to 750 ms with `batch_size` and `order_inserts`. The rewrite flag made no reliable difference to wall time over a loopback connection (runs ranged from 531 to 2,153 ms on a shared machine), but it cut the statements Postgres executed from 20,000 to 1,200:
 
 ```text
  calls | rows |                       query
 -------+------+----------------------------------------------------
-   200 | 6400 | insert into line_items (order_id,sku,quantity,unit
    200 | 6400 | insert into orders (created_at,customer_id,status,
-   200 | 3200 | insert into line_items (order_id,sku,quantity,unit
+   200 | 6400 | insert into line_items (order_id,sku,quantity,unit
    200 | 3200 | insert into orders (created_at,customer_id,status,
+   200 | 3200 | insert into line_items (order_id,sku,quantity,unit
+   200 |  400 | insert into line_items (order_id,sku,quantity,unit
+   200 |  400 | insert into orders (created_at,customer_id,status,
 ```
 
-Your times will differ. Over a real network, where each round trip costs 0.5 ms or more, the unbatched import pays at least 10 seconds in round trips alone (20,000 times 0.5 ms), so the gap widens. When you are done, remove the database with `docker rm -f orders-db`.
+Your times will differ. Over a network where a round trip costs 0.5 ms, the unbatched import pays 10 seconds in round trips alone (20,000 times 0.5 ms). When you are done, remove the database with `docker rm -f orders-db`.
 
 ## Common mistakes
 
@@ -455,11 +457,9 @@ Your times will differ. Over a real network, where each round trip costs 0.5 ms 
 
 **Durations with units.** Symptom: startup fails with `Failed to bind properties under 'spring.datasource.hikari.connection-timeout' to long`. Fix: Hikari properties take milliseconds as plain numbers.
 
-**`max-lifetime` longer than the network allows.** Symptom: sporadic `PSQLException: An I/O error occurred while sending to the backend` after quiet periods, because a firewall or proxy dropped idle connections first. Fix: `max-lifetime` and `keepalive-time` shorter than every idle cutoff on the path.
-
 **`batch_size` with identity ids.** Symptom: `hibernate.jdbc.batch_size=50` is set, yet statistics show one statement per order. Fix: a sequence with an `allocationSize`.
 
-**Leaving open-in-view on.** Symptom: connection usage time includes JSON serialisation and slow clients; Boot logs `spring.jpa.open-in-view is enabled by default` at startup. Fix: `spring.jpa.open-in-view=false` and fetch what the response needs inside the service.
+**Leaving open-in-view on.** Symptom: connection usage time includes JSON serialisation and slow clients; Boot logs a warning about `spring.jpa.open-in-view` at startup. Fix: `spring.jpa.open-in-view=false` and fetch what the response needs inside the service.
 
 ## Checklist
 

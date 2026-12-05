@@ -6,6 +6,7 @@ import { flatten, group, KINDS, search, step, type Entry, type Group } from "./s
 import styles from "./search.module.css";
 
 const noop = () => () => {};
+const EMPTY: Entry[] = [];
 const isMac = () => /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
 /** True when a key press belongs to a text field, so "/" types a slash there. */
@@ -14,7 +15,23 @@ function inField(target: EventTarget | null): boolean {
   return target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
 }
 
-export function SearchPalette({ index, suggested }: { index: Entry[]; suggested: Entry[] }) {
+type Loaded = { index: Entry[]; suggested: Entry[] };
+type IndexState = Loaded | "loading" | "error";
+
+// Shared across mounts (the bar renders one palette) so the index is fetched at most once per page view.
+let pending: Promise<Loaded> | null = null;
+function fetchIndex(): Promise<Loaded> {
+  pending ??= fetch("/api/search-index").then((res) => {
+    if (!res.ok) throw new Error(`search index: ${res.status}`);
+    return res.json() as Promise<Loaded>;
+  });
+  pending.catch(() => {
+    pending = null;
+  });
+  return pending;
+}
+
+export function SearchPalette() {
   const router = useRouter();
   const ids = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -23,6 +40,16 @@ export function SearchPalette({ index, suggested }: { index: Entry[]; suggested:
   const listRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const [data, setData] = useState<IndexState>("loading");
+  const index = typeof data === "object" ? data.index : EMPTY;
+  const suggested = typeof data === "object" ? data.suggested : EMPTY;
+
+  // Starts the fetch early (hover, focus) or on open; a failed fetch can be retried by opening again.
+  const load = useCallback(() => {
+    if (typeof data === "object") return;
+    setData("loading");
+    fetchIndex().then(setData, () => setData("error"));
+  }, [data]);
   // The server renders "Ctrl K"; the client swaps in the Mac glyph after hydration.
   const shortcut = useSyncExternalStore(noop, () => (isMac() ? "⌘ K" : "Ctrl K"), () => "Ctrl K");
 
@@ -40,10 +67,11 @@ export function SearchPalette({ index, suggested }: { index: Entry[]; suggested:
   const open = useCallback(() => {
     const dialog = dialogRef.current;
     if (!dialog || dialog.open) return;
+    load();
     dialog.showModal();
     inputRef.current?.focus();
     inputRef.current?.select();
-  }, []);
+  }, [load]);
 
   const close = useCallback(() => {
     dialogRef.current?.close();
@@ -93,7 +121,7 @@ export function SearchPalette({ index, suggested }: { index: Entry[]; suggested:
 
   return (
     <>
-      <button ref={buttonRef} type="button" className={styles.trigger} onClick={open} aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K /">
+      <button ref={buttonRef} type="button" className={styles.trigger} onClick={open} onPointerEnter={load} onFocus={load} aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K /">
         <span>Search</span>
         <kbd className={styles.hint} aria-hidden="true">{shortcut}</kbd>
       </button>
@@ -144,10 +172,18 @@ export function SearchPalette({ index, suggested }: { index: Entry[]; suggested:
             onKeyDown={onInputKey}
           />
           <p className={styles.status} aria-live="polite">
-            {query.trim() ? (total === 1 ? "1 result" : `${total} results`) : "Type to search titles and summaries"}
+            {data === "error"
+              ? "The search index did not load. Close search and open it again to retry."
+              : data === "loading"
+                ? "Loading the index"
+                : query.trim()
+                  ? total === 1
+                    ? "1 result"
+                    : `${total} results`
+                  : "Type to search titles and summaries"}
           </p>
 
-          {query.trim() && total === 0 && (
+          {typeof data === "object" && query.trim() && total === 0 && (
             <div className={styles.empty}>
               <p className={styles.emptyTitle}>Nothing matches &ldquo;{query.trim()}&rdquo;</p>
               <p>Every word has to appear in a title or summary. Try fewer words, a broader term such as &ldquo;cache&rdquo; or &ldquo;replication&rdquo;, or browse the Learn page.</p>
