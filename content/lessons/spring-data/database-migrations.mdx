@@ -1,0 +1,317 @@
+export const reviewed = "2026-12";
+
+The order service has run on `ddl-auto=update` since its first day. Now staging has a `currency` column that production lacks, nobody knows which build added it, and the next release renames a field, which `update` cannot do at all. The task: put the schema under version control, so every environment is built by the same reviewed scripts, in the same order, and a mismatch stops the deploy instead of corrupting data.
+
+By the end the service will create its own schema with Flyway from two versioned SQL files, refuse to start when the entities and the schema disagree, and you will have seen the checksum error Flyway raises when someone edits a migration that already ran. It starts from the service built in [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories). Written against Spring Boot 4.2 with the Flyway 12.11 it manages, Java 25 and PostgreSQL 18. PostgreSQL 19 was released in November 2026; Flyway 12.11 runs against it but logs that the latest version it has been verified with is 18, which is why this lesson uses 18.
+
+## Why the schema is versioned with the code
+
+A schema change is a deploy. It changes what every running instance can read and write, it can lock a busy table, and it cannot always be undone. `ddl-auto=update` treats it as a side effect of starting the application: it adds what it finds missing, never renames, never drops, never moves data, and leaves no record of what it ran. Two environments that started from different builds end up with different schemas, and nothing tells you.
+
+A migration tool replaces that with a list of numbered scripts committed next to the code. Each database records which ones it has applied. Deploying the code applies the ones it has not, in order. The schema in any environment is then a function of a version number, and a reviewer reads the exact SQL before it runs.
+
+## Flyway in a Spring Boot 4 service
+
+In Boot 4, Flyway has its own starter, and Postgres needs Flyway's database module as well; the Spring Boot how-to guide names both. Add them to `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-flyway</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.flywaydb</groupId>
+    <artifactId>flyway-database-postgresql</artifactId>
+</dependency>
+```
+
+Without the second dependency, startup fails with `Unsupported Database: PostgreSQL 18.7`. Boot then runs Flyway at startup, before it creates the JPA `EntityManagerFactory`, so Hibernate always sees the migrated schema.
+
+Migrations live in `src/main/resources/db/migration`, Boot's default location (change it with `spring.flyway.locations`). Names follow a strict pattern: `V`, a version, two underscores, a description, `.sql`. `V1__create_orders.sql` is version 1, described as "create orders". Versions compare numerically, so `V10` runs after `V9`.
+
+The first migration recreates what the entities need, deliberately rather than generated, in `V1__create_orders.sql`:
+
+```sql
+create sequence orders_seq start with 1 increment by 50;
+create sequence order_line_items_seq start with 1 increment by 50;
+
+create table orders (
+    id          bigint primary key,
+    version     bigint not null,
+    customer_id varchar(64) not null,
+    status      varchar(16) not null
+        check (status in ('NEW', 'PAID', 'SHIPPED', 'CANCELLED')),
+    created_at  timestamp(6) with time zone not null
+);
+
+create table order_line_items (
+    id         bigint primary key,
+    order_id   bigint not null references orders (id),
+    sku        varchar(64) not null,
+    quantity   integer not null check (quantity > 0),
+    unit_price numeric(12, 2) not null
+);
+
+create index order_line_items_order_id_idx on order_line_items (order_id);
+```
+
+Compare it with what `ddl-auto` generated in the JPA lesson: the sequences keep `increment by 50` to match `allocationSize`, columns are `not null` where the domain requires it, and there is an index on `order_line_items.order_id`, which Hibernate never creates and every load of an order's items needs.
+
+The second adds a column and the index behind the "recent orders for a customer" query, in `V2__add_currency_and_customer_index.sql`:
+
+```sql
+alter table orders add column currency char(3) not null default 'EUR';
+
+create index orders_customer_id_created_at_idx on orders (customer_id, created_at desc);
+```
+
+Since PostgreSQL 11, adding a column with a constant default does not rewrite the table, so this `alter` is quick even on a large one.
+
+Finally, make Hibernate check instead of change. In `application.properties`, replace the `ddl-auto` line:
+
+```properties
+spring.jpa.hibernate.ddl-auto=validate
+```
+
+## The history table and why applied files are frozen
+
+On its first run Flyway creates `flyway_schema_history` and inserts one row per applied migration: version, description, script name, a checksum of the file's contents, who ran it, when, how long it took, and whether it succeeded. On every later start it compares the files on the classpath with those rows before doing anything:
+
+- A file with a version higher than the last applied one is pending, and runs.
+- A file whose checksum differs from its row fails validation, and nothing runs.
+- A row whose file has disappeared also fails validation.
+
+The checksum rule is the one people fight. Once a migration has run anywhere, it is history: production applied the old text, and editing the file changes nothing there while making new environments differ from old ones. Flyway refuses to start rather than let that happen. The fix is always a new migration (`V3__widen_customer_id.sql`), never an edit. `flyway repair` rewrites the stored checksum, and is only for the case where the edit changed nothing that matters, such as a comment, after you have checked.
+
+| Prefix | Runs | Use for |
+| --- | --- | --- |
+| `V` (versioned) | Once, in version order | Every schema change |
+| `R` (repeatable) | After the versioned ones, again whenever its checksum changes | Views, functions, grants: objects you can drop and recreate |
+| `U` (undo) | Only on request, in paid Flyway editions | Rarely worth it; roll forward instead |
+
+A repeatable migration has no version and must be idempotent, because it reruns on every change. For example, `R__order_totals_view.sql`:
+
+```sql
+create or replace view order_totals as
+select o.id, o.customer_id, sum(li.quantity * li.unit_price) as total
+from orders o
+join order_line_items li on li.order_id = o.id
+group by o.id, o.customer_id;
+```
+
+**Existing databases.** A service that already has tables, like the one from the JPA lesson, makes Flyway stop at startup with `Found non-empty schema(s) "public" but no schema history table. Use baseline() or set baselineOnMigrate to true to initialize the schema history table.` Baselining tells Flyway the existing schema is a given version: set `spring.flyway.baseline-on-migrate=true` and `spring.flyway.baseline-version=1`, and Flyway records a baseline row for version 1 and runs only migrations above it. Write `V1` to match what production actually has (`pg_dump --schema-only` is a good start), and turn `baseline-on-migrate` off again once every environment has its history table, so it can never baseline a wrong database by accident.
+
+**`validate` is the guard.** With `ddl-auto=validate`, Hibernate checks at startup that every mapped table and column exists with a compatible type, and stops otherwise. Add a field to `Order` without a migration and the service fails before taking traffic with `Schema validation: missing column [paid_at] in table [orders]`. It does not compare lengths, `not null` or indexes, and it ignores extra columns, which is what lets `V2` add `currency` before the entity maps it.
+
+## Migrating at startup or as a deploy step
+
+<ArchDiagram
+  title="Deploying a release that carries a migration"
+  nodes={[
+    { id: "ci", label: "Deploy pipeline", kind: "worker", col: 1, row: 2 },
+    { id: "job", label: "Flyway migrate", kind: "worker", col: 2, row: 2, note: "one run, then exit" },
+    { id: "v2", label: "Order service v2", kind: "service", col: 3, row: 1, note: "ddl-auto=validate" },
+    { id: "db", label: "Postgres", kind: "database", col: 3, row: 3, note: "flyway_schema_history" },
+    { id: "v1", label: "Order service v1", kind: "service", col: 4, row: 3, note: "still serving" },
+  ]}
+  edges={[
+    { from: "ci", to: "job", label: "1 run", both: true },
+    { from: "job", to: "db", label: "lock, DDL, history", both: true },
+    { from: "ci", to: "v2", label: "2 roll out", via: "v" },
+    { from: "v2", to: "db", label: "validate, SQL", both: true },
+    { from: "v1", to: "db", label: "SQL", both: true },
+  ]}
+  steps={[
+    { title: "Migration succeeds", text: "The pipeline runs Flyway once. It takes the lock, applies pending migrations, records them and exits 0. Only then are v2 instances rolled out; each validates the schema at startup.", path: ["ci", "job", "db", "job", "ci", "v2", "db"] },
+    { title: "Migration fails", text: "On Postgres each migration runs in a transaction, so a failing statement rolls the whole file back and no history row is written. Flyway exits non-zero, the pipeline stops, and v1 keeps serving on the unchanged schema.", path: ["ci", "job", "db", "v1"] },
+    { title: "Old code, new schema", text: "During the rollout v1 and v2 run side by side against the migrated schema. That is why each migration must be compatible with the previous release.", path: ["v1", "db", "v2"] },
+  ]}
+  caption="Separate the migration from the rollout, and a failed migration becomes a stopped deploy instead of a crash loop."
+/>
+
+Boot's default runs Flyway inside every instance at startup. That is fine for one instance and simple to operate. With several instances starting at once, Flyway serialises them with a lock (on Postgres, an advisory lock): one migrates, the others wait, then find nothing pending. It works, but every instance's startup time now includes the slowest migration, an orchestrator may kill instances whose health checks time out while they wait, and a failed migration becomes every new instance failing to start in a loop.
+
+The alternative runs migrations as their own step before the rollout: a CI job, a Kubernetes Job or an init step that runs Flyway (its CLI, Maven plugin, or the same jar with a profile that exits after migrating), with `spring.flyway.enabled=false` in the service itself. The service then only validates. This also lets the migration use a database user with DDL rights while the service's own user only reads and writes rows.
+
+## Writing migrations a live database survives
+
+During every rollout the old release runs against the new schema. A migration that renames a column breaks v1 the moment it commits. Safe changes are additive: add a nullable column or one with a default, add a table, add an index; then ship code that uses it; then, in a later release, remove what nothing reads. [Zero-downtime migrations](/learn/reliability/zero-downtime-migrations) covers this expand-and-contract sequence in detail.
+
+Locks are the other half. A plain `create index` blocks writes to the table for as long as the build takes. On a large table use `create index concurrently` in a migration of its own: Flyway detects the statement and runs that file outside a transaction (its log marks it `[non-transactional]`), and refuses a file that mixes it with transactional statements: `Detected both transactional and non-transactional statements within the same migration (even though mixed is false)`.
+
+<Callout kind="failure">
+With Flyway's default transactional lock on Postgres, a `create index concurrently` migration can hang forever: the build waits for every open transaction to finish, including the one holding Flyway's own lock. In this lesson's project the service stopped at `Migrating schema "public" to version "4 - index orders status" [non-transactional]` and ignored SIGTERM. Set `spring.flyway.postgresql.transactional-lock=false` before your first concurrent index, as Flyway's documentation advises. If a concurrent build is interrupted, it leaves an `INVALID` index behind; drop it before retrying.
+</Callout>
+
+## Flyway or Liquibase
+
+Spring Boot auto-configures both, and both solve the same problem.
+
+| | Flyway | Liquibase |
+| --- | --- | --- |
+| Migration format | Plain SQL files (Java migrations possible) | Changelogs in XML, YAML, JSON or SQL |
+| Ordering | Version number in the file name | Order of changesets in the master changelog |
+| History table | `flyway_schema_history` | `databasechangelog`, plus a lock table |
+| Rollback | Write a new migration | Rollback blocks per changeset |
+| Boot starter | `spring-boot-starter-flyway` | `spring-boot-starter-liquibase` |
+
+Choose Flyway when the team is happy writing the database's own SQL, which is most Postgres teams. Choose Liquibase when the same changelog must target several database vendors, or when you want declared rollbacks.
+
+## Hands-on
+
+Start from the finished project of [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories).
+
+1. That database already has tables created by `ddl-auto`, which would trigger the non-empty schema error above. Start from an empty one:
+
+```bash
+docker rm -f -v orders-db
+docker run -d --name orders-db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders -p 5432:5432 postgres:18
+```
+
+2. Add the two dependencies, create `V1__create_orders.sql` and `V2__add_currency_and_customer_index.sql` in `src/main/resources/db/migration`, and set `ddl-auto=validate`, all from the sections above.
+
+3. Start the service with `./mvnw spring-boot:run`. Before Hibernate starts, Flyway reports (prefixes trimmed):
+
+```text
+Database: jdbc:postgresql://localhost:5432/orders (PostgreSQL 18.7)
+Schema history table "public"."flyway_schema_history" does not exist yet
+Successfully validated 2 migrations (execution time 00:00.040s)
+Creating Schema History table "public"."flyway_schema_history" ...
+Current version of schema "public": << Empty Schema >>
+Migrating schema "public" to version "1 - create orders"
+Migrating schema "public" to version "2 - add currency and customer index"
+Successfully applied 2 migrations to schema "public", now at version v2 (execution time 00:00.034s)
+```
+
+4. Inspect the history:
+
+```bash
+docker exec orders-db psql -U orders -c 'select installed_rank, version, description, script, checksum, success from flyway_schema_history order by installed_rank'
+```
+
+```text
+ installed_rank | version |           description           |                 script                  |  checksum   | success 
+----------------+---------+---------------------------------+-----------------------------------------+-------------+---------
+              1 | 1       | create orders                   | V1__create_orders.sql                   |  1939397184 | t
+              2 | 2       | add currency and customer index | V2__add_currency_and_customer_index.sql | -1869824539 | t
+(2 rows)
+```
+
+If your files match the lesson byte for byte, your checksums match these. Create an order with the `curl` from the JPA lesson to confirm the entities work against the migrated schema.
+
+5. Break a migration. Stop the service and add `V3__add_shipped_at.sql` with a typo in the second statement:
+
+```sql
+alter table orders add column shipped_at timestamp(6) with time zone;
+
+alter table orders add constraint orders_shipped_after_created check (shipped_at >= created_on);
+```
+
+Start the service. It fails, and the log says what Flyway did with the first statement:
+
+```text
+Migrating schema "public" to version "3 - add shipped at"
+Migration of schema "public" to version "3 - add shipped at" failed! Changes successfully rolled back.
+SQL State  : 42703
+Message    : ERROR: column "created_on" does not exist
+Location   : db/migration/V3__add_shipped_at.sql
+Line       : 3
+```
+
+Run the query from step 4 again: still two rows, and `\d orders` shows no `shipped_at` column. Change `created_on` to `created_at` and start again: version 3 applies.
+
+6. Now edit history. Stop the service, change `customer_id varchar(64)` to `varchar(100)` in `V1__create_orders.sql`, and start it:
+
+```text
+Validate failed: Migrations have failed validation
+Migration checksum mismatch for migration version 1
+-> Applied to database : 1939397184
+-> Resolved locally    : 708659834
+Either revert the changes to the migration, or run repair to update the schema history.
+```
+
+The service does not start. Revert the edit and it starts again. If the column really needs widening, that is `V4`.
+
+## Common mistakes
+
+**Editing an applied migration.** Symptom: `Migration checksum mismatch for migration version 1` on the next startup in every environment that ran the old text. Fix: revert, write a new migration.
+
+**Forgetting the database module.** Symptom: `FlywayException: Unsupported Database: PostgreSQL 18.7` at startup. Fix: add `flyway-database-postgresql` next to the starter.
+
+**Adding Flyway to a database `ddl-auto` built.** Symptom: `Found non-empty schema(s) "public" but no schema history table`. Fix: baseline once, with a `V1` that matches the real schema.
+
+**Leaving `ddl-auto=update` on beside Flyway.** Symptom: columns appear that no migration created, and the next migration that adds them fails with `column ... already exists`. Fix: `validate`.
+
+**Deleting a migration file and rebuilding without `clean`.** Symptom: Flyway keeps applying or validating a file you removed, because the copy in `target/classes` survives. Fix: `./mvnw clean` after removing resources.
+
+**Renaming a column in one migration.** Symptom: during the rollout, old instances fail with `ERROR: column "customer_id" does not exist`. Fix: expand and contract over several releases.
+
+## Checklist
+
+- [ ] `ddl-auto` is `validate` in every deployed environment.
+- [ ] Every schema change is a new `V` file reviewed with the code that needs it; applied files are never edited.
+- [ ] Each migration is compatible with the release before it.
+- [ ] Indexes on large tables use `create index concurrently` in their own file, with `spring.flyway.postgresql.transactional-lock=false`.
+- [ ] Production migrations run as a separate pipeline step, or the team has decided startup migration is acceptable for its instance count.
+- [ ] The service's runtime database user cannot run DDL when migrations run separately.
+- [ ] `baseline-on-migrate` is off once every environment has a history table.
+- [ ] A test starts the service against a real Postgres, so a broken migration fails the build, not the deploy.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "V5 contains two statements. The first adds a column, the second fails with a syntax error. The database is Postgres. What is the state afterwards?",
+      options: [
+        "The column exists and V5 is recorded as failed",
+        "The column exists and V5 is not recorded",
+        "Nothing changed: the migration ran in one transaction and was rolled back, and no history row was written",
+        "Flyway retries V5 at the next startup and skips the failing statement",
+      ],
+      answer: 2,
+      why: "Postgres DDL is transactional, and Flyway wraps each migration in a transaction, so the first statement is rolled back with the second. On databases without transactional DDL a failure can leave a half-applied migration and a failed history row to repair.",
+    },
+    {
+      q: "A teammate fixes a typo in a comment in V2__add_currency.sql, already applied in production. What happens on the next deploy?",
+      options: [
+        "Nothing, Flyway ignores comments",
+        "Flyway reapplies V2",
+        "Startup fails with a checksum mismatch for version 2",
+        "Flyway applies V2 as a new version",
+      ],
+      answer: 2,
+      why: "The checksum covers the file's contents and the comment is part of them, so validation fails before any migration runs. This is the one case where flyway repair, after checking the diff, is appropriate.",
+    },
+    {
+      q: "A service with ddl-auto=validate adds a field paidAt to Order and ships without a migration. What happens?",
+      options: [
+        "Hibernate adds the column at startup",
+        "The service starts and fails on the first insert",
+        "The service refuses to start: Schema validation: missing column [paid_at] in table [orders]",
+        "Flyway creates the column from the entity",
+      ],
+      answer: 2,
+      why: "validate checks mapped tables and columns against the database at startup and creates nothing. That is the point: the mismatch stops the deploy instead of reaching users.",
+    },
+    {
+      q: "Six instances of the service start at once, each running Flyway at startup, and there is one pending migration that takes 90 seconds. What do you expect?",
+      options: [
+        "Six copies of the migration run in parallel and five fail",
+        "One instance migrates while five wait on Flyway's lock; all six take at least 90 seconds to start, and health checks may kill the waiting ones",
+        "The migration is applied six times",
+        "Five instances skip Flyway and start immediately",
+      ],
+      answer: 1,
+      why: "Flyway's lock makes the migration run once, but every instance blocks until it is done. Running migrations as a separate step keeps startup fast and failures in one place.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Database initialization](https://docs.spring.io/spring-boot/how-to/data-initialization.html), Spring Boot how-to guides. The Flyway and Liquibase starters, the database-specific Flyway modules, migration locations and `ddl-auto` defaults.
+- [PostgreSQL database](https://documentation.red-gate.com/fd/postgresql-database-277579325.html), Flyway documentation. The Postgres module, supported versions and Postgres-specific settings.
+- [PostgreSQL transactional lock](https://documentation.red-gate.com/fd/reference/configuration/flyway-namespace/flyway-postgresql-namespace/flyway-postgresql-transactional-lock-setting), Flyway documentation. Why the default lock conflicts with `create index concurrently`.
+- [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html), PostgreSQL documentation. What a normal index build locks, and how concurrent builds work and fail.
+- [Liquibase documentation](https://docs.liquibase.com/). Changelogs, changesets and rollback, for comparison.

@@ -1,0 +1,608 @@
+export const reviewed = "2026-12";
+
+The order service is in production and the only signal anyone watches is the support inbox. Last Tuesday a bad release returned 500 on one create request in ten for forty minutes, and the team found out from a customer. Your lead asks for three things by Friday: metrics from every instance, a dashboard that answers "is orders healthy right now", and one alert that pages when users are being hurt fast enough to matter, and not otherwise.
+
+By the end you will have that running on your machine: the order service, Prometheus, Alertmanager and Grafana in one Compose stack, a RED dashboard provisioned from files, recording rules, and a burn-rate alert you watch go from pending to firing while you break the service. Written against Prometheus 3.16, Alertmanager 0.35, Grafana 13.3 and Spring Boot 4.2 on Java 25.
+
+This lesson is the practice. The theory of the three signals is in [observability](/learn/reliability/observability), and the arithmetic behind burn rates is in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets); this lesson links rather than repeats them.
+
+## How Prometheus pulls metrics
+
+Prometheus **pulls**. Each target exposes its current values as text on an HTTP endpoint, and Prometheus fetches that endpoint every scrape interval, stamps each sample with the scrape time, and appends it to its local time-series database. The service keeps no history and knows nothing about Prometheus.
+
+Pulling has two consequences you will use. A failed scrape is itself a signal: Prometheus writes `up{job="orders"} 0` for that target, so "the service is down" and "the service is quiet" look different. And the scraper decides the load: a misbehaving service cannot flood the monitoring system, because it is only read every 15 seconds.
+
+The order service exposes metrics through Actuator and Micrometer's Prometheus registry. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) explains the setup; the lines this lesson needs are two dependencies and three properties, shown in the hands-on. One of them matters here. In `application.properties`:
+
+```properties
+management.metrics.distribution.percentiles-histogram.http.server.requests=true
+```
+
+Without it, `http_server_requests_seconds` has only a count, a sum and a max, and you cannot compute a percentile across instances. With it, Micrometer publishes histogram buckets.
+
+### Targets and service discovery
+
+A scrape job names where to find targets. Locally, the list is static. In `prometheus/prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: orders
+    metrics_path: /actuator/prometheus
+    scrape_native_histograms: true
+    static_configs:
+      - targets: ["orders:8080"]
+        labels:
+          env: local
+
+  - job_name: prometheus
+    scrape_native_histograms: true
+    static_configs:
+      - targets: ["localhost:9090"]
+```
+
+Prometheus attaches `job` and `instance` to every series it scrapes, plus any labels you add. The global defaults are a 1-minute scrape and a 1-minute rule evaluation, so set both explicitly. `scrape_native_histograms` is explained below.
+
+In Kubernetes, pods come and go every deploy, so nobody writes target lists. Prometheus's `kubernetes_sd_configs` watches the API server instead, with a role of `node`, `service`, `pod`, `endpoints`, `endpointslice` or `ingress`. The Prometheus docs note that the Endpoints API is deprecated from Kubernetes 1.33, so use `role: endpointslice`, then keep or drop targets with `relabel_configs` on meta labels such as `__meta_kubernetes_namespace` and `__meta_kubernetes_endpointslice_port_name`.
+
+Most clusters run the Prometheus Operator (often through the kube-prometheus-stack Helm chart) and never write that relabelling by hand. A `ServiceMonitor` selects Services by label and names the port to scrape; the operator generates the scrape configuration. For the order service, in `servicemonitor.yaml`:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: orders
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders
+  endpoints:
+    - port: http
+      path: /actuator/prometheus
+      interval: 15s
+```
+
+`port: http` is the **name** of a port on the Service, not a number, and the `Prometheus` resource only picks up ServiceMonitors that match its `serviceMonitorSelector`. Get either wrong and the target silently never appears. This manifest was checked against the Prometheus Operator documentation, not run here.
+
+## The data model, the four types and cardinality
+
+A series is a metric name plus a set of label pairs. Every distinct combination is a separate series, with its own index entry and memory in the head block:
+
+```text
+http_server_requests_seconds_count{job="orders", instance="orders:8080", method="POST", status="201", uri="/orders", outcome="SUCCESS", ...}
+```
+
+Prometheus's data model has four metric types:
+
+| Type | What it holds | Read it with | Order service example |
+| --- | --- | --- | --- |
+| Counter | A total that only rises, reset on restart | `rate()` or `increase()` over a window | `http_server_requests_seconds_count` |
+| Gauge | A current value that rises and falls | The value itself, `avg_over_time()` | `jvm_memory_used_bytes` |
+| Histogram | Observations counted into buckets, plus `_sum` and `_count` | `histogram_quantile()` | `http_server_requests_seconds_bucket` |
+| Summary | Quantiles precomputed in the client | The value, but never aggregated across instances | Avoid for request latency |
+
+Histograms are where cardinality hides. In the hands-on stack, with one instance and four endpoints, the order service exposed 471 series, and 345 of them were `http_server_requests_seconds_bucket`: five label combinations times 69 buckets each. Add a label with 10,000 customer ids and that one metric becomes 3.45 million series. Prometheus holds the active series of its head block in memory, so the first symptom is memory climbing until the process is killed, and then every dashboard and alert you have stops at once. Labels take values from small, fixed sets: route templates (`/orders/{id}`, never `/orders/42`), status, method, version. Ids go on traces and logs.
+
+<Callout kind="failure">
+A single bad label takes down monitoring for every team that shares the Prometheus, at the moment you most need it. Run `topk(10, count by (__name__) ({__name__=~".+"}))` after every new metric ships, and set `sample_limit` on scrape jobs so one target cannot blow the budget.
+</Callout>
+
+## The PromQL you will actually write
+
+Every query below was run against the hands-on stack while it served about 13 requests a second with every tenth create failing.
+
+**Rate over a counter.** A counter's raw value is meaningless; its slope is the signal. `rate()` gives the per-second increase over a window and handles restarts:
+
+```promql
+sum by (uri) (rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*"}[5m]))
+```
+
+```text
+{uri="/orders/{id}"} => 6.494736842105262
+{uri="/orders"} => 6.494736842105262
+```
+
+`sum by (uri)` adds the series across instances, methods and statuses and keeps only `uri`. Always `rate` first, then `sum`: summing raw counters from instances that restarted at different times gives nonsense.
+
+**Error ratio.** Divide the rate of failures by the rate of everything:
+
+```promql
+sum(rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*", status=~"5.."}[5m]))
+/
+sum(rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*"}[5m]))
+```
+
+```text
+{} => 0.04997298757428417
+```
+
+Five per cent: one create in ten failing, and creates are half the traffic.
+
+**Latency percentiles from classic histograms.** Sum the bucket rates, keep `le`, then compute:
+
+```promql
+histogram_quantile(0.99, sum by (uri, le) (rate(http_server_requests_seconds_bucket{job="orders", uri!~"/actuator.*"}[5m])))
+```
+
+```text
+{uri="/orders/{id}"} => 0.0037568122083333254
+{uri="/orders"} => 0.003987446974545452
+```
+
+Dropping `le` from the `by` clause is the classic mistake: the result is empty, because the function needs the bucket boundaries.
+
+**Native histograms.** A native histogram is one series with automatically chosen, exponential buckets, instead of one series per bucket. The Prometheus specification marks them stable from 3.8. Since 3.9 you enable them per job with `scrape_native_histograms: true` (the old feature flag does nothing), and Prometheus then negotiates the protobuf format, the only exposition format that carries them. The query drops `_bucket` and `le`:
+
+```promql
+histogram_quantile(0.99, sum(rate(prometheus_http_request_duration_seconds[5m])))
+```
+
+```text
+{} => 0.33419220773674
+```
+
+That is Prometheus's own HTTP latency, which it exposes natively. The order service, with Spring Boot 4.2's Micrometer registry, exposed classic buckets only in this test, so query it the classic way and check again when you upgrade.
+
+## Recording rules and alerting rules
+
+A **recording rule** evaluates a query every `evaluation_interval` and stores the result as a new series. Dashboards and alerts then read one cheap series instead of recomputing a rate over thousands. Name them `level:metric:operations`, the convention in the Prometheus docs. The first half of `prometheus/rules.yml`:
+
+```yaml
+groups:
+  - name: orders-slo
+    rules:
+      - record: job:http_requests:rate5m
+        expr: sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m]))
+      - record: job:http_errors:ratio_rate5m
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*", status=~"5.."}[5m]))
+          /
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m]))
+      - record: job:http_errors:ratio_rate30m
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*", status=~"5.."}[30m]))
+          /
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[30m]))
+      - record: job:http_errors:ratio_rate1h
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*", status=~"5.."}[1h]))
+          /
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1h]))
+      - record: job:http_errors:ratio_rate6h
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*", status=~"5.."}[6h]))
+          /
+          sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[6h]))
+```
+
+An **alerting rule** is a query that returns series when something is wrong. Each returned series becomes an alert, **pending** at first, and **firing** once it has stayed true for the `for` duration. Pending protects against a single bad evaluation; a long `for` delays the page, so keep it short on fast-burn alerts. The rest of the same file, the two burn-rate alerts for a 99.9% objective from the [SLO lesson](/learn/reliability/slos-and-error-budgets):
+
+```yaml
+      - alert: OrdersErrorBudgetFastBurn
+        expr: |
+          job:http_errors:ratio_rate1h{job="orders"} > (14.4 * 0.001)
+          and
+          job:http_errors:ratio_rate5m{job="orders"} > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Orders is spending its 30-day error budget 14.4 times too fast"
+          description: "5xx ratio over 1h is {{ $value | humanizePercentage }} against a 99.9% SLO."
+
+      - alert: OrdersErrorBudgetSlowBurn
+        expr: |
+          job:http_errors:ratio_rate6h{job="orders"} > (6 * 0.001)
+          and
+          job:http_errors:ratio_rate30m{job="orders"} > (6 * 0.001)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Orders is spending its 30-day error budget 6 times too fast"
+```
+
+These alert on the **symptom**, users getting errors, at a rate that will exhaust the budget. CPU, restarts and queue depth belong on the dashboard. The long window makes the alert significant; the short one makes it stop once the problem stops.
+
+### What Alertmanager does with them
+
+Prometheus only evaluates rules and sends firing alerts to Alertmanager, which decides who hears about them. In `alertmanager/alertmanager.yml`:
+
+```yaml
+route:
+  receiver: team-tickets
+  group_by: [alertname, job]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="page"]
+      receiver: team-pager
+
+receivers:
+  - name: team-pager
+  - name: team-tickets
+
+inhibit_rules:
+  - source_matchers: [severity="page"]
+    target_matchers: [severity="ticket"]
+    equal: [job]
+```
+
+| Feature | What it does | In this file |
+| --- | --- | --- |
+| Grouping | Batches alerts with the same label values into one notification | 40 pods failing send one message, not 40; first one after `group_wait` |
+| Routing | Walks the tree of `matchers` to pick a receiver | `severity="page"` goes to the pager, everything else to tickets |
+| Inhibition | Mutes target alerts while a matching source alert fires | No slow-burn ticket for a job that is already paging |
+| Silences | Time-boxed mutes created at run time, not in config | Created with `amtool` in the hands-on |
+
+The receivers are empty so the stack runs offline; in production each gets a `pagerduty_configs`, `slack_configs` or `webhook_configs` block.
+
+<ArchDiagram
+  title="Scrape, query and alert in the hands-on stack"
+  nodes={[
+    { id: "orders", label: "Order service", kind: "service", col: 1, row: 2, note: "/actuator/prometheus" },
+    { id: "prom", label: "Prometheus", kind: "database", col: 3, row: 2, note: "scrape and eval 15 s" },
+    { id: "am", label: "Alertmanager", kind: "worker", col: 5, row: 2, note: "group, route, inhibit" },
+    { id: "grafana", label: "Grafana", kind: "client", col: 3, row: 4, note: "RED dashboard" },
+    { id: "oncall", label: "On-call pager", kind: "external", col: 5, row: 4 },
+  ]}
+  edges={[
+    { from: "prom", to: "orders", label: "GET every 15 s" },
+    { from: "grafana", to: "prom", label: "PromQL", both: true },
+    { from: "prom", to: "am", label: "firing alerts" },
+    { from: "am", to: "oncall", label: "notify" },
+  ]}
+  steps={[
+    { title: "A scrape", text: "Prometheus fetches the text exposition from each target, adds job and instance labels, and appends one sample per series. A failed fetch writes up = 0.", path: ["prom", "orders"] },
+    { title: "A dashboard query", text: "Grafana sends PromQL through its data source on each refresh; Prometheus computes rates from stored samples. The service is not involved.", path: ["grafana", "prom"] },
+    { title: "A firing alert", text: "Every 15 s Prometheus evaluates the burn-rate rule. After 2 minutes true it fires and is sent to Alertmanager, which groups it, routes severity page to the pager and inhibits the slow-burn ticket.", path: ["prom", "am", "oncall"] },
+  ]}
+  caption="Prometheus initiates every arrow it touches: it pulls from the service and pushes to Alertmanager."
+/>
+
+## Grafana dashboards as code
+
+Grafana is the query front end. It stores no metrics; each panel is a PromQL query sent to a **data source** on every refresh. Click-built dashboards drift and vanish with the container, so provision both from files. In `grafana/provisioning/datasources/prometheus.yaml`:
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+```
+
+The fixed `uid` is what dashboards refer to, so the same JSON works in every environment. In `grafana/provisioning/dashboards/orders.yaml`, a provider that loads every JSON file in a folder:
+
+```yaml
+apiVersion: 1
+providers:
+  - name: orders
+    folder: Services
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+```
+
+The dashboard itself, in `grafana/dashboards/orders-red.json`: rate, errors and duration (RED), with a `uri` variable built from label values. Grafana substitutes `$uri` into each query and `$__rate_interval` with a window at least four scrape intervals wide.
+
+```json
+{
+  "uid": "orders-red",
+  "title": "Orders: RED",
+  "schemaVersion": 41,
+  "time": { "from": "now-30m", "to": "now" },
+  "refresh": "30s",
+  "templating": { "list": [
+    { "name": "uri", "type": "query", "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "query": "label_values(http_server_requests_seconds_count{job=\"orders\", uri!~\"/actuator.*\"}, uri)",
+      "includeAll": true, "multi": true, "refresh": 2 }
+  ] },
+  "panels": [
+    { "type": "timeseries", "title": "Rate (requests/s)", "gridPos": { "x": 0, "y": 0, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "legendFormat": "{{uri}}",
+        "expr": "sum by (uri) (rate(http_server_requests_seconds_count{job=\"orders\", uri=~\"$uri\"}[$__rate_interval]))" } ] },
+    { "type": "timeseries", "title": "Errors (5xx ratio)", "gridPos": { "x": 8, "y": 0, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
+      "targets": [ { "refId": "A", "legendFormat": "{{uri}}",
+        "expr": "sum by (uri) (rate(http_server_requests_seconds_count{job=\"orders\", uri=~\"$uri\", status=~\"5..\"}[$__rate_interval])) / sum by (uri) (rate(http_server_requests_seconds_count{job=\"orders\", uri=~\"$uri\"}[$__rate_interval]))" } ] },
+    { "type": "timeseries", "title": "Duration p99", "gridPos": { "x": 16, "y": 0, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [ { "refId": "A", "legendFormat": "{{uri}}",
+        "expr": "histogram_quantile(0.99, sum by (uri, le) (rate(http_server_requests_seconds_bucket{job=\"orders\", uri=~\"$uri\"}[$__rate_interval])))" } ] }
+  ]
+}
+```
+
+With `allowUiUpdates: false`, Grafana refuses to save UI edits to a provisioned dashboard; changes go through the file and a pull request.
+
+## Long-term storage and high availability
+
+One Prometheus is one disk and one process: local retention defaults to 15 days, and a restart leaves a gap. The usual answers, as of late 2026:
+
+| Need | Common approach | What you pay |
+| --- | --- | --- |
+| Survive one Prometheus dying | Two identical Prometheus servers scraping the same targets | Double scrape load; Alertmanager deduplicates their alerts |
+| Alertmanager redundancy | Two or three Alertmanagers clustered with `--cluster.peer` | Prometheus must send to all of them |
+| Months of history | `remote_write` to Thanos, Grafana Mimir or Cortex, backed by object storage | Another distributed system to run, or a hosted bill |
+| One query across clusters | Thanos Query or Mimir in front of every Prometheus | Query fan-out latency |
+| Cheap old data | Downsampling in the long-term store | Lost detail beyond the raw retention |
+
+The [metrics platform case study](/case-studies/metrics-platform) designs one of these end to end.
+
+## Hands-on
+
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need Docker with Compose, a JDK 25 and `curl`. Its create endpoint returns 500 for a body with no `items`, which is the bug you will use to break it.
+
+1. Add the two dependencies to `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+    <groupId>io.micrometer</groupId>
+    <artifactId>micrometer-registry-prometheus</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
+
+2. Add these lines to `src/main/resources/application.properties` (the histogram line is the one from the first section, so it appears once):
+
+```properties
+management.endpoints.web.exposure.include=health,prometheus
+management.metrics.distribution.percentiles-histogram.http.server.requests=true
+```
+
+3. Build the jar, then make a stack directory next to the project and copy it in:
+
+```bash
+./mvnw -DskipTests package
+mkdir -p ../monitoring/prometheus ../monitoring/alertmanager ../monitoring/grafana/provisioning/datasources ../monitoring/grafana/provisioning/dashboards ../monitoring/grafana/dashboards
+cp target/orders-0.0.1-SNAPSHOT.jar ../monitoring/orders.jar
+cd ../monitoring
+```
+
+4. Create the files from the sections above at the paths they name: `prometheus/prometheus.yml`, `prometheus/rules.yml` (both blocks, in order), `alertmanager/alertmanager.yml`, the two Grafana provisioning files and `grafana/dashboards/orders-red.json`. Then `compose.yaml`:
+
+```yaml
+services:
+  orders:
+    image: eclipse-temurin:25-jre
+    command: ["java", "-jar", "/app/orders.jar"]
+    volumes:
+      - ./orders.jar:/app/orders.jar:ro
+    ports:
+      - "8080:8080"
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+    ports:
+      - "9090:9090"
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+    ports:
+      - "9093:9093"
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+```
+
+5. Check the configuration, start the stack and confirm both targets are up:
+
+```bash
+docker run --rm -v "$PWD/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3.16.0 check config /etc/prometheus/prometheus.yml
+docker compose up -d
+docker compose exec prometheus promtool query instant http://localhost:9090 'up'
+```
+
+```text
+  SUCCESS: 1 rule files found
+ SUCCESS: /etc/prometheus/prometheus.yml is valid prometheus config file syntax
+
+Checking /etc/prometheus/rules.yml
+  SUCCESS: 7 rules found
+
+up{instance="localhost:9090", job="prometheus"} => 1 @[1796494589.277]
+up{env="local", instance="orders:8080", job="orders"} => 1 @[1796494589.277]
+```
+
+6. Generate traffic. In `traffic.sh`, a loop that creates and reads orders, sending a body with no `items` every Nth create:
+
+```bash
+#!/usr/bin/env bash
+# Usage: ./traffic.sh <base-url> <bad-every-n>  (bad-every-n=0 sends only good requests)
+base=${1:-http://localhost:8080}; bad=${2:-0}; i=0
+while true; do
+  i=$((i+1))
+  if [ "$bad" -gt 0 ] && [ $((i % bad)) -eq 0 ]; then
+    body='{"customerId":"c-42"}'
+  else
+    body='{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+  fi
+  curl -s -o /dev/null -X POST "$base/orders" -H 'Content-Type: application/json' -d "$body"
+  curl -s -o /dev/null "$base/orders/1"
+  sleep 0.1
+done
+```
+
+```bash
+chmod +x traffic.sh
+./traffic.sh http://localhost:8080 0
+```
+
+7. After a minute, open `http://localhost:3000` (admin / admin), then Dashboards, Services, Orders: RED. Run the PromQL from the queries section with `docker compose exec prometheus promtool query instant http://localhost:9090 '<query>'`, or in the Prometheus UI on port 9090.
+
+8. Break the service. Stop the loop with Ctrl+C and restart it with every tenth create bad:
+
+```bash
+./traffic.sh http://localhost:8080 10
+```
+
+9. In a second terminal, watch the alerts. Within about a minute both are pending; two minutes later the fast burn fires:
+
+```bash
+docker compose exec prometheus promtool query instant http://localhost:9090 'ALERTS'
+```
+
+```text
+ALERTS{alertname="OrdersErrorBudgetSlowBurn", alertstate="pending", job="orders", severity="ticket"} => 1 @[1796494668.731]
+ALERTS{alertname="OrdersErrorBudgetFastBurn", alertstate="pending", job="orders", severity="page"} => 1 @[1796494668.731]
+```
+
+```text
+ALERTS{alertname="OrdersErrorBudgetSlowBurn", alertstate="pending", job="orders", severity="ticket"} => 1 @[1796494785.335]
+ALERTS{alertname="OrdersErrorBudgetFastBurn", alertstate="firing", job="orders", severity="page"} => 1 @[1796494785.335]
+```
+
+10. Once the slow burn fires too (about five minutes in), ask Alertmanager what it is notifying and what it inhibited, then silence the page while you "investigate":
+
+```bash
+docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 alert query
+docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 alert query --inhibited
+docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence add alertname=OrdersErrorBudgetFastBurn --duration=30m --author=you --comment="Investigating bad deploy"
+```
+
+```text
+Alertname                  Starts At                Summary                                                         State
+OrdersErrorBudgetFastBurn  2026-12-05 18:19:44 UTC  Orders is spending its 30-day error budget 14.4 times too fast  active
+
+Alertname                  Starts At                Summary                                                      State
+OrdersErrorBudgetSlowBurn  2026-12-05 18:22:29 UTC  Orders is spending its 30-day error budget 6 times too fast  suppressed
+
+2612565e-1634-480f-b7c9-ce0292aac91b
+```
+
+After the silence, `alert query` prints only its header. The slow burn stays suppressed: a silenced alert still inhibits. Stop the loop, then `docker compose down -v`.
+
+## Common mistakes
+
+**`le` missing from `sum by`.** Symptom: `histogram_quantile` returns no data, or one flat line. Fix: aggregate with `sum by (le)` plus whatever you want to keep.
+
+**`rate` over a gauge, or `sum` before `rate`.** Symptom: negative or wildly jumping request rates after a deploy. `rate` corrects for counter resets only when applied to each raw series first. Fix: `sum(rate(x[5m]))`, never `rate(sum(x)[5m:])`.
+
+**A window shorter than two scrapes.** Symptom: gaps in panels; `rate(x[15s])` with a 15-second scrape has at most one sample and returns nothing. Fix: four scrape intervals or more, or `$__rate_interval` in Grafana.
+
+**The ServiceMonitor never selected.** Symptom: no target on the Prometheus targets page and no error anywhere. Fix: the ServiceMonitor's labels must match the `Prometheus` resource's `serviceMonitorSelector`, and `port` must be the Service port's name.
+
+**Alerts with no `for`, or a long one.** Symptom: pages for one bad scrape, or a page 30 minutes after users noticed. Fix: short `for` on fast burns, longer on slow ones, and rely on the two windows for noise.
+
+**Raw paths as labels.** Symptom: `uri` values like `/orders/1`, `/orders/2` and series counts growing with traffic. Micrometer uses the route template (`/orders/{id}`) for Spring MVC handlers; hand-written meters and some clients do not. Fix: template paths, and `sample_limit` as a backstop.
+
+## Checklist
+
+- [ ] Every service exposes metrics, and `up == 0` for any production target is visible on a dashboard.
+- [ ] Scrape interval and evaluation interval are set explicitly, and rate windows are at least four scrapes long.
+- [ ] No metric label takes unbounded values, and series counts per job are reviewed after each release.
+- [ ] Latency is exported as a histogram and percentiles are computed from summed buckets.
+- [ ] Each user-facing service has fast and slow burn-rate alerts on its SLO, labelled with a severity that routing understands.
+- [ ] Alertmanager groups by alert and service, routes pages and tickets separately, and has an inhibition rule for redundant alerts.
+- [ ] Data sources and dashboards are provisioned from files under version control.
+- [ ] Prometheus and Alertmanager run with redundancy, and retention matches how far back incidents are investigated.
+- [ ] Rule files are checked with `promtool check config` in CI.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A dashboard panel uses histogram_quantile(0.99, sum by (uri) (rate(http_server_requests_seconds_bucket[5m]))). What does it show?",
+      options: [
+        "The p99 per endpoint",
+        "No data, because the le label was aggregated away",
+        "The p99 across all endpoints",
+        "The average latency per endpoint",
+      ],
+      answer: 1,
+      why: "histogram_quantile needs the le label to know the bucket boundaries. sum by (uri) drops it, so there is nothing to compute from. The fix is sum by (uri, le).",
+    },
+    {
+      q: "A teammate adds an order_id label to a request counter. Two days later Prometheus restarts repeatedly. What is the most likely cause?",
+      options: [
+        "The scrape interval is too short",
+        "Alertmanager is overloaded with alerts",
+        "Each order created a new series, and active series filled Prometheus's memory until it was killed",
+        "Counters cannot carry more than ten labels",
+      ],
+      answer: 2,
+      why: "Every distinct label combination is a series held in the head block. An id label grows the series count with traffic. The scrape interval affects samples per series, not the number of series.",
+    },
+    {
+      q: "The fast-burn rule fires during an incident. Ten minutes after the fix, the 1-hour error ratio is still above 1.44%, but the 5-minute ratio is 0.1%. What happens?",
+      options: [
+        "The alert resolves, because both conditions must be true and the 5-minute one is not",
+        "The alert keeps firing until the 1-hour ratio drops",
+        "The alert goes back to pending for two minutes",
+        "Alertmanager silences it automatically",
+      ],
+      answer: 0,
+      why: "The rule joins the two windows with and, so the short window clearing ends the alert. That is the reason for the short window; the long one alone would keep paging for most of an hour.",
+    },
+    {
+      q: "You apply a ServiceMonitor for orders in a cluster running kube-prometheus-stack. The Service has a port named http on 8080, and the ServiceMonitor says port: 8080. What do you see?",
+      options: [
+        "The target appears and scrapes successfully",
+        "Prometheus logs a configuration error",
+        "No orders target appears; port must be the Service port's name, http",
+        "The target appears but is down",
+      ],
+      answer: 2,
+      why: "endpoints[].port refers to a named Service port. A value that matches no name produces no targets and no error, which is why this mistake survives for days.",
+    },
+    {
+      q: "Fast and slow burn alerts fire together for orders. With this lesson's Alertmanager file, what reaches people?",
+      options: [
+        "A page and a ticket",
+        "Only the ticket, since the ticket route is the default",
+        "Nothing, because both match the same group",
+        "Only the page; the inhibition rule suppresses the ticket while the page fires for the same job",
+      ],
+      answer: 3,
+      why: "The inhibit rule mutes severity ticket alerts while a severity page alert with the same job fires. Grouping only batches notifications; it does not suppress them.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/), Prometheus documentation. Scrape configs, `kubernetes_sd_configs` roles and meta labels, and `scrape_native_histograms`.
+- [Querying basics](https://prometheus.io/docs/prometheus/latest/querying/basics/), Prometheus documentation. Selectors, range vectors and the PromQL used above.
+- [Native histograms](https://prometheus.io/docs/specs/native_histograms/), Prometheus specification. Stability from 3.8 and how scraping and querying them differs.
+- [Alertmanager configuration](https://prometheus.io/docs/alerting/latest/configuration/), Prometheus documentation. Routes, matchers, inhibition rules and receivers.
+- [Provision Grafana](https://grafana.com/docs/grafana/latest/administration/provisioning/), Grafana documentation. Data source and dashboard provisioning files.
+- [Getting started with the Prometheus Operator](https://prometheus-operator.dev/docs/developer/getting-started/). ServiceMonitor selection and the Prometheus resource's selectors.

@@ -1,0 +1,385 @@
+export const reviewed = "2026-12";
+
+The mobile app needs to reach the order service at `https://orders.example.com/orders`, and the security review came back with one line: only the edge gateway may talk to the order service, nothing else in the cluster. Today the service has a ClusterIP and nothing more, and every Pod in every namespace can reach it.
+
+This lesson traces how packets actually move in a cluster, gets HTTP traffic in through a Gateway, and then locks the order service down with NetworkPolicies, testing both the allowed and the blocked path. Written against Kubernetes 1.37 (current patch 1.37.3 as of late November 2026), the Gateway API standard channel (v1.7.0 is the latest release, October 2026; Envoy Gateway 1.10 installs v1.6.1, and every resource used here is `v1` in both), Envoy Gateway 1.10 and kind 0.33. It continues from [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services).
+
+## The network model in three rules
+
+Kubernetes does not ship a network. It defines rules and lets a network plugin implement them:
+
+- Every Pod gets its own IP address, shared by its containers.
+- Every Pod can reach every other Pod, on any node, by that IP, without NAT.
+- Agents on a node, such as the kubelet, can reach every Pod on that node.
+
+The plugin is a **CNI** (Container Network Interface) implementation. When the kubelet creates a Pod, the container runtime calls the CNI plugin, which creates the Pod's network interface, assigns an IP from the node's range and sets up routes so other nodes can reach it. kind uses its own simple plugin, kindnet; production clusters use Calico, Cilium or the cloud's own plugin. The plugin choice decides whether NetworkPolicies are enforced, which matters at the end of this lesson.
+
+The rules say nothing about isolation. A flat network where everything reaches everything is the default.
+
+## How a Service IP actually works
+
+A ClusterIP is not assigned to any interface. Nothing listens on it, and it typically does not answer `ping`. It exists only as packet-rewriting rules on every node.
+
+kube-proxy, running on every node, watches Services and EndpointSlices. In the default `iptables` mode (the default in 1.37) it writes rules that match packets sent to the ClusterIP and port, pick one ready endpoint at random, and rewrite the destination to that Pod's IP and port (destination NAT). The reply is rewritten back on the way out. The `nftables` mode does the same with the newer kernel API and handles large numbers of Services better; the documentation says a future release will make it the default. The `ipvs` mode is deprecated since 1.35, will be disabled by default in 1.40 and removed in 1.43. Some plugins, such as Cilium, replace kube-proxy entirely and do this rewriting in eBPF.
+
+What this means when you debug:
+
+- **The decision happens on the client's node.** A Pod's traffic to a Service is rewritten before it leaves its node, so the server sees the client Pod's IP.
+- **No endpoints, no rewrite.** With an empty EndpointSlice, kube-proxy installs a rule that rejects the connection, so callers see `Connection refused` quickly rather than a timeout.
+- **Check the inputs before the rules.** Nearly every "Service is broken" problem is an empty or not-ready EndpointSlice, a wrong `targetPort`, or a policy. Read `kubectl get endpointslices` before anyone runs `iptables-save` on a node.
+
+## Cluster DNS and the ndots surprise
+
+CoreDNS serves records for Services: `orders.default.svc.cluster.local` resolves to the ClusterIP. The kubelet writes each Pod's `/etc/resolv.conf` with the cluster DNS server and a search path, and the documented shape is:
+
+```text
+nameserver <cluster DNS Service IP>
+search <namespace>.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
+```
+
+The search path is why `orders` works from the same namespace and `orders.default` from another. `ndots:5` says: a name with fewer than five dots is tried against every search domain before being tried as written. So when the order service calls `api.payments-provider.com` (two dots), the resolver first asks for `api.payments-provider.com.default.svc.cluster.local`, then the two shorter suffixes, and gets NXDOMAIN three times (for A and AAAA records each) before asking for the real name. Every external call pays for those lookups, and CoreDNS carries the load.
+
+Two fixes: write external names fully qualified with a trailing dot (`api.payments-provider.com.`), or lower `ndots` for Pods that mostly call outside the cluster, in the Pod spec:
+
+```yaml
+dnsConfig:
+  options:
+    - name: ndots
+      value: "2"
+```
+
+With `ndots: 2`, a name with two or more dots is tried as written first. Short names such as `orders` still use the search path.
+
+## Getting traffic in: LoadBalancer, Ingress and the Gateway API
+
+There are three built-in ways to receive traffic from outside, and their status changed in the last year:
+
+- A **`LoadBalancer` Service** gets a cloud load balancer per Service. It works at layer 4: no hostnames, no paths, no TLS handling, and one load balancer bill per service.
+- **Ingress** (`networking.k8s.io/v1`, stable since 1.19) routes HTTP by host and path to Services through an ingress controller you install. The Kubernetes documentation now says the Ingress API is frozen: it stays generally available with no plans to remove it, but it will not change again, and the project recommends Gateway instead. Anything beyond host and path (rewrites, timeouts, header matching) lives in controller-specific annotations that do not port between controllers.
+- The **Gateway API** (`gateway.networking.k8s.io/v1`) is the successor. It splits the job by role: a `GatewayClass` names an implementation (installed by the platform), a `Gateway` is one listening entry point (owned by the platform team), and an `HTTPRoute` attaches routing rules to a Gateway (owned by the application team). Header matching, traffic splitting, timeouts and, since v1.7, retries are in the standard API.
+
+<Callout kind="failure">
+The community ingress-nginx controller, the most widely deployed Ingress controller, was retired in March 2026. The Kubernetes blog announced in November 2025 that best-effort maintenance would end then, with no further releases, bug fixes or security fixes afterwards, and a January 2026 statement from the Steering and Security Response Committees warned that staying on it leaves you exposed. Existing installations keep running. If you run it, plan the move; a vendor-maintained controller from NGINX with a similar name is a separate project, so check which one you have.
+</Callout>
+
+| | `LoadBalancer` Service | Ingress | Gateway API |
+| --- | --- | --- | --- |
+| Layer | TCP and UDP | HTTP and HTTPS | HTTP, gRPC, TLS, TCP, UDP |
+| Routing | None, one Service | Host and path | Host, path, headers, query, weights |
+| Who owns what | One object | One object, often shared by teams | Class, Gateway and routes split by role |
+| Extensions | Cloud annotations | Controller annotations | Typed fields and policy resources |
+| Status in late 2026 | Stable, unchanged | Stable, frozen | Stable `v1`, actively developed |
+
+The order service's entry point, in `orders-gateway.yaml`. The `GatewayClass` names Envoy Gateway's controller; on a managed cloud it usually exists already:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: orders-gateway
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: orders.example.com
+      allowedRoutes:
+        namespaces:
+          from: Same
+```
+
+The route, in `orders-route.yaml`:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: orders
+spec:
+  parentRefs:
+    - name: orders-gateway
+      sectionName: http
+  hostnames:
+    - orders.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /orders
+      backendRefs:
+        - name: orders
+          port: 80
+```
+
+When the Gateway is created, Envoy Gateway's controller starts a Deployment of Envoy proxies in its own namespace, `envoy-gateway-system`, with a `LoadBalancer` Service in front. The route attaches to the listener named `http`, and only routes from the Gateway's namespace may attach (`from: Same`). Envoy Gateway then reads the `orders` Service's EndpointSlices and sends requests straight to the ready Pod IPs, skipping the ClusterIP; that is its default routing mode.
+
+The equivalent Ingress, for comparison, in `orders-ingress.yaml`. The class name is that of the controller you run; `cloud-provider-kind` is the IngressClass created by kind's optional cloud provider:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders
+spec:
+  ingressClassName: cloud-provider-kind
+  rules:
+    - host: orders.example.com
+      http:
+        paths:
+          - path: /orders
+            pathType: Prefix
+            backend:
+              service:
+                name: orders
+                port:
+                  number: 80
+```
+
+**TLS** in either API is terminated at the proxy. A Gateway listener with `protocol: HTTPS` and `tls.mode: Terminate` names a Secret in `tls.certificateRefs` holding the certificate and key. cert-manager automates that Secret: with its Gateway API support enabled in its configuration, an annotation such as `cert-manager.io/cluster-issuer` on the Gateway makes it create a Certificate for each HTTPS listener's hostname, obtain it (for example from Let's Encrypt over ACME), store it in the referenced Secret and renew it before expiry. Ingress uses the same annotation on the Ingress object.
+
+## NetworkPolicies: deny by default, then allow
+
+A **NetworkPolicy** selects Pods in its namespace and lists which traffic they may receive (`Ingress`) or send (`Egress`). The rules work like this:
+
+- With no policy selecting a Pod, all traffic is allowed.
+- Once any policy selects a Pod for a direction, only traffic some policy allows gets through. Policies only add permissions; they never conflict.
+- Traffic from the Pod's own node is always allowed, which is what keeps kubelet probes working.
+- Policies are enforced by the network plugin. A cluster whose plugin does not support them accepts NetworkPolicy objects and ignores them silently. kind's kindnet has enforced them since kind 0.24 using the kube-network-policies project; minikube needs `--cni=calico`.
+
+The baseline is a default deny for ingress in every application namespace, in `default-deny-ingress.yaml`, which is the documented example:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+```
+
+The empty `podSelector` selects every Pod in the namespace, and the absent `ingress` list allows nothing. Then each workload gets an allow rule. In `orders-allow-gateway.yaml`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orders-allow-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app: orders
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: orders-gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+```
+
+`namespaceSelector` and `podSelector` sit in **one** list item, so both must match: Envoy Pods of this Gateway, in that namespace. Written as two items (a dash before `podSelector`), it would allow anything in `envoy-gateway-system` or any Pod with that label in the order service's own namespace. `kubernetes.io/metadata.name` is a label the control plane puts on every namespace. The port is the container port, 8080, because policy applies after the Service has been rewritten to a Pod. The label on the Envoy Pods is Envoy Gateway's own; another implementation uses different labels, so check with `kubectl get pods --show-labels`.
+
+A default deny for egress is stronger and breaks DNS at once: add an egress rule allowing UDP and TCP port 53 to the `kube-dns` Pods in `kube-system` before anything else. [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security) covers egress control.
+
+## The whole path, from the internet to a container
+
+<ArchDiagram
+  title="A request from the internet to an order service Pod"
+  nodes={[
+    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Cloud load balancer", kind: "balancer", col: 2, row: 2 },
+    { id: "gw", label: "Envoy proxy Pod", kind: "gateway", col: 3, row: 2, note: "TLS ends here" },
+    { id: "api", label: "Envoy Gateway controller", kind: "worker", col: 3, row: 1, note: "routes, EndpointSlices" },
+    { id: "np", label: "NetworkPolicy check", kind: "gateway", col: 4, row: 2, note: "on the Pod's node" },
+    { id: "pod", label: "orders Pod", kind: "service", col: 5, row: 2, note: ":8080" },
+    { id: "other", label: "Any other Pod", kind: "client", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "lb", label: "HTTPS", both: true },
+    { from: "lb", to: "gw", label: "TCP", both: true },
+    { from: "api", to: "gw", label: "config" },
+    { from: "gw", to: "np", label: "Pod IP" },
+    { from: "np", to: "pod", label: "allowed" },
+    { from: "other", to: "np", label: "dropped" },
+  ]}
+  steps={[
+    { title: "A request", text: "DNS sends the app to the load balancer, which forwards TCP to an Envoy Pod. Envoy terminates TLS, matches host and path to the HTTPRoute, picks a ready endpoint and connects to the Pod IP; the policy allows the Gateway's Pods.", path: ["client", "lb", "gw", "np", "pod"] },
+    { title: "Configuration", text: "The Envoy Gateway controller watches Gateways, HTTPRoutes and EndpointSlices and pushes routes and endpoint lists to the proxies. A new Pod becomes reachable once it is ready and the update arrives.", path: ["api", "gw", "np", "pod"] },
+    { title: "Blocked by policy", text: "A Pod elsewhere in the cluster tries the order service directly. No policy allows it, so the plugin drops the packets and the caller sees a timeout, not a refusal.", path: ["other", "np"] },
+  ]}
+  caption="The Service's ClusterIP is not on this path: the gateway connects to Pod IPs it learned from EndpointSlices, and the policy is checked where the Pod runs."
+/>
+
+## Hands-on
+
+Start from the kind cluster with the `orders` Deployment and Service from [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services). You will install Envoy Gateway following its documented YAML install, which suggests kind for a local cluster, and reach it through a port-forward because kind has no cloud load balancer.
+
+1. Install Envoy Gateway 1.10, which includes the Gateway API CRDs, and wait for its controller:
+
+```bash
+kubectl apply --server-side -f https://github.com/envoyproxy/gateway/releases/download/v1.10.0/install.yaml
+kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available
+```
+
+2. Apply the Gateway and the route, then look at their status:
+
+```bash
+kubectl apply -f orders-gateway.yaml -f orders-route.yaml
+kubectl get gateway,httproute
+kubectl get pods -n envoy-gateway-system --show-labels
+```
+
+The HTTPRoute lists `orders.example.com` as its hostname. The Gateway shows `PROGRAMMED` as `False` because no load balancer has given its Service an address; `kubectl describe gateway orders-gateway` names the reason, `AddressNotAssigned`. The Envoy Pod for the Gateway is `Running` and carries `gateway.envoyproxy.io/owning-gateway-name=orders-gateway`.
+
+3. Port-forward to the Envoy Service, in a terminal you leave open:
+
+```bash
+export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=orders-gateway -o jsonpath='{.items[0].metadata.name}')
+kubectl -n envoy-gateway-system port-forward service/${ENVOY_SERVICE} 8888:80
+```
+
+4. In a second terminal, call the order service through the Gateway, and directly from a throwaway Pod:
+
+```bash
+curl -i -H 'Host: orders.example.com' localhost:8888/orders
+kubectl run probe --image=curlimages/curl:8.17.0 --rm -it --restart=Never -- curl -sS -m 3 http://orders/orders
+```
+
+Both return `{"items":[],"page":0,"size":20,"totalItems":0}`, or a page of orders if that Pod has some; the first with `HTTP/1.1 200 OK`. A request with any other `Host` header gets a 404 from Envoy, because no route matches.
+
+5. Apply the default deny and repeat both calls:
+
+```bash
+kubectl apply -f default-deny-ingress.yaml
+```
+
+The direct call now fails with curl's error 28, a connection timeout after 3 seconds. The call through the Gateway fails too, with a 5xx response from Envoy after its own connect timeout. The order service Pods stay `Ready`: probes come from the node, which is always allowed.
+
+6. Add the allow rule and repeat both calls once more:
+
+```bash
+kubectl apply -f orders-allow-gateway.yaml
+```
+
+The Gateway path returns 200 again; the direct call still times out. That is the security review's requirement, tested both ways.
+
+7. To clean up the policies before the next lesson, delete them:
+
+```bash
+kubectl delete -f orders-allow-gateway.yaml -f default-deny-ingress.yaml
+```
+
+## Common mistakes
+
+**A policy the plugin ignores.** Symptom: you apply a default deny and nothing changes; every call still succeeds. Fix: confirm your CNI enforces NetworkPolicy (minikube's default does not), and keep a test like step 5 in your cluster checks.
+
+**Two list items where you meant one.** Symptom: the policy allows far more than intended, because a dash before `podSelector` turned "these Pods in that namespace" into "that namespace, or these Pods". Fix: `kubectl describe networkpolicy`, which prints how the server read the rule.
+
+**Policy written against the Service port.** Symptom: the allow rule lists port 80 and the Gateway still times out. Fix: policies see the Pod's port after the Service rewrite, here 8080.
+
+**Route not attached.** Symptom: every request through the Gateway gets 404 from Envoy. `kubectl describe httproute orders` shows a parent condition `Accepted` set to `False`, typically `NoMatchingListenerHostname` or `NotAllowedByListeners`. Fix: match the route's hostnames, `sectionName` and namespace to the listener.
+
+**Backend not found.** Symptom: the route is accepted but requests get 500, and the route's `ResolvedRefs` condition is `False` with reason `BackendNotFound`. Fix: correct the Service name and port in `backendRefs`, and add a ReferenceGrant if the Service lives in another namespace.
+
+**Slow external calls from DNS search.** Symptom: every outbound call to a third-party API spends extra milliseconds in DNS, and CoreDNS shows bursts of NXDOMAIN answers for names ending in `svc.cluster.local`. Fix: trailing-dot names or `ndots: 2` for that workload.
+
+**Still on ingress-nginx.** Symptom: no new releases or security fixes since March 2026. Fix: migrate to a Gateway API implementation; the Gateway API project publishes an Ingress migration guide and the `ingress2gateway` tool.
+
+## Checklist
+
+- [ ] Every application namespace has a default-deny ingress policy, and each workload has explicit allow rules.
+- [ ] The cluster's network plugin is confirmed to enforce NetworkPolicy, with a test that proves it.
+- [ ] Only the gateway's Pods may reach services that face the internet.
+- [ ] New HTTP entry points use the Gateway API; Ingress objects have a migration plan.
+- [ ] No cluster runs the retired community ingress-nginx controller.
+- [ ] TLS certificates are issued and renewed by cert-manager or the cloud, never by hand.
+- [ ] Workloads that call many external hosts use fully qualified names or a lower `ndots`.
+- [ ] The kube-proxy mode is set explicitly, and nothing depends on the deprecated `ipvs` mode.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You apply a default-deny ingress policy to the namespace and a rule allowing Envoy Pods on port 80, the Service port. Calls through the Gateway time out. Why?",
+      options: [
+        "The Gateway needs a ReferenceGrant to reach Pods under a policy",
+        "Policies are checked on the Pod's port after the Service rewrite, so the rule must allow 8080",
+        "Default deny also blocks the Gateway's DNS lookups",
+        "NetworkPolicies cannot select Pods in another namespace",
+      ],
+      answer: 1,
+      why: "By the time packets reach the order service Pod, their destination port is the container port, 8080, so a rule for port 80 matches nothing. Ingress policies do not affect the Gateway's DNS lookups, and namespaceSelector does select Pods in other namespaces.",
+    },
+    {
+      q: "An allow rule's from list contains two items: namespaceSelector for envoy-gateway-system, and podSelector app: checkout. What does it allow?",
+      options: [
+        "Only checkout Pods running in envoy-gateway-system",
+        "Every Pod in envoy-gateway-system, plus checkout Pods in the policy's own namespace",
+        "Nothing, because the selectors conflict",
+        "Every Pod in the cluster labelled app: checkout",
+      ],
+      answer: 1,
+      why: "Separate items are OR-ed, and a podSelector on its own means Pods in the policy's namespace. Putting both selectors in one item makes them AND-ed.",
+    },
+    {
+      q: "The order service calls api.payments-provider.com. CoreDNS logs show three NXDOMAIN answers before each successful lookup. What explains it, and what is the smallest fix?",
+      options: [
+        "The provider's DNS is failing; add a retry",
+        "ndots:5 sends the two-dot name through the cluster search domains first; use a trailing dot or set ndots lower for this Pod",
+        "CoreDNS caching is off; enable the cache plugin",
+        "The Pod has no dnsPolicy; set it to ClusterFirst",
+      ],
+      answer: 1,
+      why: "Names with fewer dots than ndots are tried with each search suffix first, and each miss is an NXDOMAIN. A fully qualified name or a lower ndots skips the search. ClusterFirst is already the default and is what installs the search path.",
+    },
+    {
+      q: "Requests through the Gateway all return 404 from Envoy. The Pods are ready and the EndpointSlice lists them. What do you check first?",
+      options: [
+        "The HTTPRoute's status: whether it was accepted by the listener and whether the request's Host matches its hostnames",
+        "The kube-proxy mode on each node",
+        "The order service's readiness probe",
+        "Whether the ClusterIP answers ping",
+      ],
+      answer: 0,
+      why: "A 404 from Envoy means no route matched, so the route is unattached or the host or path differs. Kube-proxy is not on this path because the gateway connects to Pod IPs, and the probe and endpoints are already healthy.",
+    },
+    {
+      q: "Your team still runs the community ingress-nginx controller in December 2026. Which statement is accurate?",
+      options: [
+        "It stopped working when it was retired, and Ingress objects are ignored",
+        "It keeps running, but has received no releases or security fixes since March 2026, and the project recommends moving to the Gateway API",
+        "The Ingress API was removed in Kubernetes 1.36, so it cannot run",
+        "It was renamed and continues under the same maintainers",
+      ],
+      answer: 1,
+      why: "Retirement ended maintenance, not existing installs. The Ingress API itself is frozen but still generally available, with no plans to remove it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Services, load balancing and networking](https://kubernetes.io/docs/concepts/services-networking/), Kubernetes documentation. The network model and how Services, DNS and policies fit it.
+- [Virtual IPs and service proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/), Kubernetes documentation. kube-proxy's modes, their status, and traffic policies.
+- [Network policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/), Kubernetes documentation. Isolation rules, default policies and the selector semantics used above.
+- [Gateway API](https://gateway-api.sigs.k8s.io/), Kubernetes SIG Network. The resource model, release channels, implementations and the guide to migrating from Ingress.
+- [Ingress NGINX retirement: what you need to know](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/), Kubernetes blog, November 2025. The retirement timeline and the recommended alternatives.
+- [Envoy Gateway quickstart](https://gateway.envoyproxy.io/docs/tasks/quickstart/), Envoy Gateway documentation. Installation and testing through a port-forward on a cluster without a load balancer.

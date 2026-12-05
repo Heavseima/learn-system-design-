@@ -1,0 +1,687 @@
+export const reviewed = "2026-12";
+
+Orders and inventory now have separate databases. Placing an order must eventually reserve stock, and the first version saved the order and then called inventory. Last week a deploy killed an orders pod between the two steps: three orders were committed and their stock was never reserved, and nothing in the logs said so. You are asked to make "order saved" and "inventory told" agree, whatever crashes.
+
+By the end you will have the transactional outbox running against real Postgres: the order and its event written in one transaction, a relay that publishes with `FOR UPDATE SKIP LOCKED`, and an idempotent consumer in inventory. You will kill the relay between sending and recording the send, restart it, and read from the tables that the stock was taken once. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3), Spring Modulith 2.2.0, PostgreSQL 19.0 and Java 25.
+
+This lesson is the Spring implementation. The theory (why two-phase commit is not the answer, saga isolation anomalies) is in [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas) and [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+## One database per service, and what it costs
+
+Each service owns its tables, and no other service reads or writes them. The moment inventory reads the `orders` table directly, orders can no longer rename a column without an inventory release, and the two services are one deployable again in everything but name.
+
+Separate databases take away three things a monolith gave you for free:
+
+| Lost | Replacement | Cost of the replacement |
+| --- | --- | --- |
+| Joins across both datasets | **API composition**: query each service and join in memory, in the caller or a small aggregating service | Latency of every call; partial failure if one service is down |
+| Fast cross-service reads | **Replicated read model**: a service keeps its own copy of the other's data, updated from events | Storage and code for the copy; the copy lags |
+| Foreign keys | Validate at write time through the owner's API, and tolerate references to things deleted later | Integrity is checked by code, not the database |
+| One ACID transaction | **Events** with an outbox, and a **saga** for multi-step processes, with compensation | Eventual consistency; intermediate states users can see |
+
+## The dual write, in Spring code
+
+Here is the version that lost three orders. `@Transactional` makes the inserts atomic, but the HTTP call is not part of the database transaction, whatever annotation sits on the method:
+
+```java
+@Transactional
+public long place(String customerId, List<OrderPlaced.Line> lines) {
+    long id = db.sql("insert into orders (customer_id, status) values (?, 'PENDING') returning id")
+            .param(customerId)
+            .query(Long.class).single();
+    inventory.post().uri("/events")
+            .body(new OrderPlaced(id, lines))
+            .retrieve()
+            .toBodilessEntity();
+    return id;
+}
+```
+
+Two ways it goes wrong:
+
+- **Sent, then rolled back.** The call succeeds, then the commit fails (a constraint, a lost connection, a pod killed before commit). Inventory reserves stock for an order that does not exist.
+- **Committed, never sent.** Move the call after the commit and the crash window moves with it: the order commits, the process dies, the call never happens. That is last week's incident.
+
+No ordering of two writes to two systems fixes this. The fix is to make it one write.
+
+## The transactional outbox
+
+Write the event as a row in the same database, in the same transaction as the order. A separate relay reads unpublished rows and delivers them. If the transaction rolls back, there is no event; if it commits, the event is durable and will be sent, eventually, at least once.
+
+The orders schema, in `src/main/resources/schema.sql`:
+
+```sql
+create table if not exists orders (
+    id          bigserial   primary key,
+    customer_id text        not null,
+    status      text        not null,
+    created_at  timestamptz not null default now()
+);
+
+create table if not exists outbox (
+    id           uuid        primary key,
+    aggregate_id bigint      not null,
+    type         text        not null,
+    payload      jsonb       not null,
+    created_at   timestamptz not null default now(),
+    published_at timestamptz
+);
+
+create index if not exists outbox_unpublished
+    on outbox (created_at) where published_at is null;
+```
+
+The partial index holds only unpublished rows, so the relay's query stays fast however many published rows accumulate. The event, in `OrderPlaced.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+public record OrderPlaced(long orderId, List<Line> lines) {
+
+    public record Line(String sku, int quantity) {}
+}
+```
+
+The write, in `OrderPlacement.java`. Both inserts run on the same connection inside the transaction that `@Transactional` opens through the proxy, so they commit or roll back together. The outbox row's `id` becomes the message id consumers deduplicate on:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+import java.util.UUID;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import tools.jackson.databind.json.JsonMapper;
+
+@Service
+public class OrderPlacement {
+
+    private final JdbcClient db;
+    private final JsonMapper json;
+
+    public OrderPlacement(JdbcClient db, JsonMapper json) {
+        this.db = db;
+        this.json = json;
+    }
+
+    @Transactional
+    public long place(String customerId, List<OrderPlaced.Line> lines) {
+        long id = db.sql("insert into orders (customer_id, status) values (?, 'PENDING') returning id")
+                .param(customerId)
+                .query(Long.class).single();
+        String payload = json.writeValueAsString(new OrderPlaced(id, lines));
+        db.sql("insert into outbox (id, aggregate_id, type, payload) values (?, ?, ?, ?::jsonb)")
+                .params(UUID.randomUUID(), id, "OrderPlaced", payload)
+                .update();
+        return id;
+    }
+
+    public String status(long id) {
+        return db.sql("select status from orders where id = ?").param(id)
+                .query(String.class).single();
+    }
+}
+```
+
+`JsonMapper` is Jackson 3's mapper, which Spring Boot 4 auto-configures; its `writeValueAsString` throws an unchecked `JacksonException`, so no try block is needed.
+
+### The relay: poll, send, mark
+
+The relay runs on a schedule in the orders service, in `OutboxRelay.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+import java.util.UUID;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.RestClient;
+
+@Component
+class OutboxRelay {
+
+    private static final Logger log = LoggerFactory.getLogger(OutboxRelay.class);
+
+    record Row(UUID id, String type, String payload) {}
+
+    private final JdbcClient db;
+    private final RestClient inventory;
+    private final boolean crashAfterSend;
+
+    OutboxRelay(JdbcClient db, RestClient.Builder http,
+                @Value("${inventory.url}") String inventoryUrl,
+                @Value("${outbox.crash-after-send:false}") boolean crashAfterSend) {
+        this.db = db;
+        this.inventory = http.baseUrl(inventoryUrl).build();
+        this.crashAfterSend = crashAfterSend;
+    }
+```
+
+The rest of the same class:
+
+```java
+    @Scheduled(fixedDelay = 500)
+    @Transactional
+    public void relay() {
+        List<Row> batch = db.sql("""
+                select id, type, payload::text as payload
+                from outbox
+                where published_at is null
+                order by created_at
+                limit 10
+                for update skip locked""")
+                .query(Row.class).list();
+        for (Row row : batch) {
+            inventory.post().uri("/events")
+                    .header("Message-Id", row.id().toString())
+                    .header("Message-Type", row.type())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(row.payload())
+                    .retrieve()
+                    .toBodilessEntity();
+            log.info("Sent {} {}", row.type(), row.id());
+            if (crashAfterSend) {
+                log.warn("Simulated crash before marking {} as published", row.id());
+                Runtime.getRuntime().halt(1);
+            }
+            db.sql("update outbox set published_at = now() where id = ?").param(row.id()).update();
+        }
+    }
+}
+```
+
+What each piece does:
+
+- `@Scheduled(fixedDelay = 500)` runs `relay()` half a second after the previous run finishes, so runs never overlap within one instance. It needs `@EnableScheduling` on `OrdersApplication`.
+- `@Transactional` holds the row locks from the `select` until the commit at the end of the method. The scheduler calls the method through the Spring proxy, so the transaction is real.
+- `FOR UPDATE SKIP LOCKED` locks the rows it returns and skips rows another transaction has locked. Run three orders instances and each relay takes a different batch instead of queueing behind the others.
+- If a send throws, the transaction rolls back, the rows stay unpublished, and the next run retries them.
+- The fault-injection lines exist only for the hands-on: `halt(1)` kills the JVM at once, without shutdown hooks, between the send and the update.
+
+The window between send and mark cannot be closed. A crash there means the event was delivered but not recorded, and it will be delivered again. The outbox gives **at-least-once** delivery; exactly-once is something the consumer produces.
+
+<Callout kind="production">
+This relay holds row locks and a database connection while it makes HTTP calls. Keep batches small and the client timeouts short (here `spring.http.clients.read-timeout=2s`), or a slow consumer pins connections in the pool. At higher volume, teams replace polling with change data capture on the outbox table, covered in [search, analytics and change data capture](/learn/data/search-analytics-cdc).
+</Callout>
+
+## The idempotent consumer
+
+Inventory records every message id it has applied, in the same transaction as the effect. Its schema, in the inventory project's `schema.sql`:
+
+```sql
+create table if not exists stock (
+    sku       text primary key,
+    available int  not null check (available >= 0)
+);
+
+create table if not exists reservations (
+    order_id bigint primary key,
+    status   text   not null
+);
+
+create table if not exists processed_message (
+    message_id   uuid        primary key,
+    processed_at timestamptz not null default now()
+);
+
+insert into stock (sku, available) values ('BOOK-1', 10), ('MUG-3', 5)
+    on conflict (sku) do nothing;
+```
+
+The handler, in `OrderPlacedConsumer.java`. The `insert ... on conflict do nothing` is the deduplication: it returns 1 for a new id and 0 for one already seen, and the primary key makes that safe even when two copies arrive at once (the second waits for the first transaction, then sees the conflict):
+
+```java
+package com.example.inventory;
+
+import java.util.UUID;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class OrderPlacedConsumer {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderPlacedConsumer.class);
+    private final JdbcClient db;
+
+    public OrderPlacedConsumer(JdbcClient db) {
+        this.db = db;
+    }
+
+    @Transactional
+    public void handle(UUID messageId, OrderPlaced event) {
+        int fresh = db.sql("insert into processed_message (message_id) values (?) on conflict do nothing")
+                .param(messageId).update();
+        if (fresh == 0) {
+            log.info("Duplicate message {} ignored", messageId);
+            return;
+        }
+        boolean enough = event.lines().stream().allMatch(line ->
+                db.sql("select available from stock where sku = ? for update")
+                        .param(line.sku()).query(Integer.class).optional()
+                        .orElse(0) >= line.quantity());
+        if (enough) {
+            event.lines().forEach(line ->
+                    db.sql("update stock set available = available - ? where sku = ?")
+                            .params(line.quantity(), line.sku()).update());
+        }
+        String status = enough ? "RESERVED" : "REJECTED";
+        db.sql("insert into reservations (order_id, status) values (?, ?)")
+                .params(event.orderId(), status).update();
+        log.info("Message {} applied: order {} {}", messageId, event.orderId(), status);
+    }
+}
+```
+
+Out of stock is a business answer, recorded as `REJECTED`, not an exception. An exception would roll back the `processed_message` row too, and the relay would resend the same message forever.
+
+The endpoint the relay calls, in `EventController.java`. A duplicate also gets 204: for the sender, "already applied" is success:
+
+```java
+package com.example.inventory;
+
+import java.util.UUID;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class EventController {
+
+    private final OrderPlacedConsumer consumer;
+
+    EventController(OrderPlacedConsumer consumer) {
+        this.consumer = consumer;
+    }
+
+    @PostMapping("/events")
+    ResponseEntity<Void> receive(@RequestHeader("Message-Id") UUID messageId,
+                                 @RequestBody OrderPlaced event) {
+        consumer.handle(messageId, event);
+        return ResponseEntity.noContent().build();
+    }
+}
+```
+
+Inventory keeps its own copy of `OrderPlaced` (the same record in `com.example.inventory`), not a shared jar.
+
+<SequenceDiagram
+  title="Outbox delivery with a relay crash and redelivery"
+  actors={["Orders API", "Orders DB", "Relay", "Inventory", "Inventory DB"]}
+  messages={[
+    { from: "Orders API", to: "Orders DB", label: "insert order + outbox row, commit" },
+    { from: "Relay", to: "Orders DB", label: "select ... for update skip locked" },
+    { from: "Relay", to: "Inventory", label: "POST /events, Message-Id m1" },
+    { from: "Inventory", to: "Inventory DB", label: "insert m1, take stock, commit" },
+    { from: "Inventory", to: "Relay", label: "204", kind: "reply" },
+    { from: "Relay", to: "Relay", label: "crash before marking m1", kind: "fail" },
+    { note: "The relay's transaction rolls back: m1 is still unpublished." },
+    { from: "Relay", to: "Orders DB", label: "after restart: select, gets m1" },
+    { from: "Relay", to: "Inventory", label: "POST /events, Message-Id m1" },
+    { from: "Inventory", to: "Inventory DB", label: "insert m1: conflict, 0 rows" },
+    { from: "Inventory", to: "Relay", label: "204 (duplicate ignored)", kind: "reply" },
+    { from: "Relay", to: "Orders DB", label: "set published_at, commit" },
+  ]}
+  caption="Delivery happens twice; the effect happens once, because the dedup row commits with the effect."
+/>
+
+## Spring Modulith's registry: an outbox for the modular case
+
+While orders and inventory are still [modules in one application](/learn/spring-microservices/monolith-to-microservices), Spring Modulith 2.2 gives you most of this for free. Add `spring-modulith-starter-jdbc`, publish an event with `ApplicationEventPublisher.publishEvent(...)` inside a `@Transactional` method, and listen with `@ApplicationModuleListener`, which is shorthand for an `@Async`, `@TransactionalEventListener` running in its own new transaction.
+
+The **event publication registry** writes one row per interested listener to the `event_publication` table as part of the publishing transaction, with the serialised event. When the listener succeeds, the row is marked completed; when it throws, the row stays incomplete. Run against Postgres, after one successful and one failing listener, the table looked like this (the `id`, `listener_id` and date columns omitted):
+
+```text
+ event_type                           | serialized_event                  | completion_date               | status    | completion_attempts
+--------------------------------------+-----------------------------------+-------------------------------+-----------+---------------------
+ com.example.orders.order.OrderPlaced | {"orderId":1,"customerId":"c-42"} | 2026-12-05 18:08:09.727354+00 | COMPLETED |                   1
+ com.example.orders.order.OrderPlaced | {"orderId":2,"customerId":"fail"} |                               | FAILED    |                   1
+```
+
+Incomplete publications are resubmitted on restart with `spring.modulith.events.republish-outstanding-events-on-restart=true`, or from code through `IncompleteEventPublications` and `FailedEventPublications`. `spring.modulith.events.completion-mode` chooses whether completed rows are kept (`UPDATE`, the default, so purge them), deleted or archived. `@Externalized` on an event type forwards it to Kafka, AMQP or JMS through the same registry. The listener is still at-least-once, so it must still be idempotent, and the Modulith reference itself says the built-in externalization lacks features of a full outbox implementation; since 2.1 it can delegate to the Namastack Outbox or JobRunr instead.
+
+## A saga for place-order, with compensation
+
+Placing an order really has three steps in three services: reserve stock, take payment, confirm. Each step is a local transaction; if a later step fails, earlier ones are undone by a **compensating** action. An orchestrated saga keeps that sequence in one place. In orders, the two remote steps sit behind interfaces, in `StockReservations.java` and `Payments.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+public interface StockReservations {
+
+    /** Idempotent per orderId. Returns false if stock is short. */
+    boolean reserve(long orderId, List<OrderPlaced.Line> lines);
+
+    /** Idempotent per orderId. Releasing an unknown reservation is a no-op. */
+    void release(long orderId);
+}
+```
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+
+public interface Payments {
+
+    /** Idempotent per orderId. Returns false if the payment is declined. */
+    boolean charge(long orderId, String customerId, BigDecimal amount);
+}
+```
+
+The orchestrator, in `PlaceOrderSaga.java`, records each state in the `orders` row before moving on:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+
+@Service
+public class PlaceOrderSaga {
+
+    private final JdbcClient db;
+    private final StockReservations stock;
+    private final Payments payments;
+
+    public PlaceOrderSaga(JdbcClient db, StockReservations stock, Payments payments) {
+        this.db = db;
+        this.stock = stock;
+        this.payments = payments;
+    }
+
+    public void run(long orderId, String customerId, List<OrderPlaced.Line> lines, BigDecimal amount) {
+        if (!stock.reserve(orderId, lines)) {
+            mark(orderId, "REJECTED");
+            return;
+        }
+        mark(orderId, "STOCK_RESERVED");
+        if (!payments.charge(orderId, customerId, amount)) {
+            stock.release(orderId);
+            mark(orderId, "CANCELLED");
+            return;
+        }
+        mark(orderId, "CONFIRMED");
+    }
+
+    private void mark(long orderId, String status) {
+        db.sql("update orders set status = ? where id = ?").params(status, orderId).update();
+    }
+}
+```
+
+The saga is not part of the hands-on project: it needs real implementations of the two interfaces (for example `@HttpExchange` clients, as in [service-to-service communication](/learn/spring-microservices/service-communication)). Three rules make it safe in production:
+
+- **Every step is idempotent per `orderId`**, so a recovery job can re-run a saga stuck in `STOCK_RESERVED` after a crash, without double charging.
+- **An exception is not a "no".** If `charge` times out, the payment may have gone through. Leave the order in `STOCK_RESERVED` and retry with the same key; compensate only on a definite decline.
+- **Compensation is a new action, not a rollback.** Releasing stock is a forward step that inventory must accept even if the stock has since changed.
+
+For long waits, human steps or many branches, a [durable workflow engine](/learn/distributed/durable-workflows) keeps this state for you.
+
+## What the user sees meanwhile
+
+Eventual consistency is a product decision as much as a technical one. `POST /orders` answers `202 Accepted` with status `PENDING`, not 201 with `CONFIRMED`, because nothing is confirmed yet. The client polls `GET /orders/{id}` (or gets a push) until the state is `CONFIRMED`, `REJECTED` or `CANCELLED`. Show "Order received, confirming stock" rather than a spinner that implies a failure, and send the confirmation email from the `CONFIRMED` transition, not from the first request.
+
+## Hands-on
+
+You need a JDK 25, Docker and `curl`.
+
+1. Start Postgres and create a second database for inventory:
+
+```bash
+docker run -d --name postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=orders -p 5432:5432 postgres:19.0
+docker exec postgres psql -U postgres -c 'create database inventory'
+```
+
+2. Generate both projects:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,jdbc,postgresql,spring-restclient -o orders.zip
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=inventory -d name=inventory -d packageName=com.example.inventory -d dependencies=web,jdbc,postgresql -o inventory.zip
+unzip orders.zip -d orders
+unzip inventory.zip -d inventory
+```
+
+3. In orders, add `schema.sql`, `OrderPlaced.java`, `OrderPlacement.java` and `OutboxRelay.java` (both blocks) from above, add `@EnableScheduling` (from `org.springframework.scheduling.annotation`) to `OrdersApplication`, and this controller in `OrderController.java`:
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+import java.util.List;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/orders")
+class OrderController {
+
+    record PlaceOrder(String customerId, List<OrderPlaced.Line> lines) {}
+
+    record OrderStatus(long id, String status) {}
+
+    private final OrderPlacement orders;
+
+    OrderController(OrderPlacement orders) {
+        this.orders = orders;
+    }
+
+    @PostMapping
+    ResponseEntity<OrderStatus> place(@RequestBody PlaceOrder request) {
+        long id = orders.place(request.customerId(), request.lines());
+        return ResponseEntity.accepted().location(URI.create("/orders/" + id))
+                .body(new OrderStatus(id, "PENDING"));
+    }
+
+    @GetMapping("/{id}")
+    OrderStatus get(@PathVariable long id) {
+        return new OrderStatus(id, orders.status(id));
+    }
+}
+```
+
+Orders' `application.properties`:
+
+```properties
+spring.application.name=orders
+spring.datasource.url=jdbc:postgresql://localhost:5432/orders
+spring.datasource.username=postgres
+spring.datasource.password=postgres
+spring.sql.init.mode=always
+inventory.url=http://localhost:8081
+spring.http.clients.connect-timeout=500ms
+spring.http.clients.read-timeout=2s
+```
+
+`spring.sql.init.mode=always` runs `schema.sql` against Postgres at startup; in a real service use [Flyway](/learn/spring-data/database-migrations).
+
+4. In inventory, add its `schema.sql`, `OrderPlacedConsumer.java`, `EventController.java` and a copy of `OrderPlaced.java` with `package com.example.inventory;`. Its `application.properties`:
+
+```properties
+spring.application.name=inventory
+server.port=8081
+spring.datasource.url=jdbc:postgresql://localhost:5432/inventory
+spring.datasource.username=postgres
+spring.datasource.password=postgres
+spring.sql.init.mode=always
+```
+
+5. Start inventory with `./mvnw spring-boot:run`. Start orders with the crash switch on:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments=--outbox.crash-after-send=true
+```
+
+6. Place an order:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","lines":[{"sku":"BOOK-1","quantity":2}]}'
+```
+
+```text
+HTTP/1.1 202
+Location: /orders/1
+Content-Type: application/json
+
+{"id":1,"status":"PENDING"}
+```
+
+Within a second the orders process dies. Its last lines, with timestamps and thread names trimmed:
+
+```text
+INFO  com.example.orders.OutboxRelay : Sent OrderPlaced 20c31559-7763-458b-aff8-4d152550c113
+WARN  com.example.orders.OutboxRelay : Simulated crash before marking 20c31559-7763-458b-aff8-4d152550c113 as published
+```
+
+Maven then reports `Process terminated with exit code: 1`. That is the simulated crash, not a build problem.
+
+7. Look at both databases:
+
+```bash
+docker exec postgres psql -U postgres -d orders -c 'select id, type, published_at from outbox'
+docker exec postgres psql -U postgres -d inventory -c 'select * from processed_message' -c 'select * from stock' -c 'select * from reservations'
+```
+
+The outbox row is unpublished, but inventory has applied it (your ids and times differ):
+
+```text
+                  id                  |    type     | published_at 
+--------------------------------------+-------------+--------------
+ 20c31559-7763-458b-aff8-4d152550c113 | OrderPlaced | 
+
+              message_id              |         processed_at          
+--------------------------------------+-------------------------------
+ 20c31559-7763-458b-aff8-4d152550c113 | 2026-12-05 18:06:30.075252+00
+
+  sku   | available 
+--------+-----------
+ MUG-3  |         5
+ BOOK-1 |         8
+
+ order_id |  status  
+----------+----------
+        1 | RESERVED
+```
+
+8. Restart orders without the switch (`./mvnw spring-boot:run`). The relay sends the row again, and inventory logs:
+
+```text
+INFO  c.example.inventory.OrderPlacedConsumer : Duplicate message 20c31559-7763-458b-aff8-4d152550c113 ignored
+```
+
+9. Run the two queries from step 7 again. The outbox row now has `published_at` set, `processed_message` still has one row, `BOOK-1` is still 8 and there is still one reservation: delivered twice, applied once.
+
+10. Clean up with `docker rm -f postgres`.
+
+## Common mistakes
+
+**Calling the broker inside `@Transactional` and calling it safe.** Symptom: orders with no reservation after a deploy, or reservations for orders that do not exist. The annotation covers the database only. Fix: the outbox.
+
+**Throwing on a business rejection in the consumer.** Symptom: the relay logs `Unexpected error occurred in scheduled task` every 500 ms for one message, and every message behind it waits. Fix: record rejections as data; reserve exceptions for faults you expect to clear.
+
+**Deduplicating outside the transaction.** Symptom: after a crash between "mark processed" and "apply", a message is marked done but its stock was never taken. Fix: the dedup insert and the effect commit together.
+
+**No retry backoff in the relay.** Symptom: while inventory is down, the orders log fills with a stack trace twice a second. The fixed 500 ms delay keeps retrying; nothing is lost, but the noise hides other errors. Fix: back off per row, using an attempt count and a next-attempt time on the outbox row.
+
+**Never cleaning the tables.** Symptom: `outbox` and `processed_message` grow forever. Fix: delete published outbox rows after a retention period, and keep dedup ids at least as long as a message can be redelivered.
+
+**Sharing the database "temporarily".** Symptom: inventory reads `orders` directly for a report, and a column rename breaks it. Fix: a read model fed by events, or an API call.
+
+## Checklist
+
+- [ ] No service reads or writes another service's tables.
+- [ ] Every state change that other services must learn about writes an outbox row in the same transaction.
+- [ ] The relay uses `FOR UPDATE SKIP LOCKED` (or CDC), small batches and client timeouts.
+- [ ] Every consumer records message ids in the same transaction as its effect.
+- [ ] Business rejections are recorded as outcomes, not thrown as exceptions.
+- [ ] Each saga step is idempotent per business key, and a timeout is retried, not compensated.
+- [ ] Orders, payments and reservations expose their pending states to clients and support.
+- [ ] Outbox and dedup tables have a retention job.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The relay sends m1, inventory applies it and returns 204, then the relay's database connection drops before its commit. What happens next?",
+      options: [
+        "m1 is lost, because the relay already sent it",
+        "The relay sends m1 again later; inventory finds m1 in processed_message and ignores it",
+        "Inventory rolls back its reservation because the relay failed",
+        "Postgres marks m1 published anyway",
+      ],
+      answer: 1,
+      why: "The relay's transaction rolls back, so published_at stays null and the row is sent again. The consumer's committed dedup row turns the second delivery into a no-op.",
+    },
+    {
+      q: "Two orders instances run the relay at the same moment. Without SKIP LOCKED (plain FOR UPDATE), what do you expect?",
+      options: [
+        "Both send every row, doubling messages",
+        "The second relay blocks until the first commits, then finds the rows published and does nothing useful",
+        "A deadlock error on every run",
+      ],
+      answer: 1,
+      why: "FOR UPDATE waits for the first transaction's locks; after it commits, the rows no longer match published_at is null. SKIP LOCKED lets the second relay take other rows instead of waiting.",
+    },
+    {
+      q: "The consumer throws an exception when stock is short. One order asks for 9 mugs with 5 in stock. What do you see?",
+      options: [
+        "The order is rejected once",
+        "The same message is resent every run forever, and its processed_message insert never commits",
+        "Inventory reserves 5 mugs",
+        "The relay marks the message published and moves on",
+      ],
+      answer: 1,
+      why: "The exception rolls back the whole transaction including the dedup row, inventory answers 500, the relay rolls back too, and the next run sends it again. Record REJECTED instead.",
+    },
+    {
+      q: "In the saga, payments.charge throws a timeout. What should the orchestrator do?",
+      options: [
+        "Release the stock and mark the order CANCELLED",
+        "Mark the order CONFIRMED, since most payments succeed",
+        "Leave it in STOCK_RESERVED and retry the charge with the same orderId as idempotency key",
+        "Retry with a new idempotency key to be safe",
+      ],
+      answer: 2,
+      why: "A timeout means the outcome is unknown; the customer may have been charged. Retrying with the same key either completes it or returns the earlier result. A new key risks a double charge.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Working with Application Events](https://docs.spring.io/spring-modulith/reference/events.html), Spring Modulith reference. The event publication registry, completion modes, resubmission and externalization.
+- [SELECT: the locking clause](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE), PostgreSQL documentation. What `FOR UPDATE` and `SKIP LOCKED` lock and skip.
+- [Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html), Chris Richardson. The pattern with its relay variants.
+- [Pattern: Saga](https://microservices.io/patterns/data/saga.html), Chris Richardson. Choreography and orchestration compared.
+- [JdbcClient](https://docs.spring.io/spring-framework/reference/data-access/jdbc/core.html#jdbc-JdbcClient), Spring Framework reference. The fluent JDBC API used throughout.

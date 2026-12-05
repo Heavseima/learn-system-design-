@@ -1,0 +1,214 @@
+export const reviewed = "2026-12";
+
+Checked against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3.1, Hibernate ORM 7.4, HikariCP 7.1, embedded Tomcat 11) on Java 25, in December 2026. Property names and defaults come from the configuration metadata shipped in the 4.2.0 jars and the [application properties appendix](https://docs.spring.io/spring-boot/appendix/application-properties/index.html); startup messages are the strings in Boot's own failure analysers. Find the row, read the sharp edge, and follow the link to the lesson when you need the why. A blank default means Boot sets none and the library's own behaviour applies, as the row says.
+
+## Core annotations and what they actually do
+
+Taught in [how Spring Boot works](/learn/spring-core/how-spring-boot-works), [dependency injection](/learn/spring-core/dependency-injection) and [configuration and profiles](/learn/spring-core/configuration-and-profiles).
+
+| Annotation | What it does | Sharp edge |
+| --- | --- | --- |
+| `@SpringBootApplication` | `@SpringBootConfiguration` plus `@EnableAutoConfiguration` plus `@ComponentScan` of its own package and below | Classes outside that package tree are never scanned |
+| `@Component`, `@Service`, `@Repository` | Register the class as a bean; `@Repository` also translates persistence exceptions | `@Service` adds no behaviour; it is a label |
+| `@Configuration` with `@Bean` | Declares beans in code; by default the class is proxied so `@Bean` methods calling each other return the same singleton | With `proxyBeanMethods = false` an inter-bean call creates a new instance |
+| `@ConfigurationProperties("orders")` | Binds `orders.*` into a record or class, type-checked, with relaxed names | Needs `@ConfigurationPropertiesScan` or `@EnableConfigurationProperties` to register |
+| `@Value("${orders.limit}")` | Injects one property or SpEL result | No type-safe grouping, no metadata, easy to typo |
+| `@Profile("local")` | Bean exists only when that profile is active | Activate with `spring.profiles.active`, not by naming files alone |
+| `@Primary`, `@Qualifier("name")` | Pick one bean when several match a type | Without either, two candidates fail startup |
+
+### Conditional
+
+| Annotation | Bean is created when | Sharp edge |
+| --- | --- | --- |
+| `@ConditionalOnProperty(name = "x", havingValue = "true")` | The property has that value | Missing property means no bean unless `matchIfMissing = true` |
+| `@ConditionalOnBooleanProperty("x")` | The property is `true` | Clearer than `havingValue` strings for flags |
+| `@ConditionalOnClass(Foo.class)` | `Foo` is on the classpath | Use `name = "..."` when the class may be absent at compile time |
+| `@ConditionalOnMissingBean` | No bean of that type exists yet | Only reliable in auto-configuration, which runs after your beans |
+| `@ConditionalOnBean` | A bean of that type exists | Order-sensitive in user configuration for the same reason |
+
+### Web mapping and binding
+
+Taught in [building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
+
+| Annotation | What it does | Sharp edge |
+| --- | --- | --- |
+| `@RestController` | `@Controller` plus `@ResponseBody`: return values are written as JSON | Returning a `String` writes that string, not a view |
+| `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping` | Map a method and path; Framework 7 adds a `version` attribute for API versioning | Two methods matching the same path and method fail at startup |
+| `@PathVariable`, `@RequestParam`, `@RequestHeader` | Bind URI segments, query parameters and headers | A missing required `@RequestParam` is a 400, not `null` |
+| `@RequestBody` | Reads the body with Jackson into a record | Unparseable JSON is a 400 before your code runs |
+| `@ResponseStatus(HttpStatus.CREATED)` | Fixed status for a handler or an exception class | Use `ResponseEntity` when you also need a `Location` header |
+| `@RestControllerAdvice` with `@ExceptionHandler` | Maps exceptions to responses for all controllers | Errors thrown in filters never reach it |
+
+### Validation
+
+Taught in [validation and error handling](/learn/spring-core/validation-and-error-handling). Needs `spring-boot-starter-validation`.
+
+| Annotation | What it does | Sharp edge |
+| --- | --- | --- |
+| `@Valid` on a `@RequestBody` | Runs Bean Validation on the body; failure is `MethodArgumentNotValidException`, a 400 | Without `@Valid` the constraints on the record are ignored |
+| `@NotNull`, `@NotBlank`, `@Size`, `@Positive`, `@Email` | Constraints from `jakarta.validation.constraints` | `@NotNull` accepts an empty string; `@NotBlank` does not |
+| `@Valid` on a field | Cascades validation into a nested object or list elements | Missing it means nested objects are not checked |
+| `@Validated` on a class | Enables method validation on parameters of a Spring bean | Self-calls bypass it, like every proxy |
+
+### Transactions, scheduling and async
+
+Taught in [transactions in Spring](/learn/spring-data/transactions-in-spring) and [async, scheduling and messaging](/learn/spring-production/async-scheduling-and-messaging).
+
+| Annotation | What it does | Sharp edge |
+| --- | --- | --- |
+| `@Transactional` | Wraps a public method in a transaction through a proxy | Rolls back on unchecked exceptions and errors only, not checked ones, unless `rollbackFor` says so |
+| `@Transactional(readOnly = true)` | Marks the transaction read-only for Hibernate and the JDBC connection | A hint, not a guard: whether a stray write is rejected depends on the driver and database |
+| `@EnableScheduling` with `@Scheduled(fixedDelay = ...)` | Runs a method on a timer; also `fixedRate` and `cron` | Every instance runs it; a cluster needs a lock |
+| `@EnableAsync` with `@Async` | Runs the method on a task executor and returns at once | A call from the same class runs synchronously |
+| `@EnableResilientMethods` with `@Retryable`, `@ConcurrencyLimit` | Framework 7 retry with backoff and jitter, and a concurrency cap ([HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience)) | No circuit breaker in the framework |
+
+Every annotation in this section, plus the security ones below, works through a proxy. A call from one method of a bean to another method of the same bean skips the proxy, so the annotation does nothing.
+
+### Security method annotations
+
+Taught in [Spring Security fundamentals](/learn/spring-production/spring-security-fundamentals).
+
+| Annotation | What it does | Sharp edge |
+| --- | --- | --- |
+| `@EnableMethodSecurity` | Turns on `@PreAuthorize` and `@PostAuthorize` | Without it those annotations are silently ignored |
+| `@PreAuthorize("hasRole('ADMIN')")` | Checks an expression before the method; denial is a 403 on HTTP | `hasRole('ADMIN')` looks for the authority `ROLE_ADMIN` |
+| `@PostAuthorize("returnObject.owner == authentication.name")` | Checks after the method returns | The method has already run, including its side effects |
+| `@Secured`, `@RolesAllowed` | Role checks without expressions | Off unless `securedEnabled` or `jsr250Enabled` is set on `@EnableMethodSecurity` |
+
+## Test slices and what each loads
+
+Taught in [testing Spring applications](/learn/spring-core/testing-spring-applications). In Boot 4 each slice lives in its technology's test module, pulled in by that starter's `-test` companion (for example `spring-boot-starter-webmvc-test`).
+
+| Annotation | Loads | Use for |
+| --- | --- | --- |
+| `@SpringBootTest` | The whole application context, with a mock web environment by default | End-to-end wiring; add `webEnvironment = RANDOM_PORT` for real HTTP |
+| `@WebMvcTest(OrderController.class)` | MVC infrastructure, the named controllers, `@ControllerAdvice`, filters, converters; `MockMvcTester` | Mapping, validation, status codes, headers; services must be `@MockitoBean` |
+| `@DataJpaTest` | JPA, Hibernate, repositories and a `DataSource`; each test rolls back | Queries, mappings, constraints |
+| `@JdbcTest` | `DataSource`, `JdbcTemplate`, `JdbcClient`, transactions | Plain SQL access code |
+| `@JsonTest` | Jackson and `JacksonTester` | The JSON shape of a record |
+| `@RestClientTest` | `RestClient` and `RestTemplate` builders with `MockRestServiceServer` | Outbound HTTP client code |
+| `@WebFluxTest`, `@DataMongoTest`, `@DataRedisTest`, `@GraphQlTest` | The same idea for those stacks | Only when you use that stack |
+
+| Supporting annotation | What it does | Sharp edge |
+| --- | --- | --- |
+| `@MockitoBean`, `@MockitoSpyBean` | Replace or spy on a bean in the test context (Spring Framework) | `@MockBean` was removed in Boot 4; this is the replacement |
+| `@AutoConfigureMockMvc` | Adds MockMvc to a `@SpringBootTest` | Without it, injecting `MockMvcTester` into a full test fails |
+| `@ServiceConnection` on a container `@Bean` | Points the `DataSource` (or Redis, Kafka) at a Testcontainers container | Overrides any `spring.datasource.*` you set |
+| `@AutoConfigureTestDatabase` | Controls whether a slice swaps in an embedded database | Default `Replace.NON_TEST` keeps a connection the test defined |
+
+Every distinct set of mocks, profiles or properties starts a new cached context, so vary them as little as possible across test classes.
+
+## Configuration properties reached for most
+
+Taught in [configuration and profiles](/learn/spring-core/configuration-and-profiles). Defaults as of Boot 4.2.0.
+
+| Property | Default | Note |
+| --- | --- | --- |
+| `server.port` | `8080` | `0` picks a random free port |
+| `server.tomcat.threads.max` | `200` | Ceiling on concurrent platform-thread requests |
+| `server.tomcat.max-connections` | `8192` | Connections accepted beyond the thread count wait here |
+| `server.shutdown` | `graceful` | Stops accepting, lets in-flight requests finish |
+| `spring.lifecycle.timeout-per-shutdown-phase` | `30s` | Keep below the pod's termination grace period |
+| `spring.web.error.include-stacktrace` | `never` | Moved from `server.error.*` in Boot 4.0; the old name no longer binds |
+| `spring.mvc.problemdetails.enabled` | `false` | `true` makes MVC's own errors RFC 9457 problem bodies |
+| `spring.threads.virtual.enabled` | `false` | `true` runs Tomcat requests and task executors on virtual threads ([virtual threads](/learn/spring-production/virtual-threads-and-performance)) |
+| `spring.main.keep-alive` | `false` | Keeps the JVM alive with virtual threads and no other non-daemon thread |
+
+### Data, JPA and Jackson
+
+Taught in [JPA and repositories](/learn/spring-data/jpa-and-repositories) and [connection pools and performance](/learn/spring-data/connection-pools-and-performance). Pool defaults are HikariCP's own (7.1.0), which Boot does not override.
+
+| Property | Default | Note |
+| --- | --- | --- |
+| `spring.datasource.url`, `.username`, `.password` | none | Without a URL and no embedded database on the classpath, startup fails |
+| `spring.datasource.hikari.maximum-pool-size` | `10` | Size from the database's connection limit divided by instances |
+| `spring.datasource.hikari.minimum-idle` | same as maximum | A fixed-size pool, which Hikari recommends |
+| `spring.datasource.hikari.connection-timeout` | `30000` ms | How long a request waits for a connection before failing |
+| `spring.datasource.hikari.max-lifetime` | `1800000` ms (30 min) | Set a few seconds below any connection time limit the database or a proxy imposes |
+| `spring.jpa.open-in-view` | `true` | Holds a connection for the whole request and logs a warning; set `false` |
+| `spring.jpa.hibernate.ddl-auto` | `create-drop` for an embedded database with no migration tool, otherwise `none` | Use Flyway or Liquibase in production, `validate` at most |
+| `spring.jpa.show-sql` | `false` | Prints to stdout; prefer `logging.level.org.hibernate.SQL=debug` |
+| `spring.jackson.default-property-inclusion` | not set (Jackson includes all) | `non_null` drops null fields |
+| `spring.jackson.use-jackson2-defaults` | `false` | `true` restores Boot's Jackson 2 defaults during an upgrade |
+
+Jackson 3 writes `java.time` values as ISO-8601 strings by default (`DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS` is off), so `Instant` comes out as `"2026-12-06T10:00:00Z"`.
+
+### Actuator, logging
+
+Taught in [Actuator and observability](/learn/spring-production/actuator-and-observability).
+
+| Property | Default | Note |
+| --- | --- | --- |
+| `management.endpoints.web.exposure.include` | `health` | List endpoints explicitly; never `*` on a reachable port |
+| `management.server.port` | same as `server.port` | A separate port keeps Actuator off the public listener |
+| `management.endpoint.health.show-details` | `never` | `when-authorized` for operators |
+| `management.endpoint.health.probes.enabled` | `true` | Serves `/actuator/health/liveness` and `/actuator/health/readiness` |
+| `management.endpoint.health.probes.add-additional-paths` | `false` | `true` also serves `/livez` and `/readyz` on the main port |
+| `logging.level.<logger>` | root at `INFO` | `logging.level.com.example.orders=debug` |
+| `logging.structured.format.console` | not set (plain text) | `ecs`, `gelf` or `logstash` for JSON logs |
+| `logging.file.name` | not set (console only) | Containers should log to stdout |
+
+## Maven wrapper commands of daily use
+
+Taught in [project setup and structure](/learn/spring-core/project-setup-and-structure).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `./mvnw spring-boot:run` | Compiles and runs the app | Add `-Dspring-boot.run.profiles=local` for a profile |
+| `./mvnw spring-boot:test-run` | Runs the app with test classpath and its `main` (for Testcontainers at dev time) | Needs a test main class |
+| `./mvnw test` | Compiles and runs unit and slice tests (Surefire) | Does not run `*IT` integration tests |
+| `./mvnw verify` | Tests, packages, runs integration tests (Failsafe, if configured) | This is what CI should run |
+| `./mvnw test -Dtest=OrderControllerTest` | Runs one test class; `Class#method` for one method | A class name that matches nothing fails the build |
+| `./mvnw package -DskipTests` | Builds the executable jar in `target/` | `-Dmaven.test.skip=true` also skips compiling tests |
+| `./mvnw spring-boot:build-image` | Builds an OCI image with Cloud Native Buildpacks | Needs a running Docker daemon |
+| `./mvnw dependency:tree` | Shows resolved dependencies | Pipe through `grep` to find who brought a jar in |
+
+## Actuator endpoints and whether to expose them
+
+Taught in [Actuator and observability](/learn/spring-production/actuator-and-observability). Only `health` is exposed over HTTP by default.
+
+| Endpoint | Shows | Expose? |
+| --- | --- | --- |
+| `health` | Status for load balancers and probes | Yes; details `never` or `when-authorized` |
+| `info` | Build and Git info you configure | Yes, if it holds nothing sensitive |
+| `prometheus`, `metrics` | Metrics for scraping, and a browser for them | On the management port, to the scraper only |
+| `loggers` | Log levels, and accepts writes to change them | Only behind authentication |
+| `env`, `configprops` | Property sources and bound properties; values masked by default | Only behind authentication |
+| `beans`, `conditions`, `mappings`, `sbom`, `threaddump`, `startup`, `scheduledtasks` | Internals useful for diagnosis | Only behind authentication, ideally not at all in production |
+| `heapdump`, `shutdown` | Memory dump with every secret in it; stops the app | Never on a reachable port; access is `none` by default in Boot 4.2 |
+
+## HTTP status by situation for a REST API
+
+Taught in [API design](/learn/foundations/api-design) and [validation and error handling](/learn/spring-core/validation-and-error-handling).
+
+| Situation | Status | Spring detail |
+| --- | --- | --- |
+| Read succeeded | 200 | Default for a returned body |
+| Created a resource | 201 with `Location` | `ResponseEntity.created(uri).body(...)` |
+| Accepted for later processing | 202 | Return a status URL |
+| Deleted, or updated with nothing to return | 204 | `ResponseEntity.noContent().build()` |
+| Body fails validation, or JSON cannot be parsed | 400 | `MethodArgumentNotValidException`, `HttpMessageNotReadableException` |
+| No or invalid credentials | 401 | Spring Security's entry point, with `WWW-Authenticate` |
+| Authenticated but not allowed | 403 | `AccessDeniedException` from URL or method rules |
+| Resource or route not found | 404 | Throw your own exception and map it in the advice |
+| Wrong method on an existing path | 405 | Raised by MVC with an `Allow` header |
+| Duplicate, or state conflict | 409 | Map unique-constraint and optimistic-lock failures yourself; unmapped they are 500 |
+| `If-Match` version does not match | 412 | Compare the `ETag` in the handler |
+| Unsupported `Content-Type` | 415 | Raised by MVC |
+| Rate limited | 429 with `Retry-After` | From your limiter or gateway |
+| Overloaded or a dependency is down | 503 with `Retry-After` | From your advice or shedding filter |
+
+## Common startup failures
+
+Messages as printed by Boot 4.2's failure analysers under `APPLICATION FAILED TO START`.
+
+| Message begins | Cause | Fix |
+| --- | --- | --- |
+| `Web server failed to start. Port 8080 was already in use.` | Another process holds the port | Stop it, or set `server.port` |
+| `Failed to configure a DataSource: 'url' attribute is not specified and no embedded datasource could be configured.` | A JDBC starter is present but no `spring.datasource.url` | Set the URL, activate the profile that has it, or remove the starter |
+| `Parameter 0 of constructor in ... required a bean of type '...' that could not be found.` | The class is not scanned, is behind a false condition or profile, or is missing from a test slice | Move it under the main package, check the profile, or `@MockitoBean` it in the slice |
+| `Parameter 0 of constructor in ... required a single bean, but 2 were found:` | Two beans of one type | `@Primary` on one, or `@Qualifier` at the injection point |
+| `The dependencies of some of the beans in the application context form a cycle:` | A constructor cycle; circular references are prohibited by default | Break the cycle; `spring.main.allow-circular-references=true` is the last resort |
+| `Binding to target ... failed:` | A `@ConfigurationProperties` value fails validation or conversion | Fix the property value the message names |
+| `The bean '...' ... could not be registered.` | Two beans share a name and overriding is disabled | Rename one; overriding is off by default |
+| `Schema validation: missing table [orders]` | `ddl-auto=validate` and the migration did not create the table (Hibernate 7 wording) | Run or fix the Flyway migration, check the schema and table name |

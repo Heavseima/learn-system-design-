@@ -1,0 +1,188 @@
+export const reviewed = "2026-12";
+
+Checked in December 2026 against Docker Engine 29.9 and Docker Compose 5.7, by running each Docker command or its `--help` on a real install, and against the kubectl 1.37 reference on kubernetes.io for every `kubectl` command. Each row says what the command does and the one sharp edge that catches people. Names follow the order service used across the DevOps path: an image `orders:1.0.0`, a container or Deployment `orders`, namespace `orders`. Where a row says "destroys", that data does not come back.
+
+## Building and inspecting images
+
+Taught in [writing Dockerfiles](/learn/containers/writing-dockerfiles) and [how containers work](/learn/containers/how-containers-work).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `docker build -t orders:1.0.0 .` | Builds with BuildKit from `./Dockerfile`, sending `.` as the context | No `.dockerignore` means `target/`, `.git` and secrets go into the context |
+| `docker build --target build -t orders:build .` | Stops at one stage of a multi-stage file | Later stages are skipped, so do not ship this tag |
+| `docker build --platform linux/amd64 -t orders:1.0.0 .` | Builds for another CPU architecture | An arm64 image on an amd64 node fails with `exec format error` |
+| `docker build --no-cache -t orders:1.0.0 .` | Rebuilds every layer | Slow; usually you want to fix layer order instead |
+| `docker build --check .` | Runs build checks without building | Catches `SecretsUsedInArgOrEnv` and shell-form `CMD` (`JSONArgsRecommended`) |
+| `docker image ls --digests` | Lists images with their content digests | A tag can move; a digest cannot |
+| `docker image history --no-trunc orders:1.0.0` | Shows each layer and the instruction that made it | Anything in `ARG` or `ENV` is readable here |
+| `docker image inspect orders:1.0.0` | Full metadata: entrypoint, env, user, layers | Env values are in plain text |
+
+## Running, inspecting, logging and exec
+
+Taught in [how containers work](/learn/containers/how-containers-work) and [Linux for backend engineers](/learn/containers/linux-for-backend-engineers).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `docker run -d --name orders -p 127.0.0.1:8080:8080 orders:1.0.0` | Starts detached and publishes a port on loopback only | Without the address, the port is published on every host interface and bypasses `ufw` |
+| `docker run --rm -it orders:1.0.0 sh` | Throwaway interactive container | `--rm` deletes it on exit, logs included |
+| `docker run -m 512m --cpus 1 ...` | Memory and CPU limits | Exceeding memory is an OOM kill, exit 137 |
+| `docker run --init ...` | Runs a tiny init as PID 1 that forwards signals | Without it, a process that ignores `SIGTERM` as PID 1 is killed after the stop timeout |
+| `docker ps -a` | Lists containers, including stopped ones | Without `-a` a crashed container seems to have vanished |
+| `docker logs -f --tail 100 --since 10m orders` | Streams the last lines of stdout and stderr | Only sees what the process writes to stdout and stderr, not log files |
+| `docker exec -it orders sh` | Runs a shell in the running container | Distroless and minimal images have no shell |
+| `docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' orders` | Exit code and whether the kernel OOM-killed it | `137 false` means killed by a signal, not memory |
+| `docker stats --no-stream` | One snapshot of CPU, memory, network per container | With no memory limit, the LIMIT column shows the host's total memory |
+| `docker stop -t 30 orders` | Sends `SIGTERM`, then `SIGKILL` after 30 s (default 10 s) | Shorter than your app's graceful shutdown means cut requests |
+
+## Networks and volumes
+
+Taught in [container networking and storage](/learn/containers/container-networking-and-storage).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `docker network create orders-net` | A user-defined bridge with DNS by container name | The default bridge has no name resolution |
+| `docker run --network orders-net --name db ...` | Joins the network; others reach it as `db` | `localhost` inside a container is that container |
+| `docker network inspect orders-net` | Subnet, gateway, attached containers | Containers on different user networks cannot talk |
+| `docker volume create pgdata` | A named volume managed by Docker | Survives `docker rm`; removed only explicitly or by prune with `-a` |
+| `docker run -v pgdata:/var/lib/postgresql ...` | Mounts a named volume | Mount at the path the image expects, or data lands in an anonymous volume |
+| `docker run --mount type=bind,src="$PWD"/conf,dst=/conf,readonly ...` | Bind-mounts a host directory | Host file ownership and UIDs leak into the container |
+| `docker volume ls`, `docker volume inspect pgdata` | Lists volumes and shows where data lives | Anonymous volumes show as long hex names |
+
+## Cleanup, and what each command destroys
+
+The "Destroys" column is taken from the confirmation prompts Docker 29.9 prints.
+
+| Command | Destroys | Sharp edge |
+| --- | --- | --- |
+| `docker container prune` | All stopped containers | Their logs and writable layers go with them |
+| `docker image prune` | Dangling (untagged) images | Safe; reclaims little |
+| `docker image prune -a` | Every image not used by a container | Next build or run pulls everything again |
+| `docker volume prune` | Anonymous volumes not used by a container | Named volumes are kept unless you add `-a` |
+| `docker volume prune -a` | All unused volumes, named ones included | Your local database data |
+| `docker builder prune` | Unused build cache | Next build is a cold build |
+| `docker system prune` | Stopped containers, unused networks, dangling images, unused build cache | Volumes are kept |
+| `docker system prune -a --volumes` | All of the above, every unused image, anonymous volumes, all build cache | Check `docker system df` first |
+
+## Docker Compose daily commands
+
+Taught in [Docker Compose](/learn/containers/docker-compose).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `docker compose up -d --build` | Builds changed images and starts the project | Without `--build`, an existing image is reused even if the code changed |
+| `docker compose up -d --wait` | Starts and waits for health checks to pass | Services without a health check count as ready when running |
+| `docker compose watch` | Rebuilds or syncs on file changes | Needs a `develop.watch` section in the file |
+| `docker compose ps` | Services, state and health | Shows only this project's containers |
+| `docker compose logs -f --tail 50 orders` | Follows one service's logs | Omitting the service interleaves all of them |
+| `docker compose exec orders sh` | Shell in the running service container | Fails if the service is not running; use `run` |
+| `docker compose run --rm orders ./migrate` | One-off container for a task | Does not publish ports unless `--service-ports` |
+| `docker compose config` | Prints the resolved file with variables substituted | Shows secrets from `.env` in plain text |
+| `docker compose down` | Stops and removes containers and networks | Volumes survive |
+| `docker compose down -v` | Also removes named volumes declared in the file | Destroys the database data |
+
+## Dockerfile instructions and the usual mistake
+
+Taught in [writing Dockerfiles](/learn/containers/writing-dockerfiles) and [image security and registries](/learn/containers/image-security-and-registries).
+
+| Instruction | Usual mistake | Instead |
+| --- | --- | --- |
+| `FROM` | `latest` or no tag, so builds change underneath you | A specific tag, or a digest for reproducibility |
+| `COPY` | Copying the whole source before resolving dependencies, so every edit busts the dependency cache | Copy the build file, fetch dependencies, then copy source |
+| `ADD` | Used for plain files, with its URL and auto-extract behaviour as surprises | `COPY` unless you need those features |
+| `RUN` | `apt-get update` in its own layer, cached stale | `update` and `install` in one `RUN`, then clean the lists |
+| `RUN --mount=type=secret` | Not used, so tokens go in `ARG` or `ENV` | Secret mounts never reach a layer |
+| `ARG`, `ENV` | Secrets in either, visible in `docker history` and `inspect` | Runtime env from the orchestrator, or secret mounts at build time |
+| `WORKDIR` | `RUN cd /app` instead, which lasts one instruction | `WORKDIR /app` |
+| `EXPOSE` | Believing it publishes a port | It documents; `-p` or a Service publishes |
+| `USER` | Missing, so the process runs as root | A numeric non-root UID |
+| `ENTRYPOINT`, `CMD` | Shell form, so `sh` is PID 1 and `SIGTERM` never reaches the app | Exec form: `ENTRYPOINT ["java", "-jar", "/app/app.jar"]` |
+| `HEALTHCHECK` | Expecting Kubernetes to use it | Kubernetes ignores it; define probes |
+
+## kubectl: view, describe, logs, exec, debug
+
+Taught in [Kubernetes architecture](/learn/kubernetes/kubernetes-architecture) and [debugging Kubernetes](/learn/kubernetes/debugging-kubernetes).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `kubectl get pods -o wide` | Pods with node and IP | Shows the current namespace only; `-A` for all |
+| `kubectl get pods -w` | Watches changes | Prints rows as they change, not a refreshed table |
+| `kubectl describe pod orders-7d9f...` | Spec, status, conditions and recent events | Events expire (one hour by default on the API server) |
+| `kubectl events --for pod/orders-7d9f... --types=Warning` | Events for one object | Same expiry |
+| `kubectl logs deploy/orders` | Logs of one pod of the Deployment | Picks one pod; `--all-pods` or `-l app=orders` for more |
+| `kubectl logs -l app=orders --prefix --tail 50` | Logs from all matching pods, labelled | With a selector the default tail is 10 lines and at most 5 streams with `-f` |
+| `kubectl logs orders-7d9f... --previous` | Logs of the container instance that crashed | The only way to see why a `CrashLoopBackOff` died |
+| `kubectl exec -it orders-7d9f... -c app -- sh` | Shell in a running container | Needs a shell in the image |
+| `kubectl debug -it orders-7d9f... --image=busybox:1.37 --target=app` | Adds an ephemeral container sharing the app's process namespace | Ephemeral containers cannot be removed; the pod keeps them until it is deleted |
+| `kubectl debug orders-7d9f... -it --copy-to=orders-debug --container=app -- sh` | Copies the pod with a changed command | The copy is not behind the Service; delete it after |
+| `kubectl port-forward svc/orders 8080:80` | Forwards a local port to one pod behind the Service | Picks one pod and ends when that pod terminates; no load balancing |
+
+## kubectl: apply, diff, rollouts, scaling
+
+Taught in [pods, deployments and services](/learn/kubernetes/pods-deployments-services) and [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize).
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `kubectl diff -f k8s/` | Shows what `apply` would change, computed by the server | Exit code 1 means differences, not failure; only above 1 is an error |
+| `kubectl apply -f k8s/` | Creates or updates to match the files | Deleting a manifest file does not delete the object it created |
+| `kubectl apply --server-side -f k8s/` | Server-side apply with field ownership | Conflicts with another field manager fail until resolved |
+| `kubectl rollout status deploy/orders` | Waits until the rollout completes or fails | Exits non-zero after `progressDeadlineSeconds`, which makes it a CI gate |
+| `kubectl rollout history deploy/orders` | Lists revisions | Kept only up to `revisionHistoryLimit` (default 10) |
+| `kubectl rollout undo deploy/orders` | Rolls back to the previous revision; `--to-revision=N` for another | Your files in Git still say the new version; the next apply re-rolls it |
+| `kubectl rollout restart deploy/orders` | Rolling restart by updating a pod template annotation | Counts as a new revision |
+| `kubectl scale deploy/orders --replicas=5` | Sets the replica count | An HPA or the next apply of a manifest with `replicas` overrides it |
+| `kubectl wait --for=condition=Available deploy/orders --timeout=120s` | Blocks until a condition holds | Available means minimum replicas ready, not that the rollout finished |
+
+## kubectl: contexts, namespaces, output, explain
+
+| Command | What it does | Sharp edge |
+| --- | --- | --- |
+| `kubectl config get-contexts` | Lists contexts; `*` marks the current | Check it before anything destructive |
+| `kubectl config use-context kind-dev` | Switches cluster and user | Changes every terminal using that kubeconfig |
+| `kubectl config set-context --current --namespace=orders` | Sets the default namespace for this context | Saved in kubeconfig, so it persists |
+| `kubectl get deploy orders -o yaml` | Full object, including status and defaults | Not suitable to re-apply as is (status, managed fields) |
+| `kubectl get pods -o name` | Prints `pod/name` only | Handy for loops |
+| `kubectl get pods --sort-by='.status.containerStatuses[0].restartCount'` | Sorts by a field | Sorts on the first container only, as written |
+| `kubectl explain deployment.spec.strategy` | Field documentation from the cluster's own schema | Add `--recursive` to see the whole subtree |
+| `kubectl auth can-i create deployments -n orders` | Asks RBAC whether you may | Add `--as=system:serviceaccount:orders:orders` to test a workload's account ([RBAC](/learn/kubernetes/rbac-and-cluster-security)) |
+| `kubectl top pod -n orders` | Current CPU and memory | Needs metrics-server installed |
+
+### `-o jsonpath` examples
+
+| Command | Prints |
+| --- | --- |
+| `kubectl get pods -o jsonpath='{.items[*].metadata.name}'` | All pod names on one line |
+| `kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}'` | Name and phase, one pod per line |
+| `kubectl get pod POD -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` | Why the last container instance stopped, for example `OOMKilled` |
+| `kubectl get pods -o jsonpath='{.items[*].spec.containers[*].image}'` | Every image running in the namespace |
+| `kubectl get configmap orders -o jsonpath='{.data.application\.yaml}'` | A key containing a dot, escaped |
+| `kubectl get pods -o custom-columns='NAME:.metadata.name,IMAGE:.spec.containers[*].image'` | A table with your own columns |
+
+## Symptom to first command
+
+Taught in [debugging Kubernetes](/learn/kubernetes/debugging-kubernetes) and [health, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
+
+| Symptom | First command | What to look for |
+| --- | --- | --- |
+| Pod stays `Pending` | `kubectl describe pod POD` | `FailedScheduling`: insufficient CPU or memory, untolerated taint, unbound PVC |
+| `ErrImagePull`, `ImagePullBackOff` | `kubectl describe pod POD` | Wrong name or tag, missing pull secret, image not loaded into kind |
+| `CrashLoopBackOff` | `kubectl logs POD --previous` | The stack trace or error from the last run |
+| Restarts with exit 137 | `kubectl get pod POD -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` | `OOMKilled` means raise the limit or fix the heap; otherwise a liveness probe killed it |
+| `CreateContainerConfigError` | `kubectl describe pod POD` | A referenced ConfigMap, Secret or key does not exist |
+| `Running` but not `READY` | `kubectl describe pod POD` | `Readiness probe failed` events with the status or error |
+| Service gets no traffic | `kubectl get endpointslices -l kubernetes.io/service-name=orders` | No endpoints means the selector matches no ready pods |
+| Rollout never finishes | `kubectl rollout status deploy/orders` | `ProgressDeadlineExceeded`, then describe the new pods |
+| `Forbidden` from the API | `kubectl auth can-i VERB RESOURCE --as=...` | The missing Role or RoleBinding |
+
+## Exit codes
+
+Codes above 128 mean the process was killed by signal (code minus 128). All five were reproduced with `docker run` on Engine 29.9.
+
+| Code | Meaning | Usual cause |
+| --- | --- | --- |
+| 1 | The application exited with an error | Read the logs; for a JVM, an uncaught exception at startup |
+| 126 | Command found but not executable | Missing execute bit, or a file that is not a binary or script |
+| 127 | Command not found | Typo in `CMD` or `ENTRYPOINT`, binary missing from a slim image, wrong `PATH` |
+| 137 | Killed by `SIGKILL` (128 + 9) | OOM kill (`OOMKilled` true), or the stop timeout or grace period ran out after `SIGTERM` was ignored |
+| 143 | Terminated by `SIGTERM` (128 + 15) | A normal stop: `docker stop`, a rollout or a scale-down; a JVM reports this after its shutdown hooks run |
+
+A container that runs `sleep` as PID 1 exits 137 on `docker stop`, because PID 1 ignores `SIGTERM` unless it installs a handler; the same container started with `--init` exits 143. If your app shows 137 on every deploy, look at signal handling before memory.

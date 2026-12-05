@@ -1,0 +1,296 @@
+export const reviewed = "2026-12";
+
+Staging passed every check on Tuesday. On Wednesday the pipeline rebuilt the order service for production from the same commit, a base image had been updated overnight, and production got a JVM patch release that staging had never run. Nobody could say which bytes were tested. The tech lead wants two guarantees: what runs in production is byte for byte what ran in staging, and anyone can ask a running instance which version it is.
+
+By the end you will build the order service image once, tag it three ways, push it to a local registry and see for yourself that all three tags resolve to one digest. The running service will report its version from `/actuator/info`, and you will promote and roll back by moving a tag without rebuilding. Written against Spring Boot 4.2, Java 25, the Maven 3.10 wrapper that Spring Initializr generates, Docker 29 and the official `registry:3` image.
+
+## Build once, deploy many
+
+The pipeline has one job that turns source into an artifact. Every later stage (staging, load test, production) takes that artifact as input and never produces a new one.
+
+Rebuilding per environment breaks this in ways that look harmless:
+
+- **Floating inputs.** `FROM eclipse-temurin:25-jre-noble` and a version range in a build file resolve to whatever is newest at build time. Two builds an hour apart can differ.
+- **Environment-specific builds.** A Maven profile or Docker build argument per environment means production runs a combination nobody tested.
+- **Lost traceability.** If production was built separately, a passing staging run proves nothing about it.
+
+The fix is a rule: configuration that differs per environment lives in the environment, not in the artifact. The order service image contains the jar and the JRE. The database URL, credentials, log level and feature flags come from environment variables, mounted files or a config service at start-up; Spring Boot reads `SPRING_DATASOURCE_URL` as `spring.datasource.url` without any code. [Configuration, profiles and secrets](/learn/spring-core/configuration-and-profiles) covers the mechanism.
+
+<ArchDiagram
+  title="One image promoted through environments"
+  nodes={[
+    { id: "git", label: "Git tag v1.4.0", kind: "client", col: 1, row: 2 },
+    { id: "ci", label: "CI build", kind: "worker", col: 2, row: 2, note: "runs once" },
+    { id: "registry", label: "Registry", kind: "storage", col: 3, row: 2, note: "sha256:6f12c0d7" },
+    { id: "staging", label: "Staging", kind: "service", col: 4, row: 1, note: "tag staging" },
+    { id: "prod", label: "Production", kind: "service", col: 4, row: 3, note: "tag prod" },
+  ]}
+  edges={[
+    { from: "git", to: "ci", label: "trigger" },
+    { from: "ci", to: "registry", label: "push" },
+    { from: "registry", to: "staging", label: "pull by digest", via: "v" },
+    { from: "registry", to: "prod", label: "pull by digest", via: "v" },
+  ]}
+  steps={[
+    { title: "Build once", text: "CI builds and tests the jar, builds the image and pushes it. The registry answers with a digest, the only name for these exact bytes.", path: ["git", "ci", "registry"] },
+    { title: "Promote to staging", text: "The staging deploy references the digest. No compiler runs; the tag staging is moved to point at it for humans.", path: ["registry", "staging"] },
+    { title: "Promote to production", text: "After staging checks pass, production gets the same digest. What was tested is what runs.", path: ["registry", "prod"] },
+    { title: "Roll back", text: "The new version misbehaves. Production is pointed back at the previous digest, still in the registry, in seconds and with no build.", path: ["registry", "prod"] },
+  ]}
+  caption="The arrows from the registry carry a digest, never a rebuild; rollback is the same operation with an older digest."
+/>
+
+## Tags are pointers, digests are identity
+
+A container image is a manifest (JSON listing a config and layers), and its **digest** is the SHA-256 of that manifest. Change one byte in one layer and the digest changes. A **tag** is a name the registry maps to a digest, and anyone with push rights can move it. `latest` is just a tag that `docker` uses when you give none; it means "whatever was pushed last under this name", not "newest release".
+
+So humans and pipelines use tags to find an image, and deployments record the digest to pin it: `localhost:5000/orders@sha256:6f12...` can only ever mean one image. The hands-on shows three tags pushed for one build, all answering with the same digest, and then `main` moving to a new digest while `1.4.0` stays where it was.
+
+<Callout kind="production">
+Some registries, Amazon ECR and Google Artifact Registry among them, can make tags immutable. Turn that on for release tags so `1.4.0` cannot be overwritten, and deploy by digest anyway.
+</Callout>
+
+## Choosing a versioning scheme
+
+A version is a promise to whoever reads it. Pick the scheme by who that is.
+
+| Scheme | Example | What it communicates | Use it when |
+| --- | --- | --- | --- |
+| Semantic versioning | `1.4.0` | MAJOR breaks the public API, MINOR adds compatible features, PATCH fixes bugs compatibly | Others depend on your interface: libraries, public APIs, client SDKs |
+| Calendar versioning | `2026.12.1` | When it was released, and how old a deployment is | Applications released on a schedule, where age matters more than compatibility |
+| Commit SHA | `sha-c3199e0` | Exactly which source it came from | Every build of a continuously deployed service |
+| `git describe` | `1.4.0-1-gcda1c42` | Nearest release tag, commits since, and the commit | Builds between releases, readable and traceable |
+
+Semantic Versioning 2.0.0 is precise about its rules: once `1.4.0` is released its contents must not change, any change needs a new version, and versions below `1.0.0` make no compatibility promise at all. For an internal service deployed many times a day, nobody consumes the MAJOR.MINOR promise; the commit SHA tag is what operators need, and a semver tag is added when the team cuts a release. The order service uses both.
+
+## Generating the version from Git and stamping it into the build
+
+The version should come from Git, not from a file someone forgets to edit. In CI, `git describe --tags --always --dirty` gives the nearest annotated tag (`v1.4.0`), or `v1.4.0-1-gcda1c42` one commit later (tag, commits since, `g` plus the short hash), or a bare hash if there are no tags. `--dirty` appends `-dirty` if the working tree has uncommitted changes, which in CI means the build modified tracked files. CI checkouts are often shallow: in GitHub Actions, set `fetch-depth: 0` on `actions/checkout` or `git describe` finds no tags.
+
+To feed that into Maven, make the version a property. In `pom.xml`, change the project's `<version>` and add a default to `<properties>`:
+
+```xml
+	<version>${revision}</version>
+```
+
+```xml
+		<revision>0.0.0-SNAPSHOT</revision>
+```
+
+`${revision}` is one of the property names Maven supports for CI-friendly versions, so `-Drevision=1.4.0` on the command line sets `project.version`, and with it the jar name, for the whole build. A local build without the flag gets `0.0.0-SNAPSHOT`.
+
+Next, ask the Spring Boot plugin to record it. Replace the `spring-boot-maven-plugin` entry in `pom.xml` with:
+
+```xml
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+				<executions>
+					<execution>
+						<goals>
+							<goal>build-info</goal>
+						</goals>
+					</execution>
+				</executions>
+			</plugin>
+```
+
+The `build-info` goal writes `META-INF/build-info.properties` with `build.group`, `build.artifact`, `build.name`, `build.version` and `build.time`. At start-up Spring Boot finds the file, creates a `BuildProperties` bean, and the `build` info contributor (enabled by default) publishes it. The `info` endpoint is not exposed over HTTP by default, so in `src/main/resources/application.properties`:
+
+```properties
+management.endpoints.web.exposure.include=health,info
+```
+
+This needs `spring-boot-starter-actuator`; generate with `dependencies=web,actuator` or see [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability).
+
+`build.time` defaults to `project.build.outputTimestamp`, and Maven 3.10's super POM sets that to `1980-02-01T00:00:00Z` so that jars are reproducible (two clean builds of the same commit gave byte-identical jars when this lesson was tested). Pass the commit time instead and you get a meaningful timestamp that is still reproducible: `-Dproject.build.outputTimestamp="$(git log -1 --format=%cI)"`.
+
+## Changelogs, retention and promotion
+
+**Changelogs.** Release notes are the commits between two tags: `git log --oneline v1.3.0..v1.4.0`. That list is only useful if commit messages are (see [Git workflows for teams](/learn/cicd/git-workflows)). Teams using the Conventional Commits format (`feat:`, `fix:`, `feat!:` for breaking) let a tool group the list and propose the next semantic version.
+
+**Retention.** Every push to `main` creates an image, so registries fill up. A workable policy: keep release tags for as long as you might need to roll back or audit (often the supported lifetime plus a margin), keep `sha-` tags for a few weeks, delete untagged manifests, and never delete a digest that is currently deployed. Express it as the registry's lifecycle or cleanup policy, not a script someone runs by hand; on the self-hosted `registry` image, deleting a manifest only marks it, and disk is reclaimed by its garbage collector.
+
+**Promotion.** Promoting is changing which digest an environment runs: by updating a deployment manifest to the new digest (the [GitOps](/learn/cicd/gitops-with-argo-cd) way), or by moving an environment tag such as `prod` that a deploy job resolves to a digest. Either way, nothing is rebuilt. That digest is also what signatures and build provenance attach to; [securing the pipeline](/learn/cicd/pipeline-security) shows how to sign it and prove where it was built.
+
+<Callout kind="rule">
+If a deploy step contains `docker build` or `mvn package`, it is not a promotion. Search your deploy jobs for those two commands; every hit is a place where production can differ from what you tested.
+</Callout>
+
+## Hands-on
+
+Start from the order service ([REST controllers lesson](/learn/spring-core/rest-controllers), or an Initializr project with `dependencies=web,actuator`, Java 25 and the Maven wrapper) with the actuator starter in `pom.xml`. You need Docker and Git. About 20 minutes.
+
+1. Make the three edits from the versioning section: `${revision}` and its default in `pom.xml`, the `build-info` execution, and the exposure line in `application.properties`. Then add the `Dockerfile`, which copies the tested jar rather than building again:
+
+```dockerfile
+FROM eclipse-temurin:25-jre-noble
+WORKDIR /app
+COPY target/*.jar app.jar
+USER ubuntu
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+2. Commit and tag a release, then build the version Git describes:
+
+```bash
+git init -b main
+git add .
+git commit -m "Order service with build info"
+git tag -a v1.4.0 -m "Release 1.4.0"
+VERSION=$(git describe --tags --always --dirty)
+./mvnw -B -q -Drevision="${VERSION#v}" -Dproject.build.outputTimestamp="$(git log -1 --format=%cI)" verify
+docker build -q -t "orders:${VERSION#v}" .
+```
+
+`${VERSION#v}` strips the leading `v`, so the jar is `target/orders-1.4.0.jar` and the image `orders:1.4.0`.
+
+3. Start a local registry and push one image under three tags:
+
+```bash
+docker run -d --name registry -p 5000:5000 registry:3
+docker tag orders:1.4.0 localhost:5000/orders:1.4.0
+docker tag orders:1.4.0 "localhost:5000/orders:sha-$(git rev-parse --short=7 HEAD)"
+docker tag orders:1.4.0 localhost:5000/orders:main
+docker push --all-tags localhost:5000/orders
+```
+
+The last lines of the push output give the digest per tag. Your digest and hash will differ; the point is that they match:
+
+```text
+1.4.0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
+main: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
+sha-c3199e0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
+```
+
+4. Ask the registry itself what a tag points to. The `Accept` header asks for an image index or manifest; the registry returns the digest in a header:
+
+```bash
+curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json' -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:5000/v2/orders/manifests/1.4.0
+```
+
+Among the headers you should see `Docker-Content-Digest: sha256:6f12c0d7...`, the same value.
+
+5. Run by digest (paste yours) and ask the service its version:
+
+```bash
+docker run -d --name orders -p 8080:8080 localhost:5000/orders@sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18
+curl localhost:8080/actuator/info
+```
+
+```text
+{"build":{"artifact":"orders","name":"orders","time":"2026-12-05T18:21:47Z","version":"1.4.0","group":"com.example"}}
+```
+
+`time` is your commit time in UTC. Run `docker rm -f orders` when done.
+
+6. Make a change on `main`, build it, and move the `main` tag:
+
+```bash
+echo 'management.endpoint.health.show-details=always' >> src/main/resources/application.properties
+git commit -am "Show health details"
+VERSION=$(git describe --tags --always --dirty)
+./mvnw -B -q -Drevision="${VERSION#v}" -Dproject.build.outputTimestamp="$(git log -1 --format=%cI)" verify
+docker build -q -t "orders:${VERSION#v}" .
+docker tag "orders:${VERSION#v}" localhost:5000/orders:main
+docker push localhost:5000/orders:main
+```
+
+`VERSION` is now `v1.4.0-1-g` plus a hash, and the push reports a new digest for `main`. Repeat the `curl -sI` from step 4 for `1.4.0` and for `main`: `1.4.0` still answers `sha256:6f12...`, while `main` answers the new digest (`sha256:ec60879d...` in our run). The tag moved; the release did not.
+
+7. Promote the new build to production by digest, then roll back, with no build in between. Use the digest your `main` push printed:
+
+```bash
+docker tag localhost:5000/orders@sha256:ec60879dcc97d73ada09dff9f1bc0945cf6d58e31f48aab36a05d1100a5ec538 localhost:5000/orders:prod
+docker push localhost:5000/orders:prod
+docker tag localhost:5000/orders@sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 localhost:5000/orders:prod
+docker push localhost:5000/orders:prod
+```
+
+Every layer reports `Layer already exists`, and each push ends with `prod: digest:` and the digest you tagged from. Clean up with `docker rm -f registry`.
+
+## Common mistakes
+
+**Deploying `latest` or a branch tag.** Symptom: two replicas of the same deployment run different code after one restarts, because the tag moved between their pulls. Fix: deploy by digest; use tags only to look digests up.
+
+**Rebuilding for production.** Symptom: a bug appears only in production, and `docker inspect` shows a different base image layer from staging. Fix: one build job; promotion moves digests.
+
+**`git describe` finds no tags in CI.** Symptom: the version is a bare hash such as `3f9a2c1`, or without `--always` the step fails with `fatal: No names found, cannot describe anything.`, in a repository that has tags. The checkout is shallow and fetched no tags. Fix: `fetch-depth: 0` on the checkout step, or fetch tags explicitly.
+
+**`/actuator/info` returns `{}`.** Symptom: the endpoint answers but is empty. The jar has no `META-INF/build-info.properties` because the `build-info` goal is not bound. Fix: add the execution, and check with `unzip -l target/orders-*.jar | grep build-info`.
+
+**`/actuator/info` returns 404.** Symptom: a 404 whose JSON body ends `"status":404,"error":"Not Found","path":"/actuator/info"`. Only `health` is exposed over HTTP by default. Fix: add `info` to `management.endpoints.web.exposure.include`.
+
+**Configuration baked into the image.** Symptom: a separate image per environment, `orders-staging` and `orders-prod`. Fix: one image; configuration through environment variables and mounted files.
+
+## Checklist
+
+- [ ] Exactly one pipeline job builds the artifact; deploy jobs contain no build commands.
+- [ ] Deployments reference images by digest, and the deployed digest is recorded per environment.
+- [ ] Every image carries a commit SHA tag, and releases also carry a version tag.
+- [ ] Release tags are protected from being overwritten in the registry.
+- [ ] The version comes from Git in CI, with a full-depth checkout so tags are visible.
+- [ ] The running service reports its version and build time from `/actuator/info`.
+- [ ] No environment-specific configuration is inside the image.
+- [ ] A retention policy deletes old commit tags and untagged manifests but never a deployed digest.
+- [ ] Rolling back means pointing at the previous digest, and the team has practised it.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Production deploys orders:main. A replica is rescheduled to a new node an hour after a merge to main. What does it run?",
+      options: [
+        "The same image as the other replicas, because the deployment has not changed",
+        "Whatever main points to now, possibly a different image from the other replicas",
+        "Nothing; Kubernetes refuses to pull a tag that changed",
+        "The image cached on the old node",
+      ],
+      answer: 1,
+      why: "The tag is resolved at pull time on the new node, so it gets whatever main points to then. The other replicas keep the old image. Deploying by digest makes every pull identical.",
+    },
+    {
+      q: "Your CI runs git describe --tags --always and the job log shows a bare hash like 3f9a2c1 even though v2.3.0 exists. What is the likely cause?",
+      options: [
+        "The tag is lightweight, and describe ignores lightweight tags even with --tags",
+        "The checkout was shallow, so the tags are not in the runner's clone",
+        "git describe only works on main",
+        "--always forces a hash",
+      ],
+      answer: 1,
+      why: "A shallow checkout fetches one commit and no tags, so describe falls back to the hash because of --always. --tags accepts lightweight tags. Fetch full history or the tags.",
+    },
+    {
+      q: "Staging and production each build the image from the same commit with the same Dockerfile. Which statement is true?",
+      options: [
+        "The images are identical, because the source is identical",
+        "The images can differ, for example by a base image or dependency that changed between builds",
+        "The digests will match if the builds happen on the same day",
+        "Docker guarantees reproducible images from the same Dockerfile",
+      ],
+      answer: 1,
+      why: "A floating base tag such as 25-jre-noble, or any network fetch during the build, can resolve differently later. Build once and promote the digest.",
+    },
+    {
+      q: "You add the build-info goal and deploy. /actuator/info returns 404. What is missing?",
+      options: [
+        "The info endpoint is not exposed over HTTP",
+        "BuildProperties must be declared as a bean by hand",
+        "management.info.build.enabled must be set to true",
+        "The jar must be rebuilt with -Drevision",
+      ],
+      answer: 0,
+      why: "Only health is exposed over HTTP by default, so the endpoint is not mapped at all. Missing build info would give an empty body, not a 404, and the build contributor is enabled by default.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). The specification: what each number promises and the rules for pre-release versions.
+- [Maven CI friendly versions](https://maven.apache.org/guides/mini/guide-maven-ci-friendly.html), Apache Maven. `${revision}` and its companions.
+- [Spring Boot Maven plugin: build-info](https://docs.spring.io/spring-boot/maven-plugin/build-info.html), Spring Boot docs. The goal's parameters, including `additionalProperties` and `time`.
+- [Info endpoint contributors](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html), Spring Boot reference. Which contributors are on by default and how build and git information appear.
+- [Distribution registry](https://distribution.github.io/distribution/), CNCF Distribution. The `registry` image, its API and garbage collection.

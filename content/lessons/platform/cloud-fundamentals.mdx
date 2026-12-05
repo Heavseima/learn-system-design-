@@ -180,21 +180,28 @@ server {
 }
 ```
 
-5. Start the proxy on the public network with the only published port, then attach it to the private one too:
+5. Create the proxy on the public network with the only published port, attach it to the private one, then start it. The order matters: nginx resolves `orders-app` once at startup and exits if it cannot.
 
 ```bash
-docker run -d --name proxy --network edge -p 8080:80 -v "$PWD/proxy/default.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.30
+docker create --name proxy --network edge -p 8080:80 -v "$PWD/proxy/default.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.30
 docker network connect backend proxy
+docker start proxy
 ```
 
-6. Make the inbound request. The service reports `UP` only if its database health check passes, so this proves the whole path, client to proxy to app to Postgres:
+6. Make the inbound request. The service reports `UP` only if its database health check passes, so this proves the whole path, client to proxy to app to Postgres. Then stop the database and ask again:
 
 ```bash
 curl localhost:8080/actuator/health
+docker stop orders-db
+curl -i localhost:8080/actuator/health
+docker start orders-db
 ```
 
 ```text
-{"status":"UP"}
+{"groups":["liveness","readiness"],"status":"UP"}
+HTTP/1.1 503 Service Unavailable
+...
+{"groups":["liveness","readiness"],"status":"DOWN"}
 ```
 
 7. Now try to reach Postgres from the outside. From your machine there is no published port, and from a container on the public network, by name or by address, nothing answers. The same probe from the private network succeeds:
@@ -208,7 +215,7 @@ docker run --rm --network backend postgres:19 pg_isready -h orders-db
 
 ```text
 orders-db:5432 - no response
-172.19.0.2:5432 - no response
+172.31.0.2:5432 - no response
 orders-db:5432 - accepting connections
 ```
 
@@ -243,6 +250,8 @@ If you have an AWS account, open the VPC console, choose **Create VPC**, then **
 **One NAT gateway for all zones.** Symptom: when that zone fails, every private subnet loses outbound access, and in normal times cross-zone transfer charges appear for NAT traffic. Fix: one NAT gateway per zone, each private subnet routing to the gateway in its own zone.
 
 **Long-lived access keys in the app.** Symptom: a key from 2023 still in use, found in a container image layer. Fix: a workload identity (task role, Pod Identity, managed identity), and an organisation policy that blocks creating user access keys.
+
+**A proxy started before its upstream network is attached.** Symptom: nginx exits at once with `host not found in upstream "orders-app"`. It resolves upstream names at startup, so the name must resolve on a network the proxy is already on. Fix: attach networks before starting, as in step 5.
 
 **Images pulled through the NAT gateway.** Symptom: NAT data-processing charges that track deploy frequency. Fix: private endpoints for the registry and object storage.
 

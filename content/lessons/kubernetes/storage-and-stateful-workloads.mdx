@@ -48,16 +48,16 @@ volumeBindingMode: WaitForFirstConsumer
 <ArchDiagram
   title="From a claim to a cloud disk"
   nodes={[
-    { id: "podA", label: "Pod on node A", kind: "service", col: 1, row: 1 },
-    { id: "pvc", label: "PVC data-postgres-0", kind: "service", col: 2, row: 1, note: "namespaced" },
-    { id: "pv", label: "PersistentVolume", kind: "service", col: 3, row: 1, note: "cluster-scoped" },
-    { id: "disk", label: "Cloud disk", kind: "storage", col: 4, row: 1, note: "one zone" },
-    { id: "podB", label: "Pod on node B", kind: "service", col: 1, row: 2 },
-    { id: "sc", label: "StorageClass", kind: "service", col: 2, row: 3 },
-    { id: "csi", label: "CSI driver", kind: "worker", col: 3, row: 3 },
+    { id: "sc", label: "StorageClass", kind: "service", col: 2, row: 1 },
+    { id: "csi", label: "CSI driver", kind: "worker", col: 3, row: 1 },
+    { id: "pvc", label: "PVC data-postgres-0", kind: "service", col: 2, row: 2, note: "namespaced" },
+    { id: "pv", label: "PersistentVolume", kind: "service", col: 3, row: 2, note: "cluster-scoped" },
+    { id: "disk", label: "Cloud disk", kind: "storage", col: 4, row: 2, note: "one zone" },
+    { id: "podA", label: "Pod on node A", kind: "service", col: 1, row: 3 },
+    { id: "podB", label: "Pod on node B", kind: "service", col: 2, row: 3 },
   ]}
   edges={[
-    { from: "podA", to: "pvc", label: "mounts" },
+    { from: "podA", to: "pvc", label: "mounts", via: "v" },
     { from: "podB", to: "pvc", label: "mounts" },
     { from: "pvc", to: "pv", label: "bound", both: true },
     { from: "pv", to: "disk", label: "backs" },

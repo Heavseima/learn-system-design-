@@ -26,7 +26,7 @@ The rule that makes promotion trustworthy is **build once, deploy many**. CI bui
   title="Promoting one image digest to production"
   nodes={[
     { id: "ci", label: "CI build", kind: "worker", col: 1, row: 2, note: "once per merge" },
-    { id: "registry", label: "Registry", kind: "storage", col: 3, row: 1, note: "orders@sha256:..." },
+    { id: "registry", label: "Registry", kind: "storage", col: 1, row: 1, note: "orders@sha256:..." },
     { id: "test", label: "Test environment", kind: "service", col: 2, row: 2 },
     { id: "checks", label: "Smoke and e2e tests", kind: "worker", col: 2, row: 3 },
     { id: "staging", label: "Staging", kind: "service", col: 3, row: 2 },
@@ -35,12 +35,10 @@ The rule that makes promotion trustworthy is **build once, deploy many**. CI bui
     { id: "health", label: "Health and SLO checks", kind: "worker", col: 5, row: 3, note: "rollout, burn rate" },
   ]}
   edges={[
-    { from: "ci", to: "registry", label: "push", via: "v" },
-    { from: "registry", to: "test", label: "pull digest" },
-    { from: "registry", to: "staging", label: "pull" },
-    { from: "registry", to: "prod", label: "pull digest" },
+    { from: "ci", to: "registry", label: "push" },
+    { from: "registry", to: "test", label: "digest" },
     { from: "test", to: "checks", label: "verify", both: true },
-    { from: "test", to: "staging", label: "promote" },
+    { from: "test", to: "staging", label: "digest" },
     { from: "staging", to: "approve", label: "wait" },
     { from: "approve", to: "prod", label: "deploy" },
     { from: "prod", to: "health", label: "watch", both: true },
@@ -333,10 +331,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - run: docker run --detach --name orders --publish 8080:8080 "$IMAGE"
       - run: curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors "localhost:8080/orders?size=1"
-      - run: docker inspect --format '{{index .RepoDigests 0}}' orders
+      - run: docker inspect --format '{{.Config.Image}}' orders
 ```
 
-5. Commit and push to `main`, then open the **Actions** tab. Build, test and staging run in turn. Each deploy job's curl step prints the empty first page, and its last step prints the image reference with the digest:
+5. Commit and push to `main`, then open the **Actions** tab. Build, test and staging run in turn. Each deploy job's curl step prints the empty first page, and its last step prints the image reference the container was started from:
 
 ```text
 {"items":[],"page":0,"size":1,"totalItems":0}
@@ -345,7 +343,7 @@ ghcr.io/OWNER/REPO@sha256:<the digest from the build job>
 
 6. The production job shows as waiting for review. Click **Review deployments**, select `production`, then **Approve and deploy**. Compare the digest the production job prints with the staging one: they are identical, and nothing was rebuilt.
 
-7. Break it on purpose: change the curl path to `/nope` in `deploy.yml` and push. The test job fails on curl's `The requested URL returned error: 404`, and staging and production never start.
+7. Break it on purpose: change the curl path to `/nope` in `deploy.yml` and push. The test job fails with `curl: (22) The requested URL returned error: 404`, and staging and production never start.
 
 ## Common mistakes
 

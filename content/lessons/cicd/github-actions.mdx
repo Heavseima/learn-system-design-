@@ -295,7 +295,7 @@ git push -u origin add-ci
 
 **Required checks that never run in the merge queue.** Symptom: pull requests wait in the queue and are removed. Fix: the `merge_group` trigger, already in this workflow.
 
-**The image does not contain your jar.** Symptom: `COPY failed` or `"/target": not found` in the build step, though the download step succeeded. Fix: `context: .`, because the default Git context ignores files created by earlier steps.
+**The image does not contain your jar.** Symptom: the build step fails on the `COPY` with an error such as `failed to solve: lstat /target: no such file or directory`, though the download step succeeded. Fix: `context: .`, because the default Git context ignores files created by earlier steps.
 
 **Reports missing exactly when tests fail.** Symptom: the upload step shows as skipped on red runs. Fix: `if: ${{ !cancelled() }}` on the upload step.
 

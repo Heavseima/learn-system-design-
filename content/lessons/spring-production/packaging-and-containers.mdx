@@ -1,0 +1,306 @@
+export const reviewed = "2026-12";
+
+The platform team wants the order service as a container image by Friday. Their rules: it runs as non-root, it stops cleanly when the orchestrator sends SIGTERM, it exposes health probes, it takes its configuration from the environment, and a one-line code change must not push 140 MB to the registry again.
+
+By the end you will have built that image with a multi-stage Dockerfile, checked who it runs as, watched it finish an in-flight request after SIGTERM, and measured its size and start time. Written against Spring Boot 4.2.0, Java 25 (the `eclipse-temurin:25.0.5.1_2` images) and Docker 29. You start from the order service built in [REST controllers](/learn/spring-core/rest-controllers). The general Dockerfile craft is in [writing good Dockerfiles](/learn/containers/writing-dockerfiles); this lesson is what is specific to Spring Boot.
+
+## What is inside the executable jar
+
+`./mvnw package` produces one jar that runs with `java -jar`. It is not a plain jar: the Spring Boot Maven plugin repackages it so your classes sit in `BOOT-INF/classes`, every dependency sits as a nested jar in `BOOT-INF/lib`, and Spring Boot's own launcher sits at the root. The manifest says how it starts:
+
+```text
+Main-Class: org.springframework.boot.loader.launch.JarLauncher
+Start-Class: com.example.orders.OrdersApplication
+Spring-Boot-Classes: BOOT-INF/classes/
+Spring-Boot-Lib: BOOT-INF/lib/
+Spring-Boot-Classpath-Index: BOOT-INF/classpath.idx
+Spring-Boot-Layers-Index: BOOT-INF/layers.idx
+```
+
+The JVM runs `JarLauncher`, which builds a class loader over the nested jars and then calls your `main`. For the order service the jar is 22.3 MB, of which your own code is a few dozen kilobytes. That ratio is the whole packaging problem: copy the fat jar into an image as one file, and every code change produces a new 22 MB layer to build, push and pull.
+
+`layers.idx` is the fix. It sorts the jar's contents into four layers, ordered from least to most likely to change: `dependencies`, `spring-boot-loader`, `snapshot-dependencies`, `application`. The jar carries a tool to extract them. In Boot 4 that is the `tools` jar mode:
+
+```bash
+java -Djarmode=tools -jar target/orders-0.0.1-SNAPSHOT.jar list-layers
+java -Djarmode=tools -jar target/orders-0.0.1-SNAPSHOT.jar extract --layers --application-filename application.jar --destination extracted
+```
+
+`extract` writes one directory per layer. Without `--launcher` it produces a plain `application.jar` plus a `lib/` directory referenced from its manifest, so the JVM starts with an ordinary class path and no nested-jar loader. Spring Boot's documentation recommends this extracted form because it starts faster and is what the AOT cache and CDS need.
+
+## Three ways to an image
+
+| Approach | How | Layers | You control | Watch out for |
+| --- | --- | --- | --- | --- |
+| Multi-stage Dockerfile, fat jar | Build stage runs Maven, runtime stage copies the jar | One 22 MB layer for everything | Everything | Every code change re-ships all dependencies |
+| Multi-stage Dockerfile, extracted layers | Build stage runs `extract --layers`, runtime stage copies each layer | Four, dependencies first | Everything | You maintain the Dockerfile, base image updates and user setup |
+| Cloud Native Buildpacks | `./mvnw spring-boot:build-image` | Layered automatically | Builder and environment variables only | Larger downloads on first build; the default run image has no shell |
+
+Buildpacks are the least work: no Dockerfile, a non-root user by default, and the Paketo Java buildpacks pick the JRE and memory settings. In Boot 4.2 the Maven plugin's default builder is `paketobuildpacks/ubuntu-resolute-builder`, and the default run image, `ubuntu-resolute-run-tiny`, contains no shell, so `docker exec ... sh` does not work in it. Pick a Dockerfile when the platform team needs to own the base image and every line of the build, which is the case this lesson follows.
+
+## A production Dockerfile
+
+At the root of the project, in `Dockerfile`:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM eclipse-temurin:25.0.5.1_2-jdk-resolute AS build
+WORKDIR /workspace
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -q dependency:go-offline
+COPY src/ src/
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -q -DskipTests package \
+ && java -Djarmode=tools -jar target/orders-0.0.1-SNAPSHOT.jar extract --layers --application-filename application.jar --destination extracted
+
+FROM eclipse-temurin:25.0.5.1_2-jre-resolute
+RUN groupadd --system --gid 10001 spring \
+ && useradd --system --uid 10001 --gid spring --no-create-home spring
+WORKDIR /app
+COPY --from=build /workspace/extracted/dependencies/ ./
+COPY --from=build /workspace/extracted/spring-boot-loader/ ./
+COPY --from=build /workspace/extracted/snapshot-dependencies/ ./
+COPY --from=build /workspace/extracted/application/ ./
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "application.jar"]
+```
+
+What each choice buys:
+
+- **Two stages.** The JDK, Maven and the local repository stay in the build stage. The runtime image has only a JRE and your files.
+- **A pinned base image.** `25.0.5.1_2-jre-resolute` names the exact JDK build and Ubuntu release, so a rebuild next month gives the same runtime. A floating `25-jre` tag changes under you. For full reproducibility pin the digest as well (`eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:...`) and let a bot such as Dependabot propose updates.
+- **Dependencies resolved before sources are copied.** `pom.xml` changes rarely, so the `dependency:go-offline` step stays cached across code changes. The cache mount keeps Maven's repository between builds without baking it into a layer.
+- **Layers copied in order of change.** A code change invalidates only the last `COPY`.
+- **A numeric non-root user.** A process that escapes the JVM is not root, and the application files stay owned by root, so the app cannot rewrite its own code. Kubernetes' `runAsNonRoot` can only verify a numeric `USER`. [Image security and registries](/learn/containers/image-security-and-registries) goes further.
+- **`ENTRYPOINT` in exec form.** The JSON array makes `java` process 1 in the container, so it receives SIGTERM directly. The shell form (`ENTRYPOINT java -jar ...`) runs `/bin/sh -c`, which does not forward the signal.
+- **`-XX:MaxRAMPercentage=75`.** The JVM's default heap is 25% of the container limit. [Virtual threads and performance tuning](/learn/spring-production/virtual-threads-and-performance) shows the measurements and the garbage collector rule.
+
+Add a `.dockerignore` next to it, so the build context does not carry your local `target/` directory into every build:
+
+```text
+target/
+.git/
+```
+
+<ArchDiagram
+  title="Which image layers rebuild after a change"
+  nodes={[
+    { id: "code", label: "Code change", kind: "client", col: 1, row: 1 },
+    { id: "pom", label: "Dependency change", kind: "client", col: 1, row: 4 },
+    { id: "app", label: "application", kind: "storage", col: 3, row: 1, note: "28.7 kB" },
+    { id: "snap", label: "snapshot-dependencies", kind: "storage", col: 3, row: 2, note: "empty here" },
+    { id: "loader", label: "spring-boot-loader", kind: "storage", col: 3, row: 3, note: "empty when extracted" },
+    { id: "deps", label: "dependencies", kind: "storage", col: 3, row: 4, note: "22.2 MB" },
+    { id: "base", label: "JRE base image", kind: "storage", col: 3, row: 5, note: "Ubuntu and Java 25" },
+    { id: "registry", label: "Registry", kind: "external", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "code", to: "app", label: "rebuild" },
+    { from: "pom", to: "deps", label: "rebuild" },
+    { from: "base", to: "deps", label: "under" },
+    { from: "deps", to: "loader" },
+    { from: "loader", to: "snap" },
+    { from: "snap", to: "app" },
+    { from: "app", to: "registry", label: "push changed" },
+  ]}
+  steps={[
+    { title: "Code change", text: "Only the application layer changes. Docker reuses every layer below it, the rebuild took 18 s, and the push is one layer of about 29 kB.", path: ["code", "app", "registry"] },
+    { title: "Dependency change", text: "A new or upgraded library changes the dependencies layer, and every layer above it must be rebuilt and pushed. This is rare, which is why it sits low.", path: ["pom", "deps", "loader", "snap", "app", "registry"] },
+    { title: "Base image patch", text: "A new JRE build changes the bottom layer, so the whole stack rebuilds. Do it on a schedule and on security fixes, not by accident through a floating tag.", path: ["base", "deps", "loader", "snap", "app", "registry"] },
+  ]}
+  caption="Layers are ordered by how often they change, so the common change ships the smallest layer."
+/>
+
+## Stopping cleanly when the orchestrator says so
+
+When Kubernetes or Docker wants a container gone, it sends SIGTERM, waits a grace period (30 s by default in Kubernetes, 10 s for `docker stop`), then sends SIGKILL. The JVM turns SIGTERM into its shutdown hooks; Spring Boot's hook closes the application context, and graceful shutdown makes the web server stop accepting new requests and wait for the in-flight ones.
+
+Graceful shutdown is on by default in Boot 4 (`server.shutdown=graceful`), and each shutdown phase waits at most `spring.lifecycle.timeout-per-shutdown-phase`, 30 s by default. Set it below the orchestrator's grace period, or SIGKILL arrives mid-wait. In `application.properties`:
+
+```properties
+spring.lifecycle.timeout-per-shutdown-phase=20s
+```
+
+On Kubernetes there is one more race: the pod is removed from the Service's endpoints at the same time as SIGTERM arrives, and load balancers take a moment to notice. A short `preStop` sleep covers it. [Running Spring microservices on Kubernetes](/learn/spring-microservices/operating-microservices) has the manifest.
+
+## Probes and configuration from the environment
+
+Boot 4 enables the liveness and readiness health groups by default (`management.endpoint.health.probes.enabled` is `true`), so the image already serves `/actuator/health/liveness` and `/actuator/health/readiness` when Actuator is on the class path. Liveness says "restart me" and should not check dependencies; readiness says "do not send me traffic yet". A Dockerfile `HEALTHCHECK` is not needed for Kubernetes, which ignores it and uses its own probes.
+
+Configuration comes in through environment variables. Spring Boot's relaxed binding maps `SPRING_PROFILES_ACTIVE` to `spring.profiles.active` and `PRICING_BASE_URL` to `pricing.base-url`: upper case, dots and dashes become underscores. Build one image and promote it through every environment; never bake an environment's settings or secrets into a layer.
+
+| Setting | Where it belongs | Example |
+| --- | --- | --- |
+| JVM flags that never change | `ENTRYPOINT` | `-XX:MaxRAMPercentage=75` |
+| JVM flags an operator may tune | `JAVA_TOOL_OPTIONS` environment variable | `-XX:ActiveProcessorCount=2` |
+| Per-environment settings | Environment variables or a mounted config file | `SPRING_PROFILES_ACTIVE=prod` |
+| Secrets | The platform's secret store, mounted at runtime | Database password |
+
+## Hands-on
+
+You need Docker with BuildKit (any recent Docker), `curl`, and the order service from [REST controllers](/learn/spring-core/rest-controllers) with Spring Boot Actuator added. About 20 minutes, most of it the first build.
+
+1. Add an endpoint that takes one second, so there is a request in flight to shut down on, in `SlowController.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Duration;
+
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class SlowController {
+
+    @GetMapping("/slow")
+    String slow() throws InterruptedException {
+        Thread.sleep(Duration.ofSeconds(1));
+        return Thread.currentThread().toString();
+    }
+}
+```
+
+2. Create `Dockerfile` and `.dockerignore` from the section above, then build and look at the layers:
+
+```bash
+docker build -t orders:1.0 .
+docker images orders:1.0
+docker history orders:1.0
+```
+
+The first build took 2 min 29 s, mostly Maven downloading dependencies. The image is 137 MB compressed (517 MB unpacked on disk). The top of the history:
+
+```text
+0B	ENTRYPOINT ["java" "-XX:MaxRAMPercentage=75"…
+0B	USER 10001:10001
+28.7kB	COPY /workspace/extracted/application/ ./ # …
+4.1kB	COPY /workspace/extracted/snapshot-dependenc…
+4.1kB	COPY /workspace/extracted/spring-boot-loader…
+22.2MB	COPY /workspace/extracted/dependencies/ ./ #…
+```
+
+3. Run it with a memory and CPU limit, and check the start time, the user and the probes:
+
+```bash
+docker run -d --name orders -p 8080:8080 -m 1g --cpus=2 orders:1.0
+docker logs orders
+docker exec orders id
+curl localhost:8080/actuator/health/readiness
+```
+
+```text
+Started OrdersApplication in 5.839 seconds (process running for 6.528)
+uid=10001(spring) gid=10001(spring) groups=10001(spring)
+{"status":"UP"}
+```
+
+On a busy shared machine, start-up took 5.2 to 5.8 s with `--cpus=2` and 8.7 s with `--cpus=1`. Start time scales with the CPU you give it, which matters for how fast you can scale out.
+
+4. Send SIGTERM while a request is in flight. Start the slow request in the background, then stop the container:
+
+```bash
+curl -s -w " %{http_code} %{time_total}s\n" localhost:8080/slow &
+docker stop orders
+docker logs orders
+docker inspect -f '{{.State.ExitCode}}' orders
+```
+
+```text
+Thread[#27,http-nio-8080-exec-5,5,main] 200 1.033552s
+INFO 1 --- [orders] [ionShutdownHook] o.s.boot.tomcat.GracefulShutdown : Commencing graceful shutdown. Waiting for active requests to complete
+INFO 1 --- [orders] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown : Graceful shutdown complete
+143
+```
+
+The request finished with a 200, `docker stop` returned in about a second, and exit code 143 (128 plus SIGTERM's 15) shows the JVM exited on the signal. Note `INFO 1`: the JVM is process 1.
+
+5. Change one line in `SlowController.java`, rebuild as `orders:1.1`, and watch the build output: every step is `CACHED` except copying `src/`, the Maven package, and the final `COPY` of the `application` layer. That rebuild took 18 s.
+
+6. Clean up with `docker rm orders` and `docker rmi orders:1.0 orders:1.1`.
+
+## Common mistakes
+
+**Shell-form `ENTRYPOINT`.** Symptom: `docker stop` takes the full 10 s, the log has no `Commencing graceful shutdown` line, and the exit code is 137 (SIGKILL). `/bin/sh` is process 1 and does not pass SIGTERM to `java`. Fix: the exec form, `ENTRYPOINT ["java", ...]`.
+
+**The old jar mode.** Symptom: `Error: Unsupported jarmode 'layertools'` from a Dockerfile written for Boot 2 or early Boot 3. Fix: `-Djarmode=tools ... extract --layers`, and note that the extracted output is now an `application.jar` plus `lib/`, not the old `BOOT-INF` tree.
+
+**Running the extracted jar under the wrong name.** Symptom: the container exits at once with `Error: Unable to access jarfile application.jar`. Without `--application-filename`, `extract` names the jar after the uber jar (`orders-0.0.1-SNAPSHOT.jar`). Fix: pass `--application-filename application.jar`, or match the `ENTRYPOINT` to the real name.
+
+**A floating base tag.** Symptom: an image rebuilt from an unchanged commit behaves differently, because `25-jre` now points at a new JDK build or OS release. Fix: pin the full version tag, ideally with its digest, and update on purpose.
+
+**Shutdown timeout longer than the grace period.** Symptom: during deploys, a few requests fail with connection resets, and pods show exit code 137. Fix: keep `timeout-per-shutdown-phase` comfortably below `terminationGracePeriodSeconds`.
+
+<Callout kind="production">
+Scan the image you ship, not the source tree. Trivy, Grype and Docker Scout read the OS packages and the jars inside the layers and report known CVEs: `trivy image orders:1.0` with Trivy installed. Most findings in a fresh image come from the base OS, which is the argument for a minimal runtime base and for rebuilding on a schedule even when your code has not changed.
+</Callout>
+
+## Checklist
+
+- [ ] The runtime stage is a JRE image pinned to an exact version tag, and ideally its digest.
+- [ ] Layers are copied in order: dependencies, loader, snapshot dependencies, application.
+- [ ] The image runs as a numeric non-root user, and application files are not writable by it.
+- [ ] `ENTRYPOINT` is in exec form, and `docker stop` produces the graceful shutdown log and exit code 143.
+- [ ] `spring.lifecycle.timeout-per-shutdown-phase` is below the orchestrator's grace period.
+- [ ] Heap is set as a percentage of the container limit, not a fixed `-Xmx` copied from a VM.
+- [ ] Liveness and readiness endpoints respond, and liveness does not depend on downstream services.
+- [ ] The same image runs in every environment, configured only through environment variables and mounted secrets.
+- [ ] Image size and start time are recorded, and the image is scanned in CI before it is pushed.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A Dockerfile ends with ENTRYPOINT java -XX:MaxRAMPercentage=75 -jar application.jar. What happens on docker stop?",
+      options: [
+        "Graceful shutdown runs and the container exits with 143",
+        "The shell does not forward SIGTERM, Docker kills the container after 10 s, and it exits with 137",
+        "The JVM ignores SIGTERM but exits cleanly on SIGKILL",
+      ],
+      answer: 1,
+      why: "The shell form runs /bin/sh -c as process 1, which does not pass the signal to java. The run behind this lesson saw 137 and no graceful shutdown log line. The exec form makes java process 1.",
+    },
+    {
+      q: "You change one controller method and rebuild the layered image. Which layers does the registry receive on push?",
+      options: [
+        "Every layer, because the jar changed",
+        "The dependencies layer and the application layer",
+        "Only the application layer, tens of kilobytes",
+        "None, because Docker deduplicates by file name",
+      ],
+      answer: 2,
+      why: "Layers below the first changed instruction are reused. The extracted dependencies are byte-identical, so only the last COPY produces a new layer.",
+    },
+    {
+      q: "Pods in a deploy show exit code 137 and a few clients see connection resets. terminationGracePeriodSeconds is 30 and spring.lifecycle.timeout-per-shutdown-phase is 45s. What is wrong?",
+      options: [
+        "Graceful shutdown is off by default in Boot 4",
+        "The JVM needs -Xrs to handle SIGTERM",
+        "The pod has too little memory",
+        "Spring may wait longer than Kubernetes allows, so SIGKILL arrives mid-shutdown",
+      ],
+      answer: 3,
+      why: "Kubernetes sends SIGKILL 30 s after SIGTERM, while Spring is still allowed to wait 45 s. Keep the Spring timeout below the grace period. Graceful shutdown is on by default.",
+    },
+    {
+      q: "A Dockerfile copied from a Boot 2 project runs java -Djarmode=layertools -jar app.jar extract. On Boot 4.2 what do you see?",
+      options: [
+        "Error: Unsupported jarmode 'layertools'",
+        "A deprecation warning, then the same four layer directories",
+        "The fat jar is copied unextracted",
+      ],
+      answer: 0,
+      why: "The layertools jar mode is gone in Boot 4. Use -Djarmode=tools with extract --layers, which writes an application.jar and a lib directory per layer.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Dockerfiles](https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html), Spring Boot reference. The `tools` jar mode, the extracted layout and the reference layered Dockerfile.
+- [Graceful shutdown](https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html), Spring Boot reference. Defaults, the timeout property and how each server stops accepting requests.
+- [Packaging OCI images](https://docs.spring.io/spring-boot/maven-plugin/build-image.html), Spring Boot Maven plugin. `spring-boot:build-image`, the default builder and run images, and how to customise them.
+- [Dockerfile reference: ENTRYPOINT](https://docs.docker.com/reference/dockerfile/#entrypoint), Docker documentation. Exec form versus shell form and how signals reach process 1.
+- [Container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/), Kubernetes documentation. `preStop`, SIGTERM and the termination grace period.

@@ -318,7 +318,7 @@ Without `GatewayErrors` the same request returns `{"timestamp":"...","status":50
 
 ## Common mistakes
 
-**Old artifact and property names.** Symptom: a tutorial's `spring-cloud-starter-gateway` has no version in the 2026.0 BOM and the build fails to resolve it, or routes under `spring.cloud.gateway.routes` are silently ignored by the MVC server. Fix: use the `-server-webmvc` or `-server-webflux` starter and the matching `spring.cloud.gateway.server.*` prefix.
+**Old artifact and property names.** Symptom: a tutorial's `spring-cloud-starter-gateway` has no version in the 2026.0 BOM and the build fails to resolve it, or routes copied under the old MVC prefix `spring.cloud.gateway.mvc.routes` are ignored without a warning and every request to them gets 404. Fix: use the `-server-webmvc` or `-server-webflux` starter and the matching `spring.cloud.gateway.server.*` prefix.
 
 **Rate limiting by remote address behind a proxy.** Symptom: in production every client shares one bucket and the whole app gets 429 at once. `getRemoteAddr()` is the load balancer. Fix: key on an API key or principal, and configure trusted proxies before using forwarded headers.
 
@@ -346,7 +346,7 @@ Without `GatewayErrors` the same request returns `{"timestamp":"...","status":50
 <Quiz
   questions={[
     {
-      q: "You copy a route from a 2023 blog post into application.yml under spring.cloud.gateway.routes, using spring-cloud-starter-gateway-server-webmvc. Requests to the path return 404. Why?",
+      q: "You copy a route from a 2024 blog post into application.yml under spring.cloud.gateway.mvc.routes, using spring-cloud-starter-gateway-server-webmvc. Requests to the path return 404. Why?",
       options: [
         "The MVC server reads spring.cloud.gateway.server.webmvc.routes, so the old prefix is ignored",
         "Path predicates need a trailing slash",

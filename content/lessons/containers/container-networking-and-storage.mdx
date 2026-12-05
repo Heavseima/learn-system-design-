@@ -1,0 +1,309 @@
+export const reviewed = "2026-12";
+
+The order service runs in a container and Postgres runs in another. The connection string says `localhost:5432`, Postgres is published on port 5432, `psql` on the host connects fine, and the service's health endpoint returns 503 with `Connection to localhost:5432 refused`. This is the most common container bug there is, and it takes about two minutes to fix once you can see the network the way Docker builds it.
+
+This lesson gives you that picture: how containers find each other, what publishing a port really does (including the part that surprises people who trust their host firewall), and where data goes when a container is deleted. By the end you will have reproduced the bug, fixed it with a network, and kept data alive across a container replacement. Written against Docker Engine 29.10 on Linux (outputs captured on 29.9 with the default iptables firewall backend), using the order service image from [local environments with Docker Compose](/learn/containers/docker-compose) and `busybox:1.37` where the application does not matter.
+
+## What localhost means inside a container
+
+Each container gets its own network namespace: its own interfaces, routing table, port space and loopback. [How containers work](/learn/containers/how-containers-work) covers namespaces in general; for networking the consequence is blunt. Inside a container, `localhost` is that container and nothing else. The order service connecting to `localhost:5432` is knocking on its own port 5432, where nothing listens.
+
+Publishing Postgres with `-p 127.0.0.1:5432:5432` does not help, because the published port lives on the host's loopback, a different namespace. That is why `psql` on your laptop connects while the containerised service is refused.
+
+There are three correct ways for one container to reach another, in order of preference: put both on a user-defined network and use the name; in Compose, use the service name, which is the same mechanism; or, for a service running on the host itself, use the host's address as seen from the container.
+
+## Bridge networks and DNS by name
+
+A bridge network is a virtual switch on the host (a Linux bridge device) with a private subnet. Each container attached to it gets a virtual Ethernet pair: one end inside the container as `eth0`, the other plugged into the bridge. Containers on the same bridge talk directly, at their private addresses.
+
+Docker creates one bridge, called `bridge` (the `docker0` device), and attaches every container to it unless told otherwise. On that default bridge there is no name resolution:
+
+```text
+wget: bad address 'web:8080'
+```
+
+That is `wget` from one container to another named `web`, both on the default bridge; the same request to the container's IP address succeeds. The Docker documentation calls the default bridge "a legacy detail of Docker" that is "not recommended for production use".
+
+A user-defined bridge, created with `docker network create`, adds Docker's embedded DNS server. Every container on it gets `nameserver 127.0.0.11` in `/etc/resolv.conf`, and the daemon answers that address with the IPs of containers on the same network, by container name and by any `--network-alias`. Containers on different user-defined networks cannot reach each other at all, which is the isolation you want between unrelated stacks. Compose creates one of these per project, which is why service names work there.
+
+| Mode | DNS by name | Reachable from host | Use for |
+| --- | --- | --- | --- |
+| Default `bridge` | No | Only published ports | Nothing new; it exists for compatibility |
+| User-defined bridge | Yes, via 127.0.0.11 | Only published ports | Any set of containers on one host |
+| `host` | Uses the host's resolver | Directly, no publishing | Network tools, extreme packet rates, Linux only |
+| `none` | No network at all | No | Batch jobs that must not touch the network |
+| `overlay` | Yes, across hosts | Through published ports or ingress | Swarm services spanning machines |
+
+With `--network host` the container shares the host's network namespace: no isolation, no NAT, and `-p` is ignored with `WARNING: Published ports are discarded when using host network mode`. With `--network none` the container has only a loopback interface. On Docker Desktop, host networking is an opt-in feature from version 4.34, and it means the Desktop VM, not your laptop.
+
+**Overlay networks** stretch the same idea across machines: each host's bridge is joined to the others through VXLAN tunnels, so containers on different hosts share one subnet and one DNS namespace. In Docker they belong to Swarm. Kubernetes solves the same problem with its own pod network, provided by a CNI plugin, which [networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress) picks up from here.
+
+## What publishing a port does
+
+A container's address on a bridge is private to the host. `-p HOST:CONTAINER` makes a container port reachable at a host port: the daemon installs a destination NAT rule that rewrites packets arriving at the host port to the container's address and port, and also starts a small `docker-proxy` process listening on that host port, which handles cases the NAT rule cannot, such as traffic from the host's own loopback. You can see both effects:
+
+```bash
+docker run -d --name pub-all -p 8081:8080 busybox:1.37 httpd -f -p 8080 -h /etc
+docker run -d --name pub-local -p 127.0.0.1:8082:8080 busybox:1.37 httpd -f -p 8080 -h /etc
+docker port pub-all
+docker port pub-local
+ss -ltn | grep -E ':808[12]'
+```
+
+```text
+8080/tcp -> 0.0.0.0:8081
+8080/tcp -> [::]:8081
+8080/tcp -> 127.0.0.1:8082
+LISTEN 0      4096           0.0.0.0:8081       0.0.0.0:*
+LISTEN 0      4096         127.0.0.1:8082       0.0.0.0:*
+LISTEN 0      4096              [::]:8081          [::]:*
+```
+
+With no address, Docker publishes on every IPv4 and IPv6 address of the host. With `127.0.0.1:`, only processes on the host can connect. Since Engine 28.0, hosts on the same network segment can no longer reach ports published to loopback, which earlier releases allowed.
+
+<Callout kind="failure">
+On Linux, a published port bypasses `ufw`. Docker's documentation states it directly: container traffic is diverted in the `nat` table before it reaches the `INPUT` chain that `ufw` filters, so "Packets are routed before the firewall rules can be applied." A `ufw deny 5432` does nothing for `-p 5432:5432`, and by default "all external source IPs are allowed to connect" to published ports. Bind to `127.0.0.1` for anything that is not meant to be public, and put any source filtering for published ports in the `DOCKER-USER` iptables chain, which Docker evaluates before its own rules.
+</Callout>
+
+Engine 29 adds an opt-in nftables firewall backend (`"firewall-backend": "nftables"` in `daemon.json`); its documentation describes it as experimental and says `DOCKER-USER` rules must be migrated. Check which backend you run with `docker info`, which prints `Firewall Backend: iptables` on a default install.
+
+## Reaching the host and the outside world
+
+Outbound traffic needs no configuration. The container's default route points at the bridge's gateway address on the host, and the daemon masquerades (source NATs) traffic leaving the bridge, so the outside world sees the host's address. That is how `apt-get` and `mvn` work inside a build.
+
+To reach a service running on the host itself, add a hosts entry that points at the gateway: `--add-host host.docker.internal:host-gateway` (or `extra_hosts` in Compose). Docker Desktop provides that name by default; Docker Engine on Linux does not. The service on the host must also listen on an address the container can reach. A host process bound to `127.0.0.1` is invisible from a container, as this run shows with one server on loopback and one on the bridge gateway, `172.17.0.1`:
+
+```text
+172.17.0.1	host.docker.internal
+wget: can't connect to remote host (172.17.0.1): Connection refused
+hello-from-host
+```
+
+The first `wget` targets the loopback-only server and is refused; the second targets the server bound to `172.17.0.1` and succeeds.
+
+<ArchDiagram
+  title="Two containers on a user-defined network, with a published port and a volume"
+  nodes={[
+    { id: "client", label: "curl on the host", kind: "client", col: 1, row: 2 },
+    { id: "port", label: "Published port", kind: "balancer", col: 2, row: 2, note: "127.0.0.1:8080" },
+    { id: "app", label: "app", kind: "service", col: 3, row: 2, note: "eth0 192.168.16.3" },
+    { id: "db", label: "db", kind: "database", col: 4, row: 2, note: "not published" },
+    { id: "newdb", label: "db (replacement)", kind: "database", col: 5, row: 1, note: "same name, new IP" },
+    { id: "volume", label: "pgdata volume", kind: "storage", col: 5, row: 3, note: "outlives containers" },
+  ]}
+  edges={[
+    { from: "client", to: "port", label: "TCP", both: true },
+    { from: "port", to: "app", label: "DNAT", both: true },
+    { from: "app", to: "db", label: "db:5432", both: true },
+    { from: "app", to: "newdb", label: "db:5432", via: "v", both: true },
+    { from: "db", to: "volume", label: "mount", via: "v", both: true },
+    { from: "newdb", to: "volume", label: "mount", both: true },
+  ]}
+  groups={[{ label: "network orders-net", col: 3, row: 1, cols: 3, rows: 2 }]}
+  steps={[
+    { title: "Inbound request", text: "curl connects to 127.0.0.1:8080. Docker's NAT rule and proxy forward the connection to port 8080 on the app container's private address. Nothing else on the network is reachable from outside.", path: ["client", "port", "app"] },
+    { title: "Container to container", text: "The app resolves db through Docker's DNS at 127.0.0.11 and connects straight across the bridge. No port is published for this, and none should be.", path: ["app", "db", "volume"] },
+    { title: "Container replaced", text: "db is removed and a new container starts with the same name and the same volume. It may get a new IP, but the name resolves to it, and the data files on the volume are where Postgres left them.", path: ["app", "newdb", "volume"] },
+  ]}
+  caption="Names are stable and addresses are not; the volume, not the container, holds the state."
+/>
+
+## Storage: the writable layer, volumes, bind mounts and tmpfs
+
+Every container gets a thin writable layer on top of its image. Changes land there through copy-on-write, and `docker diff` lists them (`A /tmp/note`). The layer is deleted with the container, and writes to it go through the storage driver's union filesystem, which the Docker documentation describes as slower than writing directly to the host filesystem. Treat it as scratch space only.
+
+Anything that must outlive a container, or that is written heavily, goes in a mount:
+
+| Mount | Where the data lives | Survives `docker rm` | Typical use | Watch out for |
+| --- | --- | --- | --- | --- |
+| Named volume | Docker-managed directory on the host (`/var/lib/docker/volumes/...`) | Yes | Database files, uploads in local dev | Lost with `docker volume rm` or `compose down -v` |
+| Bind mount | A host path you choose | Yes, it is your directory | Source code in dev, config files | Host uid and permissions apply as they are |
+| `tmpfs` | Host memory | No, gone on stop | Scratch files, `/tmp` with a read-only root | Counts against memory; size it |
+
+A named volume mounted on an empty volume is populated from the image: Docker copies what the image has at that path, including ownership, into the volume on first use. That is why an image that does `RUN mkdir /data && chown 10001:10001 /data` and runs as `USER 10001` can write to a fresh volume at `/data`. Bind mounts get no such help.
+
+**Permissions with bind mounts and non-root users.** The kernel checks numeric uids, not names. A container running as uid 10001 writing into a host directory owned by uid 1000 with mode 775 gets `touch: /uploads/a.txt: Permission denied`. Run as root instead and the file appears on your host owned by uid 0, which you then cannot delete without `sudo`. The fixes, from least to most effort: run the container with your own uid (`--user "$(id -u):$(id -g)"`) for dev tooling; make the directory writable by a group the container user is in; or use a named volume and let the image set ownership.
+
+**Backing up a volume** is a container that mounts it read-only next to a bind mount of the current directory and runs `tar`:
+
+```bash
+docker run --rm -v pgdata:/data:ro -v "$PWD":/backup busybox:1.37 tar czf /backup/pgdata.tgz -C /data .
+```
+
+For a live database, a file copy can capture a half-written state. Stop the container first, or use the database's own tool (`pg_dump`, `pg_basebackup`), which is the right answer in production anyway.
+
+## Where state belongs when containers are disposable
+
+Design as if any container can be deleted at any moment, because orchestrators do exactly that on every deploy, node drain and crash. Then sort the state:
+
+- **Durable business data** belongs in a database. In production that is usually a managed service or a dedicated cluster, not a container on someone's laptop volume. [Storage and stateful workloads](/learn/kubernetes/storage-and-stateful-workloads) covers when a database belongs in Kubernetes.
+- **Files users upload** belong in object storage, not on a local disk that exists on one host.
+- **Caches** may live in a container with no volume, if starting empty is acceptable.
+- **Configuration and secrets** are injected at start, never written by the application into its own filesystem.
+
+If a service needs a volume to keep working correctly across a redeploy, that is a design decision to write down, not a default.
+
+## Hands-on
+
+You need Docker Engine on Linux (Docker Desktop works for every step except `ss`, which shows the VM's listeners) and the `orders:dev` image from the [Compose lesson](/learn/containers/docker-compose). About 20 minutes.
+
+1. Reproduce the bug. Start Postgres published on the host's loopback and the order service pointing at `localhost`. Disabling the Redis health indicator keeps the output about the database:
+
+```bash
+docker run -d --name db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=dev -p 127.0.0.1:5432:5432 postgres:19-alpine
+docker run -d --name app -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/orders -e SPRING_DATASOURCE_USERNAME=orders -e SPRING_DATASOURCE_PASSWORD=dev -e MANAGEMENT_HEALTH_REDIS_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS=always orders:dev
+curl -s -w '\n%{http_code}\n' localhost:8080/actuator/health
+docker logs app 2>&1 | grep refused
+```
+
+```text
+{"components":{"db":{"details":{"error":"org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection"},"status":"DOWN"},...,"status":"DOWN"}
+503
+Caused by: org.postgresql.util.PSQLException: Connection to localhost:5432 refused. Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections.
+```
+
+Give the app 10 seconds to start before the `curl`. Meanwhile `docker exec db pg_isready -h 127.0.0.1` answers `accepting connections`: the database is fine, the address is wrong.
+
+2. Fix it with a user-defined network and a name. Postgres no longer needs a published port:
+
+```bash
+docker rm -f app db
+docker network create orders-net
+docker run -d --name db --network orders-net -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=dev postgres:19-alpine
+docker run -d --name app --network orders-net -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders -e SPRING_DATASOURCE_USERNAME=orders -e SPRING_DATASOURCE_PASSWORD=dev -e MANAGEMENT_HEALTH_REDIS_ENABLED=false orders:dev
+curl -s localhost:8080/actuator/health
+```
+
+```text
+{"groups":["liveness","readiness"],"status":"UP"}
+```
+
+3. Look at the DNS that made it work:
+
+```bash
+docker exec app cat /etc/resolv.conf
+docker run --rm --network orders-net alpine:3.23 getent hosts db
+docker exec db getent hosts app
+```
+
+You should see `nameserver 127.0.0.11` and one address per name, in the network's subnet (`docker network inspect orders-net` shows it; here it was `192.168.16.0/20`):
+
+```text
+192.168.16.2      db  db
+192.168.16.3      app  app
+```
+
+4. Publish a port two ways and see what listens, using the commands from the publishing section above. Then remove those two containers with `docker rm -f pub-all pub-local`.
+
+5. Write data to a volume, delete the container, and read it back from a new one:
+
+```bash
+docker volume create pgdata
+docker run --name writer -v pgdata:/data busybox:1.37 sh -c 'echo "order 42 placed" > /data/log.txt'
+docker rm writer
+docker run --rm -v pgdata:/data:ro busybox:1.37 cat /data/log.txt
+docker volume inspect pgdata -f '{{.Driver}} {{.Mountpoint}}'
+```
+
+```text
+order 42 placed
+local /var/lib/docker/volumes/pgdata/_data
+```
+
+6. Back it up with the `tar` command from the storage section, and check the archive with `tar tzf pgdata.tgz` (it lists `./` and `./log.txt`). The archive is owned by root on your host, because the container ran as root.
+
+7. Clean up:
+
+```bash
+docker rm -f app db
+docker network rm orders-net
+docker volume rm pgdata
+```
+
+## Common mistakes
+
+**`localhost` for another container.** Symptom: `Connection to localhost:5432 refused` from a container while the same URL works on the host. Fix: a user-defined network and the container or service name.
+
+**Relying on the default bridge.** Symptom: `wget: bad address 'db'` (or your client's unknown-host error) although both containers run. Fix: `docker network create` and `--network` on both, or use Compose.
+
+**Publishing everything on all interfaces.** Symptom: Postgres or Redis reachable from the office network or the internet with a weak password, despite a `ufw` rule. Fix: do not publish internal services; publish to `127.0.0.1` when the host needs them; filter in `DOCKER-USER` for public ports.
+
+**A host service bound to loopback.** Symptom: `Connection refused` from a container to `host.docker.internal` although `curl localhost` works on the host. Fix: bind the host service to the bridge gateway address or to an interface the container can reach.
+
+**Data in the writable layer.** Symptom: after `docker rm` or a redeploy, the uploads, the SQLite file or the database are gone. Fix: a named volume for anything that must survive, mounted at the path the image documents.
+
+**Bind-mount ownership.** Symptom: `Permission denied` from a non-root container, or root-owned files on the host after a root one ran. Fix: match the uid with `--user`, adjust group permissions, or switch to a named volume.
+
+<Callout kind="production">
+Most production container platforms forbid or discourage host bind mounts and host networking for application workloads, because both break the isolation the platform relies on. Getting used to user-defined networks and named volumes locally means nothing changes in shape when the service moves to an orchestrator.
+</Callout>
+
+## Checklist
+
+- [ ] No connection string inside a container uses `localhost` for anything but the container itself.
+- [ ] Containers that talk to each other share a user-defined network and address each other by name.
+- [ ] Only ports that must be reachable from outside the host are published, and internal ones are bound to `127.0.0.1` or not published at all.
+- [ ] Any source filtering for published ports is in `DOCKER-USER`, not in `ufw`.
+- [ ] Every piece of state that must survive a redeploy is in a named volume or an external store, never in the writable layer.
+- [ ] Images that run as non-root create their data directories with the right owner.
+- [ ] Volumes holding real data have a tested backup and restore.
+- [ ] Read-only containers have a sized `tmpfs` for the paths they must write.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Postgres runs with -p 5432:5432. The order service container uses jdbc:postgresql://localhost:5432/orders and gets Connection refused. Both containers are on the default bridge. What is the smallest correct fix?",
+      options: [
+        "Publish Postgres on 0.0.0.0 explicitly",
+        "Create a user-defined network, attach both containers, and use the Postgres container's name in the URL",
+        "Use the default bridge and the container name in the URL",
+        "Add EXPOSE 5432 to the order service image",
+      ],
+      answer: 1,
+      why: "Inside the app container localhost is the app. On the default bridge names do not resolve, so the name alone fails with an unknown host; a user-defined network adds Docker's DNS. EXPOSE is documentation and changes nothing.",
+    },
+    {
+      q: "A server has ufw configured to deny everything except 22 and 443. A developer runs Redis with -p 6379:6379. What can a machine on the internet do?",
+      options: [
+        "Nothing, ufw drops the packets",
+        "Connect only over IPv6",
+        "Connect to Redis on 6379, because Docker's NAT rules route the packets before ufw's INPUT rules see them",
+        "Connect only if Redis has a password",
+      ],
+      answer: 2,
+      why: "Docker's documentation states that published container ports bypass ufw on Linux. Bind to 127.0.0.1, do not publish, or filter in the DOCKER-USER chain.",
+    },
+    {
+      q: "A container runs as uid 10001 with -v $PWD/uploads:/uploads. The host directory is owned by uid 1000 with mode 775. What happens when the app writes a file?",
+      options: [
+        "It succeeds, Docker maps the uid to the directory owner",
+        "Permission denied, because the kernel compares numeric uids and 10001 is neither the owner nor in the group",
+        "It succeeds, but the file is owned by root",
+        "Docker refuses to start the container",
+      ],
+      answer: 1,
+      why: "Bind mounts expose the host directory as it is; there is no uid translation in a default rootful setup. Run with a matching --user, adjust group permissions, or use a named volume whose ownership comes from the image.",
+    },
+    {
+      q: "You delete a Postgres container and start a new one with the same name, network and named volume. What does the order service see?",
+      options: [
+        "A connection failure until it is restarted, because the IP address changed",
+        "An empty database, because the new container initialises a fresh volume",
+        "Its data, reached through the same name, possibly at a new IP once its pool reconnects",
+        "Duplicate data, because both containers wrote to the volume",
+      ],
+      answer: 2,
+      why: "The name resolves to whichever container holds it, and the volume keeps the data files. Postgres skips initialisation because the data directory is not empty. Clients holding old connections see them fail once, then reconnect.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Networking overview](https://docs.docker.com/engine/network/), Docker documentation. Drivers, user-defined networks and DNS.
+- [Port publishing and mapping](https://docs.docker.com/engine/network/port-publishing/), Docker documentation. Default bind addresses, the loopback change in 28.0 and direct routing.
+- [Docker with iptables](https://docs.docker.com/engine/network/firewall-iptables/), Docker documentation. The `DOCKER-USER` chain and how to restrict published ports by source.
+- [Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/), Docker documentation. Why published ports bypass `ufw`, and firewalld integration.
+- [Volumes](https://docs.docker.com/engine/storage/volumes/), Docker documentation. Volume lifecycle, population from the image, and backup and restore.
