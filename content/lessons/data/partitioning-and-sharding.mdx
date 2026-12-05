@@ -1,0 +1,226 @@
+export const reviewed = "2026-12";
+
+Your multi-tenant SaaS runs on one Postgres primary. It holds 6 TB, takes 9,000 writes a second at peak, and already sits on the largest instance your cloud sells. Indexes are tuned, reads go to replicas, the hot paths are cached. Write volume grows 8% a month, so by the arithmetic below, you have under a year before the primary's write capacity runs out.
+
+```text
+assume the primary saturates around 20,000 writes/s on this hardware
+months until saturation = log(20,000 / 9,000) / log(1.08) ~ 10.4
+```
+
+Now you have to split the data across machines. Sharding gives you write capacity and storage that grow with the number of nodes. It also takes away things you have relied on for years: joins across any rows, transactions across any rows, a unique constraint that sees the whole table, and an `ORDER BY` over everything. Which of those you lose, and how badly, depends almost entirely on one decision: the partition key.
+
+This lesson covers when to shard, the three ways to assign data to partitions, choosing a key from your access patterns, hot partitions, consistent hashing, what happens to cross-shard queries and indexes, and how to reshard a live system.
+
+## Shard last, and know why you are doing it
+
+Sharding is the most expensive scaling step there is, in engineering time and in permanent complexity. Before it, apply the cheaper steps in [scaling the database, in order](/learn/scaling/scaling-the-database): indexes, connection pooling, read replicas, caching, moving analytics off the primary, archiving cold data, and buying a bigger machine.
+
+Shard when one of these is true and the cheaper steps cannot fix it:
+
+- **Write throughput** exceeds what one primary can sustain. Replicas do not help: every replica applies every write.
+- **Data size** makes a single node impractical: backups, restores, index builds and vacuum take too long, or the disk will not grow further.
+- **Isolation** is required: a few large tenants must not share failure or load with everyone else, which the [multi-tenancy lesson](/learn/security/multi-tenancy) covers.
+
+Partitioning a table within one Postgres server (declarative partitioning by range or list) is a different and much cheaper tool. It helps with dropping old data and with scans that target one time range, but it adds no write capacity. Do not confuse the two in a design review.
+
+## Range, hash or directory
+
+Every sharded system answers one question for each row: which partition owns this key? There are three answers.
+
+| Scheme | How a key finds its shard | Good at | Bad at |
+| --- | --- | --- | --- |
+| Range | Shards own contiguous key ranges, e.g. `a` to `f` | Range scans and ordered reads within a shard | Sequential keys: all new writes hit the last range |
+| Hash | Shard owns a range of `hash(key)` | Spreading load evenly, whatever the key looks like | Range queries on the key: they hit every shard |
+| Directory | A lookup table maps each key (often each tenant) to a shard | Moving one tenant at a time; putting a large tenant on its own hardware | The directory is a dependency on every request and must be cached and kept consistent |
+
+Real systems combine them. Vitess, according to its documentation, maps each row's sharding column through a Vindex (often a hash) to a keyspace ID, and each shard owns a contiguous range of keyspace IDs: hash for even spread, range for splitting. Google Spanner stores rows in key order and splits ranges automatically; its documentation says it adds and removes split boundaries based on size and load. DynamoDB hashes the partition key.
+
+## Choose the key from the access patterns
+
+The partition key should be the value present in nearly every hot query, so that each of them touches exactly one shard. Three properties to check:
+
+1. **Query locality.** Do the hot queries include it? For a SaaS product, almost every query is scoped by tenant, which is why the Citus documentation suggests the tenant id as the distribution column for multi-tenant applications.
+2. **Cardinality.** Are there far more distinct values than shards? A key with 50 values can never spread across 200 shards.
+3. **Evenness.** Is load spread across values? Tenant ids have high cardinality but often terrible evenness: the largest tenant may be thousands of times the median.
+
+Then put related tables on the same key, so that joins stay inside a shard. Orders, order lines and payments all carry `tenant_id`, and the primary key of each becomes `(tenant_id, id)`. Citus calls this co-location; small shared tables such as a country list are copied to every node as reference tables.
+
+<Callout kind="decision">
+Write down the five most frequent queries and the one most important write. If one column appears in all of them, it is your partition key. If none does, sharding will turn some of them into queries across every shard, so either reshape those queries (often by denormalising) or accept and measure the scatter cost before committing.
+</Callout>
+
+## Hot partitions and skew
+
+An even hash of keys does not mean even load. Load follows access, and access is skewed.
+
+**Celebrity keys.** One user, product or tenant receives a large share of traffic. Its partition saturates while others idle, and adding shards does not help because the key cannot be split by the hash. DynamoDB makes the limit explicit: its documentation says each partition is designed to deliver at most 3,000 read units and 1,000 write units per second. A single partition key taking 5,000 one-kilobyte writes a second cannot fit, however many partitions the table has.
+
+**Time-based keys.** A range-partitioned table keyed by timestamp sends every new write to the newest range. Spanner's schema guide names monotonically increasing keys, such as timestamps, as a common cause of hotspots.
+
+Mitigations, from least to most invasive:
+
+- **Cache the hot reads.** A celebrity profile read 100,000 times a second belongs in a cache, not in the partition. See [caching strategies](/learn/scaling/caching-strategies).
+- **Lead with a high-cardinality column.** Key time-series data by `(device_id, timestamp)`, not `timestamp`, so writes spread across devices.
+- **Split the key with a suffix.** DynamoDB's guidance on write sharding appends a suffix from 1 to N to a hot key. Writes spread across N partitions; a read of that key must query all N and merge. To fit the 5,000 writes a second above under a 1,000 per partition limit you need at least 5 suffixes, and 10 gives headroom.
+- **Move the giant tenant.** With a directory, a large tenant gets a dedicated shard.
+
+## Consistent hashing and virtual nodes
+
+The obvious way to hash keys onto shards, `shard = hash(key) mod N`, fails the moment N changes. Almost every key gets a new shard:
+
+```text
+going from N to N + 1 shards with hash mod N:
+  a key stays put only if hash mod N = hash mod (N + 1)
+  fraction moved ~ N / (N + 1)
+
+N = 10 -> 11: about 91% of keys move
+consistent hashing, 10 -> 11 nodes: about 1/11 ~ 9% move
+```
+
+Consistent hashing, introduced by Karger and colleagues in 1997, places nodes and keys on the same circle of hash values. Each key belongs to the next node clockwise. Adding a node takes over only the keys between it and its predecessor, about 1/N of the total.
+
+With one position per node, the arcs are uneven, so some nodes own far more keys than others, and a node that leaves dumps its whole arc on one neighbour. The Dynamo paper's answer is virtual nodes: each physical node takes many positions on the ring. Load averages out across the many small arcs, a departing node's keys spread across many neighbours, and a bigger machine can simply take more positions.
+
+<Lab id="consistent-hashing">Add and remove nodes on the ring with one position each, then with many virtual nodes, and compare how many keys move and how even the load is.</Lab>
+
+Many systems skip the ring and get the same effect more simply: hash keys into a fixed, large number of logical shards (say 1,024), and assign logical shards to machines through a map. Adding a machine moves whole logical shards to it, and only the map changes.
+
+## Cross-shard queries, transactions and indexes
+
+Once data is split, any operation that spans shards gets slower, weaker or both.
+
+<ArchDiagram
+  title="Routing, scatter and a shard split"
+  nodes={[
+    { id: "app", label: "App", kind: "client", col: 1, row: 2 },
+    { id: "router", label: "Query router", kind: "gateway", col: 2, row: 2, note: "caches shard map" },
+    { id: "sa", label: "Shard A: 00 to 7F", kind: "database", col: 4, row: 1 },
+    { id: "sb", label: "Shard B: 80 to FF", kind: "database", col: 4, row: 3 },
+    { id: "sc", label: "Shard C: C0 to FF (new)", kind: "database", col: 4, row: 5 },
+  ]}
+  edges={[
+    { from: "app", to: "router", label: "query", both: true },
+    { from: "router", to: "sa", label: "key in 00-7F" },
+    { from: "router", to: "sb", label: "key in 80-FF", via: "v" },
+    { from: "sb", to: "sc", label: "copy, catch up", style: "async" },
+    { from: "router", to: "sc", label: "after switch", via: "v" },
+  ]}
+  steps={[
+    { title: "Single-shard query", text: "The query includes the partition key. The router hashes it, finds the owning range and sends the query to one shard. This is the path every hot query should take.", path: ["app", "router", "sa"] },
+    { title: "Scatter query", text: "The query has no partition key, so the router sends it to every shard and merges the results. Its latency is the slowest shard's, and its cost grows with the shard count.", path: ["app", "router", "sa", "router", "sb"] },
+    { title: "Split a shard", text: "Shard B is too hot. A new shard copies the upper half of its range, then follows B's change stream until it has caught up.", path: ["sb", "sc"] },
+    { title: "Switch traffic", text: "After verifying the copy, writes to B pause briefly, the router's map is updated, and keys C0 to FF now route to the new shard.", path: ["app", "router", "sc"] },
+  ]}
+  caption="Hot queries must carry the key. Everything else is a scatter, and resharding is a copy, a catch-up and a short switch."
+/>
+
+**Queries without the key** scatter to every shard. The Vitess documentation says so directly: without a matching index, the router sends the query to all shards. With 64 shards, the query's latency becomes the slowest of 64, which is a [tail latency](/learn/scaling/tail-latency) problem.
+
+**Joins** are cheap only between co-located rows. A join between tables sharded on different keys means moving data between nodes for every query. Distributed SQL engines can do it, but slowly; most designs avoid it with co-location, reference tables or denormalisation.
+
+**Transactions across shards** need an atomic commit protocol such as two-phase commit, which adds round trips and blocks if the coordinator fails. Some systems build it in; Spanner was designed for transactions across its splits, as its 2012 OSDI paper describes. Most sharded MySQL and Postgres deployments design to avoid it: put everything one business operation touches on one shard, and use [sagas](/learn/distributed/outbox-and-sagas) for the rare operation that spans two.
+
+**Secondary indexes** come in two kinds:
+
+| Index type | Where entries live | Writes | Reads by the indexed column |
+| --- | --- | --- | --- |
+| Local | On each shard, indexing only that shard's rows | Same transaction as the row, consistent | Scatter to every shard |
+| Global | Partitioned by the indexed value, separately from the rows | An extra write to another partition, often asynchronous | One partition |
+
+DynamoDB's global secondary indexes are the global kind, and its documentation states they are updated asynchronously and are eventually consistent, so a query on one may not yet see a write that just succeeded. A Vitess lookup Vindex is a global index stored as a table that maps a column value to the keyspace ID of its row. Unique constraints on anything other than the partition key need a global index, since no single shard can see every value.
+
+## Rebalancing and resharding without downtime
+
+Data grows, and hot spots move. Plan resharding before the first split, because the scheme you choose decides how hard it will be.
+
+- **Pre-split into many logical shards.** Start with far more logical shards than machines and move whole shards when you add machines. Citus's documentation recommends 32 to 128 shards for multi-tenant workloads, and its rebalancer, started with `citus_rebalance_start()`, moves shards using logical replication so that application reads and writes continue, taking only a brief write lock to switch over.
+- **Split by copying and following the change stream.** Vitess's `Reshard` workflow copies data to the new shards, keeps them caught up from the source's binary log, lets you compare source and target with VDiff, then switches traffic. The switch can be reversed with `ReverseTraffic` until you run `Complete`, which removes the old shards.
+
+Every safe resharding has the same shape: copy, catch up continuously, verify, switch with a short pause in writes, keep the reverse path until confident. Anything that skips the verify step or the reverse path is a migration you cannot undo.
+
+<Callout kind="production">
+Resharding moves a lot of data while the system is serving traffic, and the copy competes with production queries for disk and network. Throttle it, run it in your quietest hours, and watch replica lag and p99 latency on the source shard throughout.
+</Callout>
+
+## Failure modes
+
+**One tenant melts one shard.** A large customer runs an import, and every other tenant on that shard slows down while the rest of the cluster idles. Monitor load per shard and per tenant, and keep a way to move one tenant to dedicated capacity.
+
+**Hot newest range.** A range-partitioned table keyed by time or by a sequential id sends every insert to one shard. Lead the key with a high-cardinality column or hash it.
+
+**Scatter queries creep in.** A new feature queries by email instead of tenant, every request fans out to all shards, and the p99 tracks the slowest shard. Review new queries for the partition key, and add a global or lookup index for the ones that legitimately need another column.
+
+**Stale reads from global indexes.** A user creates an item and immediately searches for it through an asynchronously maintained index, and it is not there. Read the item by its key after creating it, and treat global index results as eventually consistent.
+
+**Resharding that cannot be undone.** A one-way migration finds a data mismatch after the old shards are gone. Verify before switching, and keep the reverse replication running until the new layout has served real traffic.
+
+## Checklist
+
+- [ ] The cheaper scaling steps are exhausted, and the reason for sharding (writes, size or isolation) is written down.
+- [ ] The partition key appears in every hot query and the most important write.
+- [ ] Related tables are co-located on the same key, and small shared tables are reference tables.
+- [ ] Skew is estimated: the largest tenant or key's share of load is known, with a plan for it.
+- [ ] The key does not send all new writes to one partition.
+- [ ] Data is split into many more logical shards than machines.
+- [ ] Every query that scatters is known, and its latency at the target shard count is measured.
+- [ ] Multi-shard operations are avoided by design or handled with sagas.
+- [ ] A resharding runbook exists with copy, catch-up, verification, switch and rollback steps.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A chat service shards messages by hash(message_id) across 32 shards. The hottest query loads the latest 50 messages in a conversation. What happens?",
+      options: [
+        "Each load scatters to all 32 shards, because a conversation's messages are spread by message id",
+        "Each load hits one shard, because message ids are unique",
+        "Each load hits two shards on average",
+        "Only the newest shard is queried, because hashes preserve time order",
+      ],
+      answer: 0,
+      why: "Hashing the message id spreads one conversation's messages across every shard, so the hot query must ask all 32 and merge. Sharding by conversation id would keep each conversation on one shard and make the hot query single-shard.",
+    },
+    {
+      q: "A DynamoDB table logs events with partition key = date. Writes are throttled at about 1,000 per second though the table's total capacity is far higher. What is the cause and fix?",
+      options: [
+        "The table needs more provisioned capacity",
+        "Global secondary indexes are throttling writes; delete them",
+        "DynamoDB cannot handle time-series data",
+        "One day's key lives in one partition and hits the per-partition write limit; add a suffix to spread each day across many keys",
+      ],
+      answer: 3,
+      why: "All of today's writes share one partition key value, and a partition supports about 1,000 write units a second. Suffixing the key, or keying by device then time, spreads writes; reads of a day then query each suffix and merge.",
+    },
+    {
+      q: "You grow a cache tier from 10 to 11 nodes. It uses hash(key) mod N. Roughly what happens to the hit ratio right after the change?",
+      options: [
+        "It is unchanged, because the keys themselves have not changed",
+        "It drops by about 9%, the share owned by the new node",
+        "It collapses, because about 91% of keys now map to a different node",
+      ],
+      answer: 2,
+      why: "With modulo hashing a key stays put only if its hash gives the same remainder for 10 and 11, which is true for about 1 in 11 keys. Consistent hashing would move only the roughly 9% of keys the new node takes over.",
+    },
+    {
+      q: "A multi-tenant app sharded by tenant_id needs a unique constraint on user email across all tenants. Why does a unique index on each shard not work, and what does?",
+      options: [
+        "It works; each shard enforces it for its rows, which is enough",
+        "Each shard sees only its own rows, so two shards can accept the same email; use a global index or a lookup table partitioned by email",
+        "Unique constraints are impossible in sharded systems",
+        "Make email the partition key of every table",
+      ],
+      answer: 1,
+      why: "A local index enforces uniqueness only within its shard. A global index or lookup table keyed by email puts every value for one email in one place, where a single insert can check it. Re-keying every table by email would break tenant locality for the hot queries.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Consistent hashing with virtual nodes in a production system.
+- [Best practices for designing and using partition keys](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html), Amazon DynamoDB documentation. Per-partition limits and write sharding with suffixes.
+- [Vindexes](https://vitess.io/docs/reference/features/vindexes/), Vitess documentation. How rows map to shards, lookup indexes, and when queries scatter.
+- [Spanner: Google's Globally-Distributed Database](https://research.google/pubs/spanner-googles-globally-distributed-database-2/) (Corbett et al., OSDI 2012). Range splits, and transactions across them with TrueTime.
+- [Schema design best practices](https://docs.cloud.google.com/spanner/docs/schema-design), Spanner documentation. Why monotonically increasing keys create hotspots and how to choose keys instead.
+- [Consistent hashing and random trees](https://dl.acm.org/doi/10.1145/258533.258660) (Karger et al., STOC 1997). The original consistent hashing paper.

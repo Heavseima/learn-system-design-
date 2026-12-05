@@ -1,6 +1,8 @@
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Replica swimlanes: one lane per replica, time runs left to right. */
 .scroll { overflow-x: auto; min-width: 0; }
+/* The drawing scrolls sideways on narrow screens, so keyboard users can focus and scroll it. */
+.scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .svg { display: block; width: 100%; min-width: 600px; height: auto; }
 .lane { fill: none; stroke: var(--color-rule-2); stroke-width: 1; }
 .lane[data-status="down"], .lane[data-status="partitioned"] { stroke-dasharray: 3 5; }

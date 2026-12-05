@@ -2,6 +2,8 @@
 /* The queue drawn as a tape of slots between a producer and its consumers. */
 .stage { display: grid; gap: var(--space-md); min-width: 0; }
 .scroll { overflow-x: auto; min-width: 0; }
+/* The drawing scrolls sideways on narrow screens, so keyboard users can focus and scroll it. */
+.scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .svg { display: block; width: 100%; min-width: 600px; height: auto; }
 .box { fill: none; stroke: var(--color-ink); stroke-width: 1; }
 .box[data-state="blocked"] { stroke-width: 2.5; stroke-dasharray: 6 4; }

@@ -157,7 +157,7 @@ export default function ConsistentHashingLab() {
       ]}
       model="Keys and tokens are placed by MurmurHash3 on a 32-bit ring and every key is the same size and equally popular, so load means key count. It leaves out replication to the next nodes clockwise, weighted nodes, hot keys and the cost of actually copying data."
     >
-      <div aria-live="polite">
+      <div aria-live="polite" className={styles.block}>
         <Stats>
           <Stat label="Moved on the ring" value={pct(ringShare)} note={`${grouped(change.movedRing)} keys; new or lost share ${pct(change.expectedRingShare)}`} />
           <Stat label="Moved with hash mod N" value={pct(modShare)} note={`${grouped(change.movedModulo)} keys, ${prev.length} to ${nodes.length} nodes`} />
@@ -172,22 +172,20 @@ export default function ConsistentHashingLab() {
         </div>
       </Figure>
 
-      <div className={styles.charts}>
-        <BarList
-          title={`Keys per node, ${live.vnodes} virtual each`}
-          items={live.members.nodes.map((name) => ({ label: name, value: s.counts.get(name) ?? 0, display: String(s.counts.get(name) ?? 0), strong: name === highlight }))}
-        />
-        <LineChart
-          title="Busiest node over mean, by virtual nodes"
-          series={[{ name: "Max over mean", points: sweepData.map((p) => ({ x: Math.log10(p.vnodes), y: p.peakToMean })), weight: "heavy" }]}
-          xLabel="Virtual nodes per node (log scale)"
-          yLabel="Max over mean"
-          xFormat={(v) => String(Math.round(10 ** v))}
-          yFormat={(v) => `${v.toFixed(1)}×`}
-          thresholds={[{ y: 1, label: "Perfectly even" }]}
-          markers={[{ x: Math.log10(live.vnodes), label: "Now" }]}
-        />
-      </div>
+      <BarList
+        title={`Keys per node, ${live.vnodes} virtual each`}
+        items={live.members.nodes.map((name) => ({ label: name, value: s.counts.get(name) ?? 0, display: String(s.counts.get(name) ?? 0), strong: name === highlight }))}
+      />
+      <LineChart
+        title="Busiest node over mean, by virtual nodes"
+        series={[{ name: "Max over mean", points: sweepData.map((p) => ({ x: Math.log10(p.vnodes), y: p.peakToMean })), weight: "heavy" }]}
+        xLabel="Virtual nodes per node (log scale)"
+        yLabel="Max over mean"
+        xFormat={(v) => String(Math.round(10 ** v))}
+        yFormat={(v) => `${v.toFixed(1)}×`}
+        thresholds={[{ y: 1, label: "Perfectly even" }]}
+        markers={[{ x: Math.log10(live.vnodes), label: "Now" }]}
+      />
     </LabShell>
   );
 }

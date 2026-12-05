@@ -58,7 +58,7 @@ export const tracks: Track[] = [
       { slug: "replication", title: "Replication: leaders, followers and lag", summary: "Design around replication lag, failover and split brain instead of discovering them in production.", minutes: 17, level: "core", labs: ["quorum"] },
       { slug: "partitioning-and-sharding", title: "Partitioning and sharding", summary: "Choose a partition key, spot hot partitions early and plan a resharding you can survive.", minutes: 18, level: "core", labs: ["consistent-hashing"] },
       { slug: "consistency-models", title: "Consistency models, CAP and PACELC", summary: "State precisely what a system guarantees under partition and under normal operation, in product terms.", minutes: 16, level: "advanced", labs: ["quorum"] },
-      { slug: "choosing-a-datastore", title: "Choosing a datastore", summary: "Match access patterns to relational, document, key-value, wide-column, graph and time-series stores.", minutes: 17, level: "core" },
+      { slug: "choosing-a-datastore", title: "Choosing a datastore", summary: "Match access patterns to relational, document, key-value, wide-column, graph, time-series, search and vector stores.", minutes: 17, level: "core" },
       { slug: "object-storage", title: "Object storage and large files", summary: "Move uploads, downloads and media through object storage with presigned URLs and multipart transfers.", minutes: 13, level: "core" },
       { slug: "search-analytics-cdc", title: "Search, analytics and change data capture", summary: "Feed search indexes and analytical stores from the system of record without dual writes.", minutes: 18, level: "advanced" },
     ],

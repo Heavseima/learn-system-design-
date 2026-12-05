@@ -1,5 +1,6 @@
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Capacity estimator: presets, the fleet drawing and the worked estimate. */
+.block { min-width: 0; }
 .presets { display: grid; gap: var(--space-xs); }
 .presetsLabel { font-size: var(--text-sm); font-weight: 500; }
 .presetRow { display: flex; flex-wrap: wrap; gap: var(--space-xs); }

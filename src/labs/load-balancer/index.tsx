@@ -211,7 +211,7 @@ export default function LoadBalancerLab() {
       ]}
       model="An illustrative simulation, not a benchmark: Poisson arrivals, lognormal service times, four workers and an unbounded first-in, first-out queue per server, a balancer that sees every server's live connection count instantly and never retries, and a dead server that refuses requests immediately. It leaves out network time, timeouts, retries, connection reuse and slow start."
     >
-      <div aria-live="polite">
+      <div aria-live="polite" className={styles.block}>
         <Stats>
           <Stat label="p50 latency" value={ms(result.p50Ms)} />
           <Stat label="p99 latency" value={ms(result.p99Ms)} />
@@ -220,7 +220,7 @@ export default function LoadBalancerLab() {
         </Stats>
       </div>
 
-      <div ref={stageRef}>
+      <div ref={stageRef} className={styles.block}>
         <Figure
           title="The pool"
           number={`t = ${frame.t.toFixed(1)} s`}

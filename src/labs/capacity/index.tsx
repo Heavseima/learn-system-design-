@@ -162,7 +162,7 @@ export default function CapacityLab() {
       ]}
       model="An illustrative back-of-envelope estimate, not a benchmark. It assumes traffic spreads evenly over servers, every write stores the same number of bytes, decimal units (1 GB = 10^9 bytes), and caching 20% of a day's read responses as the hot set; it leaves out indexes, compaction overhead, protocol headers, data growth over time and the extra server you need to survive a failure."
     >
-      <div aria-live="polite">
+      <div aria-live="polite" className={styles.block}>
       <Stats>
         <Stat label="Peak load" value={group(result.peakRps)} unit="req/s" note={`${group(result.avgRps)} req/s average`} />
         <Stat label="Storage, replicated" value={total.text} unit={total.unit} note={`over ${inputs.retentionYears} yr at ${inputs.replication}×`} />

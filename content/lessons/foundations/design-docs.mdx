@@ -2,11 +2,11 @@ export const reviewed = "2026-12";
 
 An engineer spends three weeks moving order notifications off a nightly cron job and onto a new Kafka cluster. In the pull request review, a staff engineer asks two questions: who will be on call for Kafka, and why not use the Postgres database the service already has? There is no good answer to either, and the work is redone. A two-page document circulated in the first week would have surfaced both questions in an afternoon, when changing course cost a conversation instead of a month.
 
-That is the job of a design doc: to find the expensive mistake while it is still cheap, and to leave a record of why the system looks the way it does. This lesson covers when to write one, what goes in it, how to argue a trade-off with numbers, how to record decisions as ADRs, and how to review someone else's design usefully.
+That is the job of a design doc: to find the expensive mistake while it is still cheap, and to leave a record of why the system looks the way it does.
 
 ## When a design doc pays for itself
 
-A design doc costs the author a few days and each reviewer an hour or two. It pays back when being wrong is expensive or hard to undo. Malte Ubl's widely read description of design docs at Google gives the counter-case too: if the solution is obvious and there are no real trade-offs to discuss, skip the doc and write the code. A doc that reads like an implementation manual, with no alternatives and no reasoning, should have been the pull request.
+A design doc costs the author a few days and each reviewer an hour or two. It pays back when being wrong is expensive or hard to undo. Malte Ubl's description of design docs at Google gives the counter-case too: if the solution is obvious and there are no real trade-offs to discuss, skip the doc and write the code. A doc that reads like an implementation manual, with no alternatives and no reasoning, should have been the pull request.
 
 | Signal | Open a pull request | Write an ADR | Write a design doc |
 | --- | --- | --- | --- |
@@ -58,7 +58,7 @@ Then the paragraph a reviewer actually wants:
 
 > We choose the Postgres table. It meets the peak with no new infrastructure and enqueues in the same transaction as the order, which removes a class of lost-notification bugs. We give up replay and independent scaling. We will revisit if the peak passes 1,000 a second or the primary passes 60% CPU at peak, whichever comes first.
 
-That last sentence is the most valuable one in the doc. A **reversal trigger** turns "we might outgrow it" from an objection into a monitored threshold, and tells your successor exactly when the decision stops being right. Every number in the table is either measured or labelled as an assumption, so a reviewer can disagree with the input instead of the conclusion.
+The last sentence is the most valuable in the doc. A **reversal trigger** turns "we might outgrow it" from an objection into a monitored threshold. And because every number is measured or labelled as an assumption, a reviewer can disagree with an input instead of the conclusion.
 
 <Callout kind="rule">
 Every trade-off in a design doc names three things: the requirement as a number, what the chosen option costs, and the condition under which you would choose differently. If you cannot write the third, you have not finished thinking about the decision.
@@ -211,5 +211,5 @@ Write each comment as a question or a concrete risk with a consequence ("if the 
 
 - [Design Docs at Google](https://www.industrialempathy.com/posts/design-docs-at-google/) (Malte Ubl, 2020). The sections of a design doc, when not to write one, and how review works in practice.
 - [Documenting Architecture Decisions](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions) (Michael Nygard, 2011). The original proposal for ADRs and the title, context, decision, status and consequences format.
-- [Architectural Decision Records](https://adr.github.io/), the ADR GitHub organisation. Templates, tooling and further reading on recording decisions.
+- [Architectural Decision Records](https://adr.github.io/), the ADR GitHub organisation. An introduction to ADRs with links to templates, decision-capturing tools and practices.
 - [ADR process](https://docs.aws.amazon.com/prescriptive-guidance/latest/architectural-decision-records/adr-process.html), AWS Prescriptive Guidance. A worked process for proposing, reviewing and superseding ADRs in a team.

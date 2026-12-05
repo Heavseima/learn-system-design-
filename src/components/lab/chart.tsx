@@ -40,7 +40,8 @@ function niceTicks(max: number, count = 4): number[] {
   const power = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * power).find((s) => s >= raw) ?? raw;
   const ticks: number[] = [];
-  for (let value = 0; value <= max + step * 0.001; value += step) ticks.push(Number(value.toPrecision(12)));
+  // The last tick is the first one at or above the maximum, so no data is clipped at the top.
+  for (let value = 0; ticks.length === 0 || ticks[ticks.length - 1] < max - step * 1e-9; value += step) ticks.push(Number(value.toPrecision(12)));
   return ticks;
 }
 

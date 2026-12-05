@@ -1,0 +1,283 @@
+export const reviewed = "2026-12";
+
+Your app lets users upload videos, and the uploads go through your API. At a peak of 200 uploads a minute averaging 50 MB each, the API tier is moving 200 × 50 MB / 60 s, about 167 MB/s or 1.3 Gbit/s, of bytes it never looks at. Each upload holds a request slot for minutes, the load balancer's idle timeout cuts off slow mobile connections, and a deploy kills every upload in flight.
+
+None of that traffic needs to touch your servers. Object storage can take the bytes directly from the client, keep them more durably than anything you would build, and hand them to a CDN for download. What remains for your service is the part only it can do: deciding who may upload what, and recording it in the database.
+
+This lesson covers what object storage does and does not promise, direct uploads with presigned URLs and multipart transfers, keeping database rows and objects consistent, storage classes and the egress bill, and the security defaults to keep. Examples use Amazon S3 because its documentation is the most widely referenced; Google Cloud Storage and Azure Blob Storage offer equivalents under different names.
+
+## What object storage is, and what it is not
+
+An object store is a very large, very durable map from a key to an immutable blob plus a little metadata. That one sentence explains most of its behaviour.
+
+| Property | Object storage | What it means for your design |
+| --- | --- | --- |
+| Namespace | Flat keys; `videos/2026/a.mp4` is one string | "Folders" are a naming convention, and renaming one means copying every object |
+| Writes | Whole object at a time | No append and no partial update; changing one byte rewrites the object |
+| Consistency (S3) | Strong read-after-write for PUT, DELETE and LIST | A read after a successful write returns the new object |
+| Concurrent writers | Last writer wins, no locking | Two uploads to one key: one silently replaces the other |
+| Multi-key updates | None | No transaction across objects or with your database |
+| Access | HTTP API, high per-request latency compared with a local disk | Good for files, wrong for a database's pages |
+
+The consistency row changed on 1 December 2020, when AWS announced that S3 delivers strong read-after-write consistency for all objects, at no extra cost. Before that, overwrites and listings were eventually consistent, and older code and blog posts still work around it. The S3 documentation is also explicit about what remains weak: concurrent PUTs to the same key resolve by last-writer-wins, there are no atomic updates across keys, and bucket configuration changes are eventually consistent.
+
+Use unique keys per upload (a UUID, never the user's filename) and you sidestep the concurrent-writer problem entirely.
+
+### Durability is not availability
+
+The two claims answer different questions. As of late 2026, AWS states that S3 is designed for 99.999999999% (11 nines) durability, and that S3 Standard is designed for 99.99% availability with a 99.9% availability SLA.
+
+```text
+Durability: chance an object is lost in a year ~ 1e-11
+  10,000,000 objects x 1e-11 = 1e-4 objects lost a year
+  -> on average one object every 10,000 years
+
+Availability SLA 99.9% over a 30-day month:
+  30 x 24 x 60 x 0.001 = 43.2 minutes a month, the equivalent outage
+```
+
+Your data is almost certainly safe; it is not always reachable. Design reads to retry with backoff and degrade (a placeholder thumbnail) rather than fail the page. And durability does not protect you from yourself: a buggy job that deletes objects is executed with eleven nines of reliability. Turn on versioning for buckets whose contents you cannot regenerate.
+
+## Uploads that bypass your servers
+
+A presigned URL is a URL carrying a signature made with your service's credentials. Anyone holding it can perform exactly one operation (say, `PUT` to one key) until it expires. Your API checks the user's permissions, chooses the key, signs the URL and returns it; the client sends the bytes straight to the bucket.
+
+<ArchDiagram
+  title="Direct-to-storage upload and download through a CDN"
+  nodes={[
+    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Upload API", kind: "service", col: 2, row: 1 },
+    { id: "db", label: "Postgres", kind: "database", col: 3, row: 1, note: "media rows" },
+    { id: "cdn", label: "CDN", kind: "balancer", col: 2, row: 3 },
+    { id: "bucket", label: "Private bucket", kind: "storage", col: 3, row: 3 },
+    { id: "worker", label: "Upload handler", kind: "worker", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "1 ask for URL", via: "v", both: true },
+    { from: "api", to: "db", label: "insert", both: true },
+    { from: "client", to: "bucket", label: "2 PUT bytes" },
+    { from: "bucket", to: "worker", label: "event", style: "async" },
+    { from: "worker", to: "db", label: "mark ready", via: "v" },
+    { from: "client", to: "cdn", label: "GET signed URL", via: "v", both: true },
+    { from: "cdn", to: "bucket", label: "fetch", both: true },
+  ]}
+  steps={[
+    { title: "Request an upload", text: "The API authorises the user, inserts a row with status pending and a server-chosen key, and returns a presigned PUT URL valid for a few minutes.", path: ["client", "api", "db"] },
+    { title: "Upload the bytes", text: "The client PUTs directly to the bucket. The bucket emits an event, and a handler verifies size and type and marks the row ready. No byte passes through the API.", path: ["client", "bucket", "worker", "db"] },
+    { title: "Download, CDN hit", text: "The client fetches through the CDN with a short-lived signed URL. A cached copy at the edge answers without touching the bucket.", path: ["client", "cdn"] },
+    { title: "Download, CDN miss", text: "The edge fetches from the private bucket using its own origin identity, caches the object, and returns it. The bucket never accepts requests from the public.", path: ["client", "cdn", "bucket"] },
+    { title: "Abandoned upload", text: "The client got a URL and never uploaded. The row stays pending forever unless a sweeper expires it, which is why every pending row needs a deadline.", path: ["client", "api", "db"] },
+  ]}
+  caption="The API handles permission and metadata; the bucket and the CDN carry every byte."
+/>
+
+Issuing the URL takes a few lines with the AWS SDK for JavaScript v3. The server picks the key and pins the content type; the client chooses nothing that matters.
+
+```ts
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { randomUUID } from "node:crypto";
+
+const s3 = new S3Client({ region: "eu-west-1" });
+
+export async function createUpload(userId: string, contentType: string) {
+  if (!["video/mp4", "image/jpeg"].includes(contentType)) throw new Error("type");
+  const key = `incoming/${userId}/${randomUUID()}`;
+  await db.query(
+    "insert into media (key, owner_id, status, expires_at) values ($1, $2, 'pending', now() + interval '1 hour')",
+    [key, userId],
+  );
+  const url = await getSignedUrl(
+    s3,
+    new PutObjectCommand({ Bucket: "media-prod", Key: key, ContentType: contentType }),
+    { expiresIn: 300 }, // seconds
+  );
+  return { key, url };
+}
+```
+
+Two limits from the S3 documentation matter here. A presigned URL is valid for at most 7 days when signed with long-term credentials, and it expires early if the temporary credentials that signed it expire first, which surprises teams signing from a role whose session lasts an hour. And the URL carries the signer's permissions, so sign with a role that can only `PutObject` under the upload prefix.
+
+### Multipart upload for large files
+
+A single PUT that fails at 95% starts again from zero. Multipart upload splits the object into parts that are uploaded independently, in parallel, and retried one at a time; S3 assembles them when you send the final complete request. AWS recommends it for objects of 100 MB or more. As of late 2026, the documented limits are parts of 5 MiB to 5 GiB (the last part may be smaller), at most 10,000 parts, and a maximum object size of 48.8 TiB.
+
+The part count sets your minimum part size. A 200 GB file in at most 10,000 parts needs parts of at least 200,000 MB / 10,000 = 20 MB. Otherwise, choose the part size from your users' networks: smaller parts make each retry cheaper.
+
+Resumability falls out of the design. The API starts the upload, stores the upload id on the pending row, and presigns one URL per part. A client that loses its connection asks which parts already arrived and sends only the rest. An upload that is never completed or aborted keeps its parts, and S3 bills for their storage until it is: add a lifecycle rule that aborts incomplete multipart uploads after a few days.
+
+## Keeping metadata and objects consistent
+
+The object holds bytes. Everything you query (owner, title, status, size, which listing it belongs to) lives in a database row. There is no transaction across the two, so you build one out of states.
+
+```sql
+create table media (
+  key          text primary key,           -- incoming/<user>/<uuid>
+  owner_id     bigint not null references users(id),
+  status       text not null check (status in ('pending', 'ready', 'deleted')),
+  size_bytes   bigint,
+  upload_id    text,                       -- multipart upload id, if any
+  expires_at   timestamptz,                -- pending rows past this are swept
+  created_at   timestamptz not null default now()
+);
+create index media_pending_expiry on media (expires_at) where status = 'pending';
+```
+
+The two-step commit is: insert the row as `pending`, let the client upload, then move it to `ready` only after verifying the object exists with the expected size and type (from the bucket's event notification, or a `HEAD` request when the client reports completion). Nothing reads `pending` rows. That leaves two kinds of orphan, and each needs its own cleanup:
+
+| Orphan | How it happens | Cleanup |
+| --- | --- | --- |
+| Row without object | Client asked for a URL and never uploaded | Sweeper deletes `pending` rows past `expires_at` |
+| Object without row | Upload landed after the row was swept, or a delete removed the row but the object delete failed | Lifecycle rule expires `incoming/` objects; periodic reconciliation against a bucket inventory |
+| Partial multipart upload | Client gave up mid-transfer | Lifecycle rule aborts incomplete uploads |
+
+For deletes, reverse the order: mark the row `deleted` first so nothing serves it, then delete the object asynchronously and retry until it succeeds. An object briefly outliving its row is harmless; a row pointing at a missing object is a broken page.
+
+<Callout kind="failure">
+Never key objects by the user's filename. Two users uploading `IMG_0001.jpg` to the same key is a last-writer-wins overwrite: one of them now sees the other's photo, and nothing logged an error.
+</Callout>
+
+## Storage classes, lifecycle rules and the egress bill
+
+Storage classes trade storage price against retrieval cost and speed. From the S3 storage classes page, as of late 2026:
+
+| Class | Designed availability | Minimum storage duration | Retrieval | First byte |
+| --- | --- | --- | --- | --- |
+| Standard | 99.99% | None | No fee | Milliseconds |
+| Standard-IA | 99.9% | 30 days | Per GB fee | Milliseconds |
+| One Zone-IA | 99.5%, one zone | 30 days | Per GB fee | Milliseconds |
+| Glacier Flexible Retrieval | 99.99% | 90 days | Per GB fee | Minutes to hours |
+| Glacier Deep Archive | 99.99% | 180 days | Per GB fee | Hours |
+
+The minimum duration is the catch: an object deleted after 5 days in a 30-day class is billed for 30. Move data with lifecycle rules keyed on age and prefix, not by hand. This rule clears abandoned uploads, aborts stale multipart uploads and moves originals to infrequent access after 90 days:
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "expire-abandoned-incoming",
+      "Filter": { "Prefix": "incoming/" },
+      "Status": "Enabled",
+      "Expiration": { "Days": 2 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 2 }
+    },
+    {
+      "ID": "originals-to-ia",
+      "Filter": { "Prefix": "originals/" },
+      "Status": "Enabled",
+      "Transitions": [{ "Days": 90, "StorageClass": "STANDARD_IA" }]
+    }
+  ]
+}
+```
+
+With this rule, the upload handler copies a verified object from `incoming/` to `originals/` and updates the row's key before marking it ready, so nothing that is still referenced lives under the expiring prefix.
+
+The surprise on most bills is not storage; it is data transfer out to the internet. With illustrative prices (check current pricing for your region):
+
+```text
+Assume storage $0.023 per GB-month, internet egress $0.09 per GB.
+1 TB of media stored:            1,000 GB x 0.023 = $23 a month
+Each object downloaded 50 times: 50,000 GB x 0.09 = $4,500 a month
+```
+
+Egress is about 200 times the storage cost in this example. A CDN reduces requests and transfer from the bucket, and its own delivery pricing is what you then pay. Cache aggressively, serve resized images rather than originals, and watch egress per feature. See [cost as a design constraint](/learn/reliability/cost-engineering).
+
+## Serving through a CDN, and the security defaults to keep
+
+Keep the bucket private and put a CDN in front of it. On AWS, CloudFront's origin access control (OAC) lets the bucket policy allow reads only from your distribution, and the CloudFront documentation recommends it over the older origin access identity. For private content, the CDN checks its own signed URLs or signed cookies, so you can cache one copy at the edge while still controlling who may fetch it. Keep per-user tokens out of the cache key, or every user gets their own cache miss. [CDNs and the edge](/learn/scaling/cdn-and-edge) covers cache headers and purges.
+
+The security basics, most of which are now defaults:
+
+- **Private buckets.** Since April 2023, S3 turns on Block Public Access and disables ACLs for new buckets. Keep both. Public reads go through the CDN, never a public bucket.
+- **Least privilege.** The upload API's role may `PutObject` under `incoming/` and nothing else. The upload handler may read `incoming/` and write `originals/`. Nobody's application role may delete a whole bucket.
+- **Encryption at rest.** Since 5 January 2023, S3 encrypts every new object with S3-managed keys (SSE-S3) by default. Use SSE-KMS when you need to control the key, audit its use or revoke access by disabling it; see [secrets, keys and encryption](/learn/security/secrets-and-encryption).
+- **Short-lived URLs.** Minutes for uploads and downloads, not days. A presigned URL is a bearer token: anyone who sees it in a log can use it.
+
+<Callout kind="production">
+Validate the upload after it lands, not only when you sign the URL. The client can PUT anything up to the size you allowed. Check size and content type in the upload handler, scan or transcode untrusted files before serving them, and serve user content from a separate domain so a malicious file cannot run script on your main site.
+</Callout>
+
+## Failure modes
+
+**Uploads proxied through the API.** Large requests tie up workers, hit load balancer timeouts and die on every deploy. Move to presigned direct uploads, and keep only small, validated payloads on the API path.
+
+**Orphans in both directions.** Pending rows with no object, objects with no row, and invisible half-finished multipart uploads that cost money. Give pending rows a deadline and a sweeper, expire the incoming prefix, abort stale multipart uploads, and reconcile against a bucket inventory monthly.
+
+**Presigned URLs that expire early or never.** URLs signed from a short role session die before the user finishes; URLs signed for a week leak through logs and browser history. Sign with a dedicated role and set expiries in minutes.
+
+**The egress surprise.** A feature serves originals instead of thumbnails, or a CDN cache key includes a per-user token, and transfer costs multiply. Alert on egress per bucket and CDN hit ratio.
+
+**Treating durability as a backup.** A bad deploy deletes or overwrites objects, and eleven nines faithfully keep the wrong state. Enable versioning with a lifecycle rule for old versions, and use Object Lock or replication to another account for data you must not lose.
+
+## Checklist
+
+- [ ] Clients upload directly to storage with presigned URLs; the API never proxies large bodies.
+- [ ] Object keys are server-generated and unique; user filenames live only in the database.
+- [ ] Files over about 100 MB use multipart upload with per-part retry and resume.
+- [ ] Every row starts `pending` with an expiry, and becomes `ready` only after the object is verified.
+- [ ] A lifecycle rule expires the incoming prefix and aborts incomplete multipart uploads.
+- [ ] Buckets are private, read through a CDN with origin access control, with Block Public Access on.
+- [ ] Each application role has the narrowest object permissions under its own prefix.
+- [ ] Versioning is on for data you cannot regenerate, and a restore of a deleted object has been tested.
+- [ ] Egress, CDN hit ratio and storage by class are on a dashboard with a budget alert.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Users report that a profile photo sometimes shows someone else's picture. Uploads are stored at avatars/<original filename>. What is the cause?",
+      options: [
+        "S3 is eventually consistent, so reads return stale objects",
+        "The CDN is caching the wrong object",
+        "Two users uploaded files with the same name, and the later PUT replaced the earlier object",
+        "The presigned URL expired during the upload",
+      ],
+      answer: 2,
+      why: "Concurrent or successive PUTs to one key resolve by last-writer-wins, with no error. Server-generated unique keys fix it. S3 has had strong read-after-write consistency since December 2020, so staleness is not the explanation.",
+    },
+    {
+      q: "A mobile client uploads 2 GB videos with one presigned PUT. On poor networks most uploads fail and restart. What change helps most?",
+      options: [
+        "Increase the presigned URL expiry to 7 days",
+        "Use multipart upload with presigned URLs per part, retrying only failed parts",
+        "Route the upload through the API so it can retry",
+        "Move the bucket to Standard-IA",
+      ],
+      answer: 1,
+      why: "Multipart upload lets the client resend only the parts that failed and resume after a disconnect. A longer expiry does not stop a failed single PUT from restarting at zero, and proxying through the API adds a second fragile hop.",
+    },
+    {
+      q: "A team stores 2 TB of images and each is downloaded about 30 times a month. Assume $0.023 per GB-month for storage and $0.09 per GB of egress. Which line dominates the bill?",
+      options: [
+        "Storage, at about $46 a month",
+        "Egress, at about $5,400 a month",
+        "Request charges for the uploads",
+        "They are roughly equal",
+      ],
+      answer: 1,
+      why: "Storage is 2,000 GB x $0.023, about $46. Egress is 60,000 GB x $0.09, about $5,400. Serving resized images and caching at the CDN attack the larger number; changing storage class attacks the smaller one.",
+    },
+    {
+      q: "After a month, the bucket holds 40,000 objects under incoming/ that no database row references. What design gap allowed this?",
+      options: [
+        "No lifecycle expiry on the incoming prefix and no reconciliation of objects against rows",
+        "Server-side encryption was not enabled",
+        "The CDN did not use origin access control",
+        "Strong consistency is off for the bucket",
+      ],
+      answer: 0,
+      why: "Uploads that land after their pending row was swept, or that were never confirmed, leave objects with no row. Expiring the incoming prefix and reconciling against an inventory removes them. Encryption and CDN settings do not create or remove orphans.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Amazon S3 now delivers strong read-after-write consistency](https://aws.amazon.com/about-aws/whats-new/2020/12/amazon-s3-now-delivers-strong-read-after-write-consistency-automatically-for-all-applications/), AWS announcement, December 2020. The change that removed a decade of workarounds.
+- [Amazon S3 data consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel), S3 User Guide. What is strongly consistent, what is not, and how concurrent writers resolve.
+- [Download and upload objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html), S3 User Guide. Expiry limits, credential lifetimes and how to restrict and audit presigned URLs.
+- [Uploading and copying objects using multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html), S3 User Guide. The three-step process, billing for incomplete uploads and the lifecycle rule that cleans them up.
+- [Amazon S3 storage classes](https://aws.amazon.com/s3/storage-classes/). Durability, availability, minimum durations and retrieval characteristics per class.
+- [Restrict access to an Amazon S3 origin](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html), CloudFront Developer Guide. Origin access control and the bucket policy that lets only your distribution read.

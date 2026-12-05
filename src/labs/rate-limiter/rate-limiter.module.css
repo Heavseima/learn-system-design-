@@ -1,6 +1,8 @@
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Request timeline: filled marks were allowed, outlined marks were rejected. */
 .scroll { overflow-x: auto; min-width: 0; }
+/* The drawing scrolls sideways on narrow screens, so keyboard users can focus and scroll it. */
+.scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .svg { display: block; width: 100%; min-width: 600px; height: auto; }
 .allowed { fill: var(--color-ink); }
 .rejected { fill: none; stroke: var(--color-ink); stroke-width: 1; }

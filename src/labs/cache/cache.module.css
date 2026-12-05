@@ -20,7 +20,8 @@
 .tick[data-kind="hit"] { stroke: var(--color-rule-2); }
 .done { fill: none; stroke: var(--color-rule); stroke-width: 1; stroke-dasharray: 4 4; }
 
-.section { display: grid; gap: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-heavy) solid var(--color-rule); }
+.block { min-width: 0; }
+.section { min-width: 0; display: grid; gap: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-heavy) solid var(--color-rule); }
 .sectionTitle { font-size: var(--text-lg); text-transform: none; line-height: 1.25; }
 .group { display: grid; gap: var(--space-md); padding-top: var(--space-md); border-top: var(--rule-hair) solid var(--color-rule-2); }
 .groupTitle { font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--color-muted); line-height: 1.3; }

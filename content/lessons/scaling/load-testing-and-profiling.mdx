@@ -1,0 +1,270 @@
+export const reviewed = "2026-12";
+
+Your catalogue service peaks at 1,200 requests per second, and the business expects four times that during next month's sale. Someone points to last year's load test: "it handled 5,000 requests per second." That test ran 50 connections in a loop against a staging database with 10,000 rows, every request asked for the same product, and nobody recorded latency. It measured how fast a warm cache answers one question, not whether the service survives 4,800 real requests a second.
+
+A load test is an experiment. It is worth running only if it answers a question you wrote down first, with a workload that resembles production, and with enough measurement to explain the result. This lesson covers designing that experiment, reading the curve it produces, and finding the one saturated resource before anyone changes code.
+
+## Start from a question
+
+Three questions cover most of what you need to know before a launch or a sale:
+
+1. **What breaks first?** The resource that saturates first sets your capacity: CPU, a connection pool, a lock, a downstream quota.
+2. **At what load?** The arrival rate at which latency or errors cross your objective, stated as a number you can compare to the forecast.
+3. **Does it recover?** When the load drops back, do latency and errors return to normal, or does a backlog, a leaked connection or a stuck circuit breaker keep the service degraded?
+
+Write each as a pass or fail criterion before running anything: "at 4,800 requests per second for 10 minutes, p99 stays under 300 ms and errors under 0.1%." A test without a criterion produces a graph and an argument about it.
+
+Different questions need different shapes of load:
+
+| Test | Load shape | Answers |
+| --- | --- | --- |
+| Smoke | A handful of requests | Does the script, the environment and the measurement work at all? |
+| Load | The expected peak, held steady | Do we meet the objective at the load we forecast? |
+| Stress | Rising steps beyond the peak until something breaks | Where is the knee, what saturates first, and how does it fail? |
+| Spike | A sudden jump, then back down | Do autoscaling, pools and queues absorb a step, and do we recover? |
+| Soak | Normal or peak load for hours | Do leaks, growing queues, log volume or slow drift appear over time? |
+
+Run smoke first, always. Most failed load tests are failed scripts. If you are sizing headroom for autoscaling, the spike test is the one that tells you whether your [lead time arithmetic](/learn/scaling/autoscaling-and-serverless) holds.
+
+## Generate load the way users do
+
+### Open and closed models
+
+A **closed** model has a fixed number of virtual users, each sending a request, waiting for the response, then sending the next. When the service slows down, every user waits longer, so fewer requests arrive. The tool backs off exactly when the service is struggling.
+
+An **open** model sends requests at a set arrival rate regardless of how long earlier ones take. Users on the internet behave this way: a thousand people do not wait for each other's checkouts to finish before clicking.
+
+The closed model's back-off hides the latency you care about. The k6 documentation notes that this problem is known in testing literature as coordinated omission, the term Gil Tene uses in the wrk2 README to describe load generators that only send the next request after the previous response. The arithmetic shows how much it hides. Take one connection expecting a 10 ms response, a 60-second test, and a single 3-second stall:
+
+```text
+Closed, one connection:
+  57 s at 10 ms = 5,700 fast samples, plus 1 sample of 3,000 ms
+  1 slow sample in 5,701, so p99 = 10 ms
+
+Open, 100 requests per second, latency measured from the intended send time:
+  6,000 requests; the 300 due during the stall wait up to 3 s
+  the slowest 1% (60 requests) were due in the stall's first 0.6 s,
+  so each waited at least 2.4 s: p99 is about 2.4 s
+  (assuming the service clears the backlog quickly after the stall)
+```
+
+Same service, same stall, and p99 differs by more than two orders of magnitude. Use an open model whenever the question involves a request rate.
+
+### A short k6 script
+
+This script, written against k6 2.x (current in late 2026), holds 4,800 arrivals a second for 10 minutes and fails the run if the objective is missed:
+
+```javascript
+import http from "k6/http";
+import { check } from "k6";
+export const options = {
+  scenarios: {
+    sale_peak: {
+      executor: "constant-arrival-rate", // open model: arrivals ignore response time
+      rate: 4800,
+      timeUnit: "1s",
+      duration: "10m",
+      preAllocatedVUs: 500,
+      maxVUs: 2000,
+    },
+  },
+  thresholds: {
+    http_req_failed: ["rate<0.001"],
+    http_req_duration: ["p(99)<300"],
+  },
+};
+
+export default function () {
+  const res = http.get(`${__ENV.BASE_URL}/products/${Math.ceil(Math.random() * 50000)}`);
+  check(res, { "status 200": (r) => r.status === 200 });
+}
+```
+
+If k6 runs out of virtual users to start iterations on time it counts them in `dropped_iterations`. A non-zero value means you did not offer the load you think you offered.
+
+### A workload that resembles production
+
+The uniform random id above is a simplification, and a misleading one. Real traffic is skewed, which decides your cache hit ratio. Build the workload from production:
+
+- **The mix.** Take the share of each endpoint from access logs. A test that only reads products will not find the lock that checkout takes.
+- **The key distribution.** Replay a sample of real ids from a file (k6's `SharedArray` keeps one copy in memory shared by every virtual user). Uniform ids miss too often; one id hits too often.
+- **The data volume.** A table of 10,000 rows fits in memory and its indexes never touch disk. Test against production-sized data, anonymised.
+- **The state.** Decide whether caches start warm or cold, and test both if a restart during the sale is possible.
+- **The load generator.** Watch its CPU and network. A saturated generator adds its own delay to every measurement.
+
+## Reading the curve: the knee and saturation
+
+Run a stepped stress test and tabulate each step. The numbers below are an illustrative example, not a benchmark:
+
+| Offered (rps) | Achieved (rps) | p50 | p99 | Errors | CPU | DB pool wait p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 1,000 | 12 ms | 45 ms | 0% | 30% | 0 ms |
+| 2,000 | 2,000 | 12 ms | 50 ms | 0% | 55% | 1 ms |
+| 3,000 | 3,000 | 14 ms | 70 ms | 0% | 72% | 8 ms |
+| 4,000 | 3,600 | 120 ms | 900 ms | 0.5% | 78% | 400 ms |
+| 5,000 | 3,500 | 600 ms | 3,000 ms | 4% | 76% | 2,500 ms |
+
+Two signatures mark the knee between 3,000 and 4,000. Achieved throughput stops following offered load, and latency, flat until then, jumps by an order of magnitude. Past the knee throughput even falls, because work is spent on requests that time out.
+
+The question is which resource saturated. CPU sits below 80% and stops rising, so it is not CPU. The pool wait column is the saturation signal. Check it with Little's law, which says the number of busy connections equals throughput times time held:
+
+```text
+pool size 20 connections, each query holds one for 5.5 ms (measured)
+maximum queries per second = 20 / 0.0055 = about 3,636
+one query per request, so the ceiling is about 3,600 rps
+```
+
+The arithmetic matches the plateau, so the pool, or the database behind it, is the bottleneck. Now you know which experiment to run next.
+
+<ArchDiagram
+  title="Where a load test finds the bottleneck"
+  nodes={[
+    { id: "gen", label: "Load generator", kind: "client", col: 1, row: 2, note: "open model" },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2 },
+    { id: "svc", label: "Catalogue service", kind: "service", col: 3, row: 2, note: "CPU 78%" },
+    { id: "db", label: "Postgres", kind: "database", col: 5, row: 2, note: "query 5.5 ms" },
+    { id: "ext", label: "Pricing API", kind: "external", col: 3, row: 4, note: "quota 2,000 rps" },
+  ]}
+  edges={[
+    { from: "gen", to: "lb", label: "requests", both: true },
+    { from: "lb", to: "svc", label: "route", both: true },
+    { from: "svc", to: "db", label: "pool of 20", both: true },
+    { from: "svc", to: "ext", label: "1 in 2 requests", both: true },
+  ]}
+  steps={[
+    { title: "Below the knee", text: "At 3,000 requests per second every hop has spare capacity. Latency is the sum of the work, and the pool almost never makes a request wait.", path: ["gen", "lb", "svc", "db"] },
+    { title: "Pool saturation", text: "At about 3,600 requests per second all 20 connections are busy all the time. Requests queue inside the service for a connection, latency jumps, and CPU stays below 80% because threads are waiting, not working.", path: ["svc", "db"] },
+    { title: "Downstream limit", text: "Fix the pool and the next wall is the pricing API: half of all requests call it, so above 4,000 requests per second its 2,000 quota returns 429s. Your error rate is their limit.", path: ["gen", "lb", "svc", "ext"] },
+    { title: "Generator bottleneck", text: "If the load generator runs short of CPU or virtual users, requests leave late and the measured latency includes its own delay. Check its CPU and dropped iterations before believing any result.", path: ["gen", "lb"] },
+  ]}
+  caption="Capacity is set by the first resource to saturate, and fixing it reveals the next one."
+/>
+
+## USE for resources, RED for services
+
+Two short methods stop you from guessing.
+
+Brendan Gregg's **USE method**: for every resource, check utilisation, saturation and errors. Utilisation is how busy the resource was; saturation is work waiting that it cannot yet service, usually a queue; errors are error events. His write-up extends it to software resources such as locks and thread pools, which is where most backend bottlenecks live.
+
+Tom Wilkie's **RED method**, described on the Grafana blog: for every service, measure the rate of requests, the errors, and the duration. RED tells you which service is unhappy; USE tells you which resource inside it is the reason. Wilkie describes them as complementary views of the same system.
+
+| Resource | Utilisation | Saturation | Errors |
+| --- | --- | --- | --- |
+| CPU | Busy percentage per core | Run queue length, throttled time in containers | Rarely relevant |
+| Memory | Used against limit | Swapping, GC frequency and pause time | Out-of-memory kills |
+| Thread or worker pool | Busy threads against pool size | Requests waiting for a thread | Rejected tasks |
+| Connection pool | Connections in use against size | Wait time to acquire a connection | Acquire timeouts |
+| Locks | Time held | Threads blocked waiting | Deadlocks detected |
+| Downstream dependency | Calls against its quota | Calls queued or retried | 429s, 5xx, timeouts |
+
+Saturation is the column people skip and the one that finds the bottleneck. A pool at 100% utilisation with no waiters is fine; a pool at 100% with a growing wait time is your knee.
+
+## Finding the bottleneck, one change at a time
+
+Once USE has named the resource, look inside it:
+
+- **CPU profiles and flame graphs.** If CPU is saturated, profile under load, not at idle. In a flame graph, devised by Brendan Gregg, width is the share of samples and the x-axis is not time, so look for wide plateaus: a JSON serialiser, a regex, a logging call formatting strings nobody reads.
+- **Lock and pool contention.** If CPU is low and latency high, threads are waiting. Thread dumps that show many threads blocked on the same monitor, and pool metrics that show acquire time rising, point at it. A bigger pool only helps if the thing behind it has capacity; see [connection pools and database performance](/learn/spring-data/connection-pools-and-performance).
+- **Slow queries.** Rank queries by total time, not by slowest single run, using something like `pg_stat_statements` in Postgres, then read the plan. The [schema and indexes](/learn/data/schema-and-indexes) lesson covers reading one.
+- **Downstream limits.** Quotas, rate limits and the capacity of services you call. Their limit is your limit unless you cache, batch or degrade.
+
+Then change one thing and run the same test again: same script, same data, same environment, same duration. Two changes at once tell you nothing about either. Run the unchanged test two or three times first to see how much results vary between identical runs; an improvement smaller than that noise is not an improvement.
+
+<Callout kind="rule">
+Keep a test log: date, commit, configuration change, offered load, achieved load, p99, errors and the saturated resource. After three rounds it is the only reliable record of what helped.
+</Callout>
+
+## Testing in production safely
+
+Staging rarely has production's data volume, traffic mix, noisy neighbours or network. Some questions can only be answered in production, and that is safe only with guard rails:
+
+- **Mirror before you load.** Copy a share of real traffic to a new version and discard its responses. Real mix, no user impact, but writes must be suppressed or sent to a sandbox.
+- **Ramp, do not jump.** Add synthetic load in steps and hold each one long enough to see a trend.
+- **Abort automatically.** k6 thresholds accept `abortOnFail`, so the test stops itself when p99 or errors cross a line. Pair it with a manual kill switch someone is holding.
+- **Mark test traffic.** A header or account flag lets every service skip side effects (no emails, no real payments, no analytics) and lets you filter it out of dashboards.
+- **Spend error budget deliberately.** Run during a quiet window and agree in advance how much of the month's budget the test may use; see [SLOs and error budgets](/learn/reliability/slos-and-error-budgets).
+- **Tell your dependencies.** A load test against a third-party API is a load test of their service, and their quota will end yours.
+
+<Callout kind="production">
+Canary releases are the cheapest production load test you already run. Watching a canary's RED metrics against the baseline at real traffic, as described in [safe deploys](/learn/reliability/safe-deploys), catches many regressions a synthetic test misses.
+</Callout>
+
+## Failure modes
+
+**A closed-model test reporting a fantasy p99.** The generator backs off when the service stalls and the stall never appears in the results. Use an arrival-rate executor and measure from the intended send time.
+
+**An unrealistic workload.** One endpoint, one key, a tiny dataset and a warm cache produce a number production will never see. Build the mix, keys and data volume from production.
+
+**The generator as the bottleneck.** Results plateau because the load machine is out of CPU or virtual users. Watch its resources and `dropped_iterations`, and scale the generator out.
+
+**Tuning the wrong resource.** CPU is raised or instances are added while the pool or a lock is saturated, and nothing improves. Run USE across every resource, software ones included, before changing anything.
+
+**Many changes per run.** Three tweaks ship together, latency improves, and nobody knows which one helped or which one hurt. One change per run, with the unchanged baseline repeated.
+
+**Never testing recovery.** The service survives the peak but stays degraded afterwards because of a backlog or a leaked connection. End every stress and spike test with a return to normal load and check that the metrics follow.
+
+## Checklist
+
+- [ ] The test answers a written question with a pass or fail criterion in numbers.
+- [ ] Load is generated with an open model, and dropped iterations are zero.
+- [ ] The endpoint mix, key distribution and data volume come from production.
+- [ ] A smoke test passed before any larger run.
+- [ ] Results record offered and achieved load, p50 and p99, errors, and USE metrics for every resource on the path.
+- [ ] The knee is located and the saturated resource is named and confirmed with arithmetic.
+- [ ] Each run changes one thing, and run-to-run noise has been measured.
+- [ ] Stress and spike tests include a recovery phase.
+- [ ] Production tests have abort thresholds, marked traffic and an agreed error budget.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A closed-model test with 100 virtual users reports p99 of 40 ms. In production, at the same average throughput, users see p99 near 2 seconds during brief stalls. What is the most likely explanation?",
+      options: [
+        "Production has more network latency than the test",
+        "The closed model sent fewer requests during stalls, so the slow period barely appears in the results",
+        "The test ran too briefly to include any stalls",
+        "Production users retry more often",
+      ],
+      answer: 1,
+      why: "In a closed model each virtual user waits for its response, so during a stall the tool stops sending and records only a few slow samples. An open model keeps arriving at the set rate and records every request that waited. Network distance would shift the whole distribution, not only the tail.",
+    },
+    {
+      q: "In a stress test, achieved throughput plateaus at 2,200 rps while CPU sits at 45%. The service uses a pool of 16 database connections and each query takes about 7 ms. What do you change first?",
+      options: [
+        "Add instances, since the service has hit its limit",
+        "Profile the CPU to find the hot method",
+        "Confirm pool wait time; 16 / 0.007 is about 2,300 queries a second, so the pool or the database behind it is the limit",
+        "Raise the thread pool size",
+      ],
+      answer: 2,
+      why: "Little's law puts the pool's ceiling right at the plateau, and low CPU says threads are waiting rather than working. More instances or threads add waiters on the same pool; a CPU profile would show nothing wide.",
+    },
+    {
+      q: "Which test answers whether a memory leak will take the service down during a three-day sale?",
+      options: ["A spike test", "A stress test to the breaking point", "A soak test at peak load for several hours", "A smoke test"],
+      answer: 2,
+      why: "Leaks and slow drifts only show over time at sustained load. A stress or spike test is too short for a slow leak to grow, though it answers different and equally important questions.",
+    },
+    {
+      q: "After one load test run, you change the GC settings, the pool size and the HTTP client timeout, and p99 falls by 30%. Your colleague wants to ship all three. What is the problem?",
+      options: [
+        "You cannot tell which change helped or whether one made things worse, so revert and test each alone",
+        "Nothing, a 30% improvement is clearly real",
+        "GC settings must never be changed in a load test",
+      ],
+      answer: 0,
+      why: "With three changes the result is confounded, and one change may be hiding a regression from another. Also compare 30% against the noise between identical runs before believing it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/), k6 documentation. Why arrival-rate executors avoid coordinated omission, and which executors are open.
+- [Thresholds](https://grafana.com/docs/k6/latest/using-k6/thresholds/), k6 documentation. Pass and fail criteria in a test, including `abortOnFail`.
+- [The USE Method](https://www.brendangregg.com/usemethod.html) (Brendan Gregg). The method, checklists per resource, and how to apply it to software resources.
+- [The RED Method: how to instrument your services](https://grafana.com/blog/2018/08/02/the-red-method-how-to-instrument-your-services/), Grafana blog. Tom Wilkie's rate, errors and duration, and how it complements USE.
+- [wrk2](https://github.com/giltene/wrk2) (Gil Tene). A constant-throughput load generator whose README explains coordinated omission.
+- [Flame Graphs](https://www.brendangregg.com/flamegraphs.html) (Brendan Gregg). How to read a CPU flame graph and generate one for your runtime.

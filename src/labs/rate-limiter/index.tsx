@@ -92,7 +92,7 @@ function Timeline({ run, windowMs, limit }: { run: RunResult; windowMs: number; 
   const label = `Timeline of ${run.decisions.length} requests over ${seconds(horizon)}: ${run.allowed} allowed, ${run.rejected} rejected. The most reaching the backend in one ${seconds(windowMs)} interval is ${count}, from ${seconds(start)}, against a limit of ${limit}.`;
 
   return (
-    <div className={styles.scroll}>
+    <div className={styles.scroll} role="region" aria-label="Request timeline, scrolls sideways on narrow screens" tabIndex={0}>
       <svg className={styles.svg} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label}>
         {Array.from({ length: WINDOWS + 1 }, (_, k) => (
           <g key={k}>

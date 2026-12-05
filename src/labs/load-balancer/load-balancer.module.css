@@ -1,5 +1,7 @@
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Load balancer: the pool drawing and its playback strip. */
+/* Grid items default to their min-content width; let the stage shrink them so the drawing scrolls instead. */
+.block { min-width: 0; }
 .poolScroll { overflow-x: auto; }
 .poolScroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .pool { display: block; width: 100%; min-width: 480px; height: auto; }
@@ -21,9 +23,6 @@
 .note { fill: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); font-weight: 500; }
 .num { fill: var(--color-ink); font-family: var(--font-outlier); font-size: var(--text-xs); font-weight: 500; }
 
-.playback { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-md); align-items: end; margin-top: var(--space-md); }
+.playback { display: flex; flex-wrap: wrap; gap: var(--space-md); align-items: end; margin-top: var(--space-md); }
+.playback > :last-child { flex: 1 1 220px; }
 .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--space-xl); }
-
-@media (max-width: 30rem) {
-  .playback { grid-template-columns: minmax(0, 1fr); }
-}

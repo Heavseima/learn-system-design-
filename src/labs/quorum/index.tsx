@@ -54,7 +54,7 @@ function Lanes({ run, n, r, w }: { run: Trial; n: number; r: number; w: number }
   ];
 
   return (
-    <div className={styles.scroll}>
+    <div className={styles.scroll} role="region" aria-label="Replica timeline, scrolls sideways on narrow screens" tabIndex={0}>
       <svg className={styles.svg} viewBox={`0 0 ${W} ${height}`} role="img" aria-label={label}>
         {events.map((e) => (
           <g key={e.text}>

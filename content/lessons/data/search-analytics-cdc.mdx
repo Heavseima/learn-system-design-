@@ -1,0 +1,261 @@
+export const reviewed = "2026-12";
+
+The marketplace's search box runs `where title ilike '%oak table%'` against 2 million listings in Postgres. No B-tree index can serve a leading wildcard, so every search scans the table. At the same time, the finance team's monthly report groups 30 days of orders by category on the primary and pushes checkout latency up while it runs. The team adds a search cluster and has the API write each listing to both stores. A few weeks later, support finds listings whose search result shows a price the listing page does not.
+
+Each step was reasonable and the result is three problems: the wrong engine for two workloads, and a copy that drifts. This lesson covers why search and analytics belong outside the system of record, what search engines and columnar stores give you and cost, why dual writes drift, and the two reliable ways to feed derived stores: change data capture from the write-ahead log, and the transactional outbox. It finishes with the operational work: reindexing, backfills, schema changes and lag.
+
+## Why the system of record is the wrong place for both
+
+A transactional database (OLTP) is built for many small reads and writes by key, each touching a few rows, with transactions and constraints. Its B-tree indexes answer equality and range questions on stored values. Search and analytics ask different questions.
+
+| Workload | Typical question | What OLTP indexes do with it | Engine built for it |
+| --- | --- | --- | --- |
+| Transactions | Order 8812 and its lines | One index lookup | Relational database |
+| Full-text search | Listings matching "oak tabel", best first | Scan, no notion of relevance or typos | Search engine with an inverted index |
+| Analytics | Revenue by category per day for a year | Read every row of every column, competing with checkout | Columnar warehouse or lakehouse |
+
+Postgres can go further than `ilike`: built-in full-text search with a GIN index handles stemming and ranking, and that is often enough to start (see [choosing a datastore](/learn/data/choosing-a-datastore)). The move to dedicated engines comes when the product needs what they specialise in, or when their load would hurt the transactions that pay the bills.
+
+## What a search engine gives you, and what it costs
+
+A search engine such as Elasticsearch or OpenSearch (both built on Apache Lucene) stores an **inverted index**: for every term, the list of documents that contain it.
+
+```text
+documents:  1 "Solid oak table"   2 "Oak bookshelf"   3 "Pine table, solid"
+
+after analysis (lowercase, split, stem):
+  oak       -> [1, 2]
+  table     -> [1, 3]
+  solid     -> [1, 3]
+  bookshelf -> [2]
+  pine      -> [3]
+
+query "oak table": intersect or score [1, 2] and [1, 3] -> 1 ranks first
+```
+
+What you get:
+
+- **Analysers.** Text is tokenised, lowercased, stemmed and optionally expanded with synonyms, at both index and query time. "Tables" matches "table" because both become the same term.
+- **Relevance.** Results are scored, by default with BM25, which weights rare terms and short fields more. Fuzzy matching handles "tabel".
+- **Facets and filters.** Counts by category and price band come from the same index in one request.
+- **Near-real-time search.** Elastic's documentation states that indices refresh every second by default, making new documents searchable within about a second, and that the automatic refresh applies only to indices that received a search in the last 30 seconds.
+
+What it costs:
+
+- **It is a derived copy.** No transactions with your database, and no foreign keys. Everything in it must be rebuildable from the system of record.
+- **Mapping changes need a reindex.** Changing how a field is analysed means building a new index and copying every document into it.
+- **Another cluster to run.** Shards, replicas, heap sizing and upgrades are a real operational load.
+
+<Callout kind="rule">
+Search results are a hint, not a fact. Show what the index returns, then read the authoritative fields (price, stock, visibility) from the database before a user acts on them, such as at checkout.
+</Callout>
+
+## OLTP, OLAP and why columns matter
+
+Analytical queries (OLAP) read a few columns across many rows. Row-oriented storage keeps each row's columns together, so reading two columns still drags the rest off disk. Column-oriented storage keeps each column together, compresses it well because neighbouring values look alike, and reads only what the query names.
+
+```text
+Assume an orders table: 500 M rows, 40 columns, ~8 bytes per value.
+Row store, any full scan:   500 M x 40 x 8 B = 160 GB read
+Column store, 2 columns:    500 M x  2 x 8 B =   8 GB read, before compression
+```
+
+That factor of 20 comes straight from the column count, before compression or vectorised execution add to it. It is why analytics moves out.
+
+| Option | What it is | Good for | What you take on |
+| --- | --- | --- | --- |
+| Read replica | A copy of the OLTP database | Light reporting today | Still row storage; long queries can conflict with replication |
+| Data warehouse | Managed columnar SQL engine | Business reporting, dashboards | Load pipeline, cost per query or per hour |
+| Lakehouse | Columnar files (such as Parquet) on object storage, with an open table format | Large volumes, many engines on one copy | More moving parts; table maintenance such as compaction |
+
+Open table formats (Apache Iceberg, Delta Lake, Apache Hudi) add a metadata and transaction layer over plain files in [object storage](/learn/data/object-storage), so several engines can read and write the same tables with atomic commits and snapshots. Armbrust and colleagues' CIDR 2021 paper sets out the argument for this design.
+
+## The dual-write problem
+
+The tempting fix is to write the database and then the search index from the same request handler. It has two failure modes, and neither raises an error.
+
+The first is a crash or timeout between the two writes: the database has the change, the index never hears about it. The second needs no failure at all, only concurrency.
+
+<SequenceDiagram
+  title="Two dual writes that finish in the wrong order"
+  actors={["Writer A", "Writer B", "Postgres", "Search index"]}
+  messages={[
+    { from: "Writer A", to: "Postgres", label: "update listing 42 price = 120" },
+    { from: "Writer B", to: "Postgres", label: "update listing 42 price = 95" },
+    { from: "Writer B", to: "Search index", label: "index listing 42 price = 95" },
+    { from: "Writer A", to: "Search index", label: "index listing 42 price = 120" },
+    { note: "Postgres says 95, because B committed last. The index says 120 until someone edits listing 42 again." },
+  ]}
+  caption="Every call succeeded. The two stores applied the same writes in different orders and now disagree indefinitely."
+/>
+
+Kleppmann's 2015 essay on dual writes walks through exactly this race and draws the conclusion this lesson follows: put the writes in one ordered log, and have every derived store consume that log in order. Retries, distributed transactions across the two stores, or a nightly "fix-up" job each patch one symptom and leave the race.
+
+## Two reliable feeds: CDC and the outbox
+
+Both approaches make the database's own commit the single source of order.
+
+**Change data capture (CDC) from the write-ahead log.** Every committed change is already recorded, in commit order, in the database's log. Postgres exposes it through logical decoding. Debezium's Postgres connector reads it through a replication slot using the built-in `pgoutput` plugin, and publishes one Kafka topic per table, named by default `<prefix>.<schema>.<table>`. Each event carries the row `before` and `after` the change, an `op` code and `source` metadata including the log position. With the default `snapshot.mode` of `initial`, a new connector first snapshots existing rows, then streams changes from the point the snapshot ended.
+
+<ArchDiagram
+  title="One write, fanned out from the write-ahead log"
+  nodes={[
+    { id: "api", label: "Listing API", kind: "service", col: 1, row: 2 },
+    { id: "pg", label: "Postgres", kind: "database", col: 2, row: 2, note: "wal_level=logical" },
+    { id: "dbz", label: "Debezium", kind: "worker", col: 3, row: 2, note: "replication slot" },
+    { id: "kafka", label: "Kafka", kind: "queue", col: 4, row: 2, note: "topic per table" },
+    { id: "sink", label: "Search sink", kind: "worker", col: 4, row: 1 },
+    { id: "search", label: "Search index", kind: "storage", col: 5, row: 1 },
+    { id: "loader", label: "Warehouse loader", kind: "worker", col: 4, row: 3 },
+    { id: "wh", label: "Warehouse", kind: "database", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "api", to: "pg", label: "write" },
+    { from: "pg", to: "dbz", label: "WAL", style: "async" },
+    { from: "dbz", to: "kafka", label: "events", style: "async" },
+    { from: "kafka", to: "sink", label: "consume", style: "async" },
+    { from: "sink", to: "search", label: "upsert", style: "async" },
+    { from: "kafka", to: "loader", label: "consume", style: "async" },
+    { from: "loader", to: "wh", label: "load", style: "async" },
+  ]}
+  steps={[
+    { title: "Write reaches search", text: "The API writes Postgres only. Debezium reads the committed change from the WAL and publishes it; the sink upserts the document by primary key, usually within seconds.", path: ["api", "pg", "dbz", "kafka", "sink", "search"] },
+    { title: "Same change, warehouse", text: "A second consumer group reads the same topic independently and loads batches into the warehouse. Neither consumer can slow the other.", path: ["pg", "dbz", "kafka", "loader", "wh"] },
+    { title: "Search sink is down", text: "Writes and the warehouse carry on. Events wait in Kafka and the sink's lag grows; on restart it resumes from its last committed offset, replaying some events, which idempotent upserts absorb.", path: ["api", "pg", "dbz", "kafka"] },
+    { title: "Debezium is down", text: "Writes still succeed, but the replication slot stops advancing and Postgres keeps every WAL segment since. Left alone, the primary's disk fills.", path: ["api", "pg"] },
+  ]}
+  caption="The database commit is the only write the API makes; every derived store is a consumer that can fall behind and catch up."
+/>
+
+Two properties shape every consumer. First, delivery is at least once: Debezium's FAQ states that after a crash, consumers can see events they already saw. Make each consumer idempotent, upserting by primary key and ignoring an event whose log position is older than the one already applied. Second, ordering is per partition: key topics by primary key so all changes to one row arrive in order.
+
+**The transactional outbox.** CDC publishes your tables, which couples consumers to your schema. When other teams need business events ("ListingPublished") rather than row images, write the event to an `outbox` table in the same transaction as the business change, and let CDC publish the outbox. Debezium's outbox event router does this, routing by default on an `aggregatetype` column to topics named `outbox.event.<aggregatetype>`. The mechanics and the saga patterns built on it are in [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas).
+
+| Feed | What consumers receive | Strength | Cost |
+| --- | --- | --- | --- |
+| CDC on business tables | Row images: before and after | No application changes; captures every writer, including scripts | Consumers depend on your table schema |
+| Outbox plus CDC | Events you designed | A stable contract you can version | Every write path must insert the event |
+| Dual write from the API | Whatever the code remembered to send | Simple to start | Drifts under failure and concurrency |
+
+<Callout kind="decision">
+Use CDC on tables to feed your own derived stores (search, warehouse, cache invalidation), where coupling to your schema is acceptable because you own both sides. Use the outbox for events other teams consume, where the contract must outlive your next migration.
+</Callout>
+
+## Reindexing, backfills, schema changes and lag
+
+The pipeline is the easy part. Operating it is where the work is.
+
+**Reindexing without downtime.** Point the application at an alias, never at an index name. To change a mapping: create `listings_v2`, record the current Kafka offsets, bulk-load it from a snapshot of the database, then replay the topic from the recorded offsets until it is caught up, and finally swap the alias atomically. Idempotent upserts make the overlap between snapshot and replay safe. Keep `listings_v1` until the new one has served traffic for a day.
+
+**Backfills.** A new derived store or a new field needs history. Debezium can take an incremental snapshot of chosen tables while streaming continues; otherwise, export from a replica and load it before switching consumers on. Throttle backfills, because they compete with live traffic on the source.
+
+**Schema evolution.** Adding a nullable column is safe for consumers. Renaming or dropping one breaks every consumer that reads it. Apply the same expand and contract discipline as [zero-downtime migrations](/learn/reliability/zero-downtime-migrations): add the new column, let consumers read both, then remove the old one. A schema registry with compatibility checks turns a breaking change into a failed deploy instead of a broken pipeline.
+
+**Lag, measured three ways.** Watch how far the slot is behind the database, how far each consumer group is behind the topic, and the end-to-end age of the newest change visible in each derived store. The first is one query:
+
+```sql
+select slot_name,
+       active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) as behind
+from pg_replication_slots
+where slot_type = 'logical';
+```
+
+Alert when `behind` grows steadily or `active` is false. Postgres's `max_slot_wal_keep_size` caps how much WAL a slot may retain; its default of `-1` means no limit. Setting it protects the primary's disk at the price of the connector needing a fresh snapshot if it falls further behind than the cap. Debezium's documentation also describes WAL growing on low-traffic databases where the captured tables rarely change, and recommends `heartbeat.interval.ms` so the slot keeps advancing.
+
+## Failure modes
+
+**Dual writes that drift.** Search or the warehouse disagrees with the database and nothing alerted. Replace application dual writes with CDC or an outbox, then rebuild the derived store once to clear the existing drift.
+
+**An abandoned replication slot fills the disk.** A connector is removed or stuck, its slot remains, and the primary retains WAL until the disk is full and writes stop. Alert on slot lag and inactive slots, set `max_slot_wal_keep_size`, and drop slots as part of decommissioning a connector.
+
+**Non-idempotent consumers.** A restart replays events and counters double or rows duplicate in the warehouse. Upsert by key, track the last applied log position per key or partition, and deduplicate loads by event id.
+
+**Out-of-order application.** Changes to one row arrive on different partitions and an older version overwrites a newer one. Key topics by primary key and reject events older than the stored version.
+
+**A schema change breaks consumers.** A column rename passes code review in the owning service and stops every pipeline downstream. Add compatibility checks in CI for the topics others read, and prefer the outbox for cross-team contracts.
+
+**Searching against a stale index without knowing.** Lag grows to hours during an incident while dashboards look normal. Publish end-to-end freshness per derived store as an SLO and page on it.
+
+## Checklist
+
+- [ ] No request handler writes to both the database and a derived store.
+- [ ] Every derived store is fed by CDC or an outbox and can be rebuilt from the system of record.
+- [ ] Consumers are idempotent, keyed by primary key, and ignore events older than the stored version.
+- [ ] Topics are partitioned by primary key so each row's changes stay in order.
+- [ ] Replication slot lag and slot activity are alerted on, and `max_slot_wal_keep_size` is set deliberately.
+- [ ] The application reads search through an alias, and the reindex procedure has been rehearsed.
+- [ ] Schema changes to captured tables follow expand and contract, with compatibility checks for shared topics.
+- [ ] End-to-end freshness for search and the warehouse is measured and has a target.
+- [ ] Authoritative fields are re-read from the database before a user acts on a search result.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The API writes a listing to Postgres and then to the search index in the same handler. Under load, a few listings show a different price in search than on the page, and no errors are logged. What is the most likely cause?",
+      options: [
+        "The search index refresh interval is too long",
+        "Concurrent updates reached the two stores in different orders",
+        "Postgres is returning stale reads from a replica",
+        "The analyser stems the price field",
+      ],
+      answer: 1,
+      why: "Two writers can commit to Postgres in one order and index in the other, leaving the stores permanently different without any failure. A refresh delay causes seconds of lag, not lasting disagreement. Feeding search from the WAL in commit order removes the race.",
+    },
+    {
+      q: "The Debezium connector has been stopped for a weekend. Monday morning the Postgres primary's disk alarm fires. Why?",
+      options: [
+        "Kafka filled up and pushed back on the database",
+        "The replication slot stopped advancing, so Postgres retained all WAL since Friday",
+        "Debezium's snapshot wrote temporary tables",
+        "The search index was rebuilt on the primary",
+      ],
+      answer: 1,
+      why: "A logical slot holds WAL until its consumer confirms it. With the connector stopped, nothing confirms, and with the default unlimited max_slot_wal_keep_size, WAL accumulates until the disk fills. Kafka is downstream and cannot affect the primary's disk.",
+    },
+    {
+      q: "After the search sink restarts, some listings briefly show older data and then correct themselves; in one case an old version stays. What fixes the stuck case?",
+      options: [
+        "Disable consumer offset commits",
+        "Increase the number of sink instances",
+        "Partition by primary key and skip events whose log position is older than the stored one",
+        "Switch the sink to at-most-once delivery",
+      ],
+      answer: 2,
+      why: "Replays after a restart are expected with at-least-once delivery. Keying by primary key keeps each row's events in order, and a version check makes a late older event harmless. At-most-once would trade stale data for lost updates.",
+    },
+    {
+      q: "Another team wants to react when a listing is published. Your listings table is being redesigned next quarter. Which feed should you give them?",
+      options: [
+        "CDC on the listings table, since it needs no code changes",
+        "A ListingPublished event written to an outbox table in the same transaction, published by CDC",
+        "A webhook called from the API after the commit",
+        "Read access to the warehouse",
+      ],
+      answer: 1,
+      why: "The outbox gives the other team a designed, versioned event that survives your table redesign, with the same atomicity as the business write. Raw table CDC would break them at the migration, and a post-commit webhook is a dual write.",
+    },
+    {
+      q: "You need to change how the title field is analysed. Search must stay up. What is the safe sequence?",
+      options: [
+        "Update the mapping in place and wait for documents to be re-analysed",
+        "Delete the index, recreate it with the new mapping and replay the topic from the start",
+        "Create a new index, record offsets, bulk-load from a snapshot, replay from the offsets, then swap the alias",
+        "Stop writes to Postgres during the reindex",
+      ],
+      answer: 2,
+      why: "Analysis is fixed when a document is indexed, so changing it needs a new index. Building it behind an alias and catching up from recorded offsets keeps search available. Deleting first causes an outage, and the topic may not retain history from the start.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Using logs to build a solid data infrastructure (or: why dual writes are a bad idea)](https://martin.kleppmann.com/2015/05/27/logs-for-data-infrastructure.html) (Kleppmann, 2015). The dual-write race and the case for a single ordered log.
+- [Debezium connector for PostgreSQL](https://debezium.io/documentation/reference/stable/connectors/postgresql.html), Debezium documentation. Slots, snapshots, the event format and the section on WAL disk consumption.
+- [Outbox event router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html), Debezium documentation. How an outbox table becomes routed topics.
+- [Logical decoding](https://www.postgresql.org/docs/current/logicaldecoding.html), PostgreSQL documentation. Replication slots and how changes are streamed from the WAL.
+- [Near real-time search](https://www.elastic.co/docs/manage-data/data-store/near-real-time-search), Elastic documentation. Refresh, segments and why new documents take about a second to appear.
+- [Lakehouse: A New Generation of Open Platforms that Unify Data Warehousing and Advanced Analytics](https://www.vldb.org/cidrdb/papers/2021/cidr2021_paper17.pdf) (Armbrust et al., CIDR 2021). The argument for open table formats on object storage.

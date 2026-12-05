@@ -125,7 +125,7 @@ function Timeline({ inputs, results }: { inputs: StampedeInputs; results: Return
           0 ms
         </text>
         {every > 1 && (
-          <text className={styles.label} x={W - right} y={height - 8} textAnchor="end">
+          <text className={styles.label} x={W - right} y={20} textAnchor="end">
             1 tick = {every} reads
           </text>
         )}
@@ -191,7 +191,7 @@ export default function CacheLab() {
       ]}
       model="An illustrative simulation, not a benchmark: each read independently picks a key from a fixed Zipf distribution, every entry is the same size, expiry is checked when a key is read, and latency follows the lesson's average formula. The stampede assumes evenly spaced reads, a rebuild that always takes exactly T, and a lock in the cache that lets only one refresh run for stale while revalidate."
     >
-      <div aria-live="polite">
+      <div aria-live="polite" className={styles.block}>
         <Stats>
           <Stat label={`Hit ratio, ${policyLabel(sim.policy)}`} value={pct(h)} note={`after warm-up; ${pct(current.overall)} over the whole run`} />
           <Stat label="Average read latency" value={latency.toFixed(1)} unit="ms" note={`${sim.tCacheMs} + ${(1 - h).toFixed(3)} × ${sim.tDbMs}`} />
@@ -219,7 +219,7 @@ export default function CacheLab() {
         <h2 id="storm-title" className={styles.sectionTitle}>
           When the hot key expires
         </h2>
-        <div aria-live="polite">
+        <div aria-live="polite" className={styles.block}>
           <Stats>
             <Stat label="Reads in the rebuild window" value={grouped(windowReads)} note={`${grouped(storm.readsPerSec)} req/s × ${storm.rebuildMs / 1000} s`} />
             <Stat label="No protection" value={grouped(stormResults[0].rebuilds)} unit="rebuilds" />

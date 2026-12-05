@@ -6,7 +6,7 @@ import { Button, Figure, Segmented, Slider, Stat, Stats } from "@/components/ui"
 import { deadShare, expectedAttempts, mgcWait, mmcWait, quantile, simulate, snapshotAt, type Policy, type QueueConfig, type QueueRun } from "./model";
 import styles from "./queue.module.css";
 
-const MESSAGES = 2000;
+const MESSAGES = 5000;
 const PLAY_MS = 15000; // one run plays back in 15 s
 const SLOTS_DRAWN = 40;
 
@@ -47,7 +47,7 @@ function QueueDrawing({ run, config, at }: { run: QueueRun; config: QueueConfig;
   const label = `At ${fmtS(at)}: ${s.queued} messages waiting${bounded ? ` in ${config.capacity} slots` : ""}, ${s.busy} of ${c} consumers busy, producer ${s.blocked ? "blocked by backpressure" : "sending"}. ${s.done} done, ${s.dropped} dropped, ${s.dead} dead-lettered.`;
 
   return (
-    <div className={styles.scroll}>
+    <div className={styles.scroll} role="region" aria-label="Queue drawing, scrolls sideways on narrow screens" tabIndex={0}>
       <svg className={styles.svg} viewBox="0 0 720 240" role="img" aria-label={label}>
         {/* Producer */}
         <rect className={styles.box} data-state={s.blocked ? "blocked" : "sending"} x={4} y={88} width={104} height={64} />
@@ -122,11 +122,13 @@ function QueueDrawing({ run, config, at }: { run: QueueRun; config: QueueConfig;
 /** Owns playback state so animation frames re-render only the drawing, not the charts. */
 const QueueStage = memo(function QueueStage({ run, config }: { run: QueueRun; config: QueueConfig }) {
   const end = run.snapshots[run.snapshots.length - 1].t;
-  const [cursor, setCursor] = useState<number | null>(null); // null shows the settled end state
+  // Until the reader plays or scrubs, show the busiest moment of the run: the end state is always a drained queue.
+  const busiest = useMemo(() => run.snapshots.reduce((best, s) => (s.queued > best.queued ? s : best), run.snapshots[0]).t, [run]);
+  const [cursor, setCursor] = useState<number | null>(null); // null shows the busiest moment
   const [playing, setPlaying] = useState(false);
   const reduced = useReducedMotion();
   const box = useRef<HTMLDivElement>(null);
-  const at = cursor ?? end;
+  const at = cursor ?? busiest;
 
   useEffect(() => {
     if (!playing) return;
@@ -172,7 +174,7 @@ const QueueStage = memo(function QueueStage({ run, config }: { run: QueueRun; co
           max={Math.ceil(end)}
           step={step}
           display={`${fmtS(at)} of ${fmtS(end)}`}
-          hint={reduced ? "Animation is off because your system asks for reduced motion. Drag to move through the run." : "Drag to scrub, or play the run in 15 seconds."}
+          hint={`${cursor === null ? "Showing the busiest moment. " : ""}${reduced ? "Animation is off because your system asks for reduced motion; drag to move through the run." : "Drag to scrub, or play the whole run in 15 seconds."}`}
           onChange={(value) => {
             setPlaying(false);
             setCursor(value);
@@ -245,12 +247,12 @@ export default function QueueLab() {
       return { x: r, y: (exact ? mmcWait(consumers, l, mu) : mgcWait(consumers, l, mu, cv)) * 1000 };
     });
     const simulated = rhos.map((r) => {
-      const sim = simulate({ lambda: r * consumers * mu, consumers, serviceMs, cv, capacity: 0, policy: "unbounded", failRate: 0, retries: 0, messages: 1500, seed: 7 });
+      const sim = simulate({ lambda: r * consumers * mu, consumers, serviceMs, cv, capacity: 0, policy: "unbounded", failRate: 0, retries: 0, messages: 3000, seed: 7 });
       return { x: r, y: sim.waits.reduce((s, w) => s + w.wait, 0) / sim.waits.length };
     });
     return [
       { name: `Theory, ${exact ? (consumers === 1 ? "M/M/1" : "M/M/c") : "Allen-Cunneen"}`, points: theory, weight: "heavy" as const },
-      { name: "Simulated, 1,500 messages per point", points: simulated, style: "dashed" as const },
+      { name: "Simulated, 3,000 messages per point", points: simulated, style: "dashed" as const },
     ];
   }, [consumers, mu, serviceMs, cv, exact]);
 
@@ -287,9 +289,9 @@ export default function QueueLab() {
       }
     >
       <Stats>
-        <Stat label="Utilisation, ρ = λ / cμ" value={rho.toFixed(2)} note={failPct > 0 ? `${rhoEff.toFixed(2)} with retries` : rho >= 1 ? "overloaded" : `${consumers} × ${+mu.toFixed(2)} msg/s capacity`} />
-        <Stat label="Mean wait, simulated" value={fmtMs(meanWait)} unit="ms" note={`theory ${fmtMs(theoryMs)} ms, ${theoryName}`} />
-        <Stat label="p99 wait, simulated" value={fmtMs(p99)} unit="ms" />
+        <Stat label="Utilisation, ρ" value={rho.toFixed(2)} note={`λ / cμ = ${lambda} / (${consumers} × ${+mu.toFixed(2)})${failPct > 0 ? `, ${rhoEff.toFixed(2)} with retries` : ""}${rho >= 1 ? ", overloaded" : ""}`} />
+        <Stat label="Mean wait" value={fmtMs(meanWait)} unit="ms" note={`simulated; theory ${fmtMs(theoryMs)} ms, ${theoryName}`} />
+        <Stat label="p99 wait" value={fmtMs(p99)} unit="ms" note="simulated" />
         <Stat label="Throughput" value={throughput.toFixed(1)} unit="msg/s" note={policy === "backpressure" ? `producer blocked ${(run.blockedShare * 100).toFixed(0)}% of the time` : `${run.completed} completed`} />
         <Stat label="Dropped" value={run.dropped} unit="msg" note={`of ${run.offered} offered`} />
         <Stat label="Dead-lettered" value={run.dead} unit="msg" />
