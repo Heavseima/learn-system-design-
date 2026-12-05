@@ -189,12 +189,12 @@ RFC 9562 lets one generator stay monotonic within a millisecond with a counter, 
     {
       q: "A mobile sync service keeps whichever copy of a note has the later updated_at, set by the server instance that handled the write. Users report edits occasionally reverting. What is the most likely cause?",
       options: [
-        "The database is not durable enough",
         "Clock skew between instances lets an earlier write carry a later timestamp",
+        "The database is not durable enough",
         "The updated_at column needs millisecond precision instead of seconds",
         "The mobile client is caching stale data",
       ],
-      answer: 1,
+      answer: 0,
       why: "Last-writer-wins trusts whichever instance's clock was ahead. Extra precision only helps ties within one clock; it does nothing for 50 ms of skew between machines. A version number with a conditional write fixes it.",
     },
     {
@@ -212,11 +212,11 @@ RFC 9562 lets one generator stay monotonic within a millisecond with a counter, 
       q: "An outbox relay polls SELECT * FROM outbox WHERE id > :last ORDER BY id, using a sequence-backed id. Once a week a message is never published. What is happening?",
       options: [
         "The sequence wrapped around",
-        "Two transactions committed out of id order, and the relay advanced past the id that became visible later",
         "Kafka dropped the message after it was published",
         "The relay's clock drifted",
+        "Two transactions committed out of id order, and the relay advanced past the id that became visible later",
       ],
-      answer: 1,
+      answer: 3,
       why: "Ids are allocated in order but committed in any order. If 101 commits before 100, the relay reads 101, moves its cursor, and never looks at 100 again. Poll with an overlap and deduplicate, or read the change log.",
     },
     {

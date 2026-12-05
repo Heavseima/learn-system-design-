@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Your team is about to ship a new web dashboard. The prototype signs users in with a JSON Web Token that lives for 24 hours and sits in `localStorage`, and every API reads the user's roles straight out of it. Then someone asks the review question: a customer's admin fires an employee at 09:00, so when does that person lose access? The honest answer is "tomorrow morning, unless they log out", and any script injected into the page can read the token and use it from anywhere until then.
 
-Authentication is where a small default decides how bad your worst day is. This lesson gives you a default for first-party web apps, the cookie settings that make it hold, how to store and replace passwords, and how to wire OAuth 2 and OpenID Connect without the mistakes that still turn up in reviews.
+This lesson gives you a default for first-party web apps, the cookie settings that make it hold, how to store and replace passwords, and how to wire OAuth 2 and OpenID Connect without the classic mistakes.
 
 ## Proving who someone is, and nothing more
 
@@ -53,13 +53,13 @@ RFC 10017, *OAuth 2.0 for Browser-Based Applications* (published August 2026), s
 
 ## Passwords, stuffing, MFA and passkeys
 
-If you store passwords, store them with a slow, memory-hard hash. The OWASP Password Storage Cheat Sheet (checked December 2026) says to use **Argon2id with at least 19 MiB of memory, two iterations and a parallelism of one**, with equivalent alternatives that trade memory for iterations (for example 46 MiB with one iteration). Its fallbacks, in order: scrypt (N of 2^17, r of 8, p of 1), bcrypt for legacy systems only with a work factor of at least 10 and a 72-byte input limit, and PBKDF2-HMAC-SHA256 at 600,000 iterations where FIPS-140 compliance is required. Use your platform's maintained library, store the parameters with each hash, and rehash on the next successful login when you raise them.
+If you store passwords, store them with a slow, memory-hard hash. The OWASP Password Storage Cheat Sheet (checked December 2026) says to use **Argon2id with at least 19 MiB of memory, two iterations and a parallelism of one**, with equivalent alternatives that trade memory for iterations (for example 46 MiB with one iteration). Its fallbacks: scrypt (N of 2^17, r of 8, p of 1), bcrypt for legacy systems only (work factor at least 10, 72-byte input limit), and PBKDF2-HMAC-SHA256 at 600,000 iterations where FIPS-140 is required. Store the parameters with each hash and rehash on the next successful login when you raise them.
 
 The memory cost is the point: each guess costs 19 MiB of RAM as well as time, which blunts the GPUs that make fast hashes such as SHA-256 cheap to brute-force.
 
 NIST SP 800-63B-4 (2025) changed the password rules many teams still copy from old policies. Verifiers must compare new passwords against a blocklist of common and compromised passwords, must not impose composition rules such as "one symbol", and must not force periodic changes, only changes on evidence of compromise. Single-factor passwords need at least 15 characters; passwords used only as part of MFA need at least 8.
 
-**Credential stuffing** is an attacker replaying username and password pairs leaked from other sites. Hashing does nothing against it, because the attacker has the right password. The defences, per the OWASP Credential Stuffing Prevention Cheat Sheet, stack: MFA first, a breached-password check at signup and login, rate limits per account and per source, step-up challenges when a login looks unusual, and alerting on the ratio of failed to successful logins. The [threat modelling lesson](/learn/security/threat-modeling-and-abuse) covers the bot side.
+**Credential stuffing** replays username and password pairs leaked from other sites. Hashing does nothing against it, because the attacker has the right password. The OWASP Credential Stuffing Prevention Cheat Sheet stacks defences: MFA first, breached-password checks, rate limits per account and per source, step-up challenges for unusual logins, and alerting on the failed-to-successful login ratio. The [threat modelling lesson](/learn/security/threat-modeling-and-abuse) covers the bot side.
 
 **MFA** adds a second factor, but not all factors are equal. A one-time code from SMS or an authenticator app is typed by the user, so a convincing fake login page can ask for it and relay it to the real site within its validity window. NIST 800-63B-4 says outright that OTP and out-of-band authenticators are not phishing-resistant, and requires verifiers at AAL2 to offer at least one phishing-resistant option.
 

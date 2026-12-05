@@ -1,0 +1,340 @@
+export const reviewed = "2026-12";
+
+You have joined a team that runs a dozen Spring Boot services. Your first ticket is small: the order service should print JSON in snake case for a partner. You add a `JsonMapper` bean, the field names change, and the next morning someone asks why the service stopped honouring `spring.jackson.*` in `application.properties`. Nothing failed. A default quietly switched itself off, because you declared a bean of the same type.
+
+That is the whole of Spring Boot in one incident: a container that builds your objects, plus hundreds of conditional defaults that step aside when you provide your own. By the end of this lesson you will have the skeleton of the order service running from an executable jar, you will have read the report in which Boot explains every default it applied or skipped, and you will have replaced one default and watched the report change. Written against Spring Boot 4.2 (Spring Framework 7.1, Tomcat 11, Jackson 3.1) and Java 25.
+
+## The problem a framework solves
+
+A service of any size is a graph of objects. A controller needs a service, the service needs a repository and a clock, the repository needs a connection pool, the pool needs a URL and credentials from the environment. Someone has to create those objects in the right order, pass each one what it needs, read configuration into them, and close them on shutdown.
+
+Without a framework, that someone is your `main` method: a few hundred lines of `new`, growing with every class, and every test rebuilding a slice of it by hand. Spring moves the job into a container. You describe the pieces (classes marked `@Component`, methods marked `@Bean`) and the container works out the order, creates each object once, and hands it to whatever asked for it. Those managed objects are **beans**, and the container is the **`ApplicationContext`**.
+
+Spring Boot adds two things on top of the Spring Framework container. **Auto-configuration**: bean definitions for the infrastructure almost every service needs (a web server, a JSON mapper, a connection pool), each guarded by conditions so it appears only when it makes sense. **Starters**: dependency sets that put the right libraries on the classpath so those conditions match. [Beans and dependency injection](/learn/spring-core/dependency-injection) covers the container in depth; this lesson is about what Boot puts in it for you.
+
+## What @SpringBootApplication expands to
+
+Initializr generates one class, in `OrdersApplication.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class OrdersApplication {
+
+	public static void main(String[] args) {
+		SpringApplication.run(OrdersApplication.class, args);
+	}
+
+}
+```
+
+`@SpringBootApplication` is three annotations in one:
+
+| Annotation | What it does | What it means for you |
+| --- | --- | --- |
+| `@SpringBootConfiguration` | Marks the class as a `@Configuration`, a source of bean definitions | You can put `@Bean` methods here, though a separate config class reads better |
+| `@ComponentScan` | Scans this class's package and every package below it for `@Component` and its stereotypes | A class in `com.example.orders.order` is found; one in `com.example.storage` is not |
+| `@EnableAutoConfiguration` | Imports Boot's candidate auto-configurations and evaluates their conditions | Infrastructure appears because of what is on the classpath and what you have already defined |
+
+The scan root is the reason the main class sits in the top-level package. Move a repository to a sibling package and startup fails with `required a bean of type 'com.example.orders.OrderRepository' that could not be found`, even though the class compiles.
+
+## How auto-configuration decides
+
+Each Boot module ships a file named `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`, one class name per line. In Boot 4 the auto-configurations are split by technology: `spring-boot-jackson` lists `JacksonAutoConfiguration`, `spring-boot-webmvc` lists six classes including `DispatcherServletAutoConfiguration`, and so on. A module that is not on the classpath contributes no candidates at all, which is why a web-only service has no `DataSourceAutoConfiguration` anywhere in its report.
+
+Every candidate is an ordinary `@Configuration` class guarded by conditions:
+
+| Condition | Matches when | Typical use |
+| --- | --- | --- |
+| `@ConditionalOnClass` | A named class can be loaded | Configure Jackson only if Jackson is on the classpath |
+| `@ConditionalOnMissingBean` | No bean of that type exists yet | Provide a default `JsonMapper` unless you declared one |
+| `@ConditionalOnBean` | A bean of that type already exists | Add an audit endpoint only if there is an audit repository |
+| `@ConditionalOnProperty`, `@ConditionalOnBooleanProperty` | A property has a given value | `spring.aop.auto=true` turns on AOP proxying |
+| `@ConditionalOnWebApplication` | The context is a servlet or reactive web context | Register `DispatcherServlet` only in a web app |
+
+Order is what makes `@ConditionalOnMissingBean` safe. Auto-configurations are imported last, after your own `@Component` classes and `@Bean` methods are registered, so "missing" means "you did not define one".
+
+Boot logs every decision in the **conditions evaluation report**. Start the application with `--debug` (or set `debug=true`) and it prints three lists: positive matches, negative matches with the reason, and unconditional classes. With the Actuator on the classpath, the same report is available at `/actuator/conditions` once you expose that endpoint. The entry that matters for this lesson's opening incident reads like this before you touch anything:
+
+```text
+   JacksonAutoConfiguration#jacksonJsonMapper matched:
+      - @ConditionalOnMissingBean (types: tools.jackson.databind.json.JsonMapper; SearchStrategy: all) did not find any beans (OnBeanCondition)
+```
+
+<Callout kind="production">
+When a default seems to be missing or ignored, read the conditions report before searching the web. It names the condition and the bean or class that decided it, and it is the fastest answer to "why is this not configured".
+</Callout>
+
+## Starters and the versions Boot manages
+
+A starter is a POM with almost no code: a curated list of dependencies. `spring-boot-starter-webmvc` brings Spring MVC, Jackson 3, embedded Tomcat, logging and the Boot modules that auto-configure them. `spring-boot-starter-actuator` brings Micrometer and the endpoint modules. You add one line; the conditions in those modules then find their classes.
+
+The other half is version management. The project inherits from `spring-boot-starter-parent`, which imports the `spring-boot-dependencies` bill of materials: a tested set of versions for several hundred artifacts. That is why the generated POM lists `spring-boot-starter-webmvc` with no `<version>`. Boot 4.2.0 resolves it to Spring Framework 7.1.0, Tomcat 11.0.27 and Jackson databind 3.1.8, and upgrading Boot upgrades them together. Override one only for a security fix, with a property such as `<tomcat.version>`, and remove the override at the next Boot upgrade. [Project setup and structure](/learn/spring-core/project-setup-and-structure) walks through the POM line by line.
+
+## The embedded server and the executable jar
+
+Boot runs the web server inside your process instead of deploying your code into a server. `TomcatServletWebServerAutoConfiguration` creates a `TomcatServletWebServerFactory` (unless you defined a `ServletWebServerFactory`), and the context starts Tomcat during its refresh.
+
+`./mvnw package` produces a jar of about 22 MB for this skeleton. Its manifest names Boot's launcher as `Main-Class: org.springframework.boot.loader.launch.JarLauncher` and your class as `Start-Class: com.example.orders.OrdersApplication`. Your compiled classes sit under `BOOT-INF/classes` and each dependency is a nested jar under `BOOT-INF/lib`. The launcher builds a class loader that reads those nested jars in place, then calls your `main`. One file, one `java -jar`, the same artifact on a laptop and in a container: [packaging for containers](/learn/spring-production/packaging-and-containers) builds on exactly this.
+
+## The startup sequence, step by step
+
+The log you will read in the hands-on follows this order:
+
+<SequenceDiagram
+  title="What SpringApplication.run does"
+  actors={["main()", "SpringApplication", "ApplicationContext", "Auto-config", "Tomcat"]}
+  messages={[
+    { from: "main()", to: "SpringApplication", label: "run(OrdersApplication.class)" },
+    { from: "SpringApplication", to: "SpringApplication", label: "build Environment, read properties" },
+    { from: "SpringApplication", to: "ApplicationContext", label: "create servlet web context" },
+    { from: "SpringApplication", to: "ApplicationContext", label: "refresh()" },
+    { from: "ApplicationContext", to: "ApplicationContext", label: "scan com.example.orders" },
+    { from: "ApplicationContext", to: "Auto-config", label: "evaluate imported candidates" },
+    { from: "Auto-config", to: "ApplicationContext", label: "bean definitions that matched", kind: "reply" },
+    { note: "Conditions run after your own definitions exist, so yours win." },
+    { from: "ApplicationContext", to: "Tomcat", label: "create server on port 8080" },
+    { from: "ApplicationContext", to: "ApplicationContext", label: "create singletons, inject them" },
+    { from: "ApplicationContext", to: "Tomcat", label: "start accepting connections" },
+    { from: "ApplicationContext", to: "SpringApplication", label: "refreshed", kind: "reply" },
+    { from: "SpringApplication", to: "SpringApplication", label: "call runners, publish ready event" },
+  ]}
+  caption="Everything up to 'Tomcat started' happens on the main thread; a failure anywhere stops the process before it takes traffic."
+/>
+
+Each phase leaves a line in the log. `Tomcat initialized with port 8080` is the server being created. `Root WebApplicationContext: initialization completed in 1839 ms` marks the end of bean definition and the start of instantiation. `Tomcat started on port 8080` follows once every singleton exists, and `Started OrdersApplication in 3.16 seconds` comes after runners. A bean that throws in its constructor stops startup between the first and the third line, with a failure analysis instead of a stack trace you have to dig through.
+
+## Overriding a default by declaring your own bean
+
+To replace a default, declare a bean of the type its `@ConditionalOnMissingBean` looks for. In `JsonConfig.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import tools.jackson.databind.json.JsonMapper;
+
+@Configuration
+class JsonConfig {
+
+    @Bean
+    JsonMapper jsonMapper() {
+        return JsonMapper.builder().build();
+    }
+}
+```
+
+Boot's `jacksonJsonMapper` method now backs off, and the report says so:
+
+```text
+   JacksonAutoConfiguration#jacksonJsonMapper:
+      Did not match:
+         - @ConditionalOnMissingBean (types: tools.jackson.databind.json.JsonMapper; SearchStrategy: all) found beans of type 'tools.jackson.databind.json.JsonMapper' jsonMapper (OnBeanCondition)
+```
+
+Your mapper is used by Spring MVC, but it is a plain Jackson mapper: Boot's version was built from a builder that applied every `spring.jackson.*` property and every registered customizer. Replacing the bean throws all of that away. Most Boot defaults offer a narrower hook that keeps them. For Jackson it is a `JsonMapperBuilderCustomizer`, so the better `JsonConfig.java` is:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.jackson.autoconfigure.JsonMapperBuilderCustomizer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import tools.jackson.databind.PropertyNamingStrategies;
+
+@Configuration
+class JsonConfig {
+
+    @Bean
+    JsonMapperBuilderCustomizer snakeCase() {
+        return builder -> builder.propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+    }
+}
+```
+
+<Callout kind="decision">
+Change a default in this order: a property in `application.properties`, then a customizer bean, then a full replacement. Replace the whole bean only when you want none of Boot's configuration, and say so in a comment.
+</Callout>
+
+## Hands-on
+
+You need a JDK 25 and `curl`. This builds the skeleton that [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers) turns into the order service, with the Actuator added.
+
+1. Generate and unpack the project:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,actuator -o orders.zip
+unzip orders.zip -d orders
+cd orders
+```
+
+2. Replace `src/main/resources/application.properties` with three settings: the application name, indented JSON output, and the conditions endpoint exposed over HTTP:
+
+```properties
+spring.application.name=orders
+spring.jackson.serialization.indent-output=true
+management.endpoints.web.exposure.include=health,conditions
+```
+
+3. Add something to serialise, in `src/main/java/com/example/orders/PingController.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class PingController {
+
+    record Ping(String service, Instant startedAt) {}
+
+    private final Instant startedAt = Instant.now();
+
+    @GetMapping("/ping")
+    Ping ping() {
+        return new Ping("orders", startedAt);
+    }
+}
+```
+
+4. Build the executable jar and start it with the conditions report:
+
+```bash
+./mvnw package
+java -jar target/orders-0.0.1-SNAPSHOT.jar --debug
+```
+
+Find the startup lines in order (timestamps and thread columns trimmed):
+
+```text
+o.s.boot.tomcat.TomcatWebServer          : Tomcat initialized with port 8080 (http)
+o.apache.catalina.core.StandardEngine    : Starting Servlet engine: [Apache Tomcat/11.0.27]
+b.w.c.s.WebApplicationContextInitializer : Root WebApplicationContext: initialization completed in 1839 ms
+o.s.b.a.e.web.EndpointLinksResolver      : Exposing 2 endpoints beneath base path '/actuator'
+o.s.boot.tomcat.TomcatWebServer          : Tomcat started on port 8080 (http) with context path '/'
+com.example.orders.OrdersApplication     : Started OrdersApplication in 3.16 seconds (process running for 3.671)
+```
+
+Then search the `CONDITIONS EVALUATION REPORT` for `jacksonJsonMapper`: it is under positive matches. Search for `XmlConfiguration` too: it did not match because `tools.jackson.dataformat.xml.XmlMapper` is not on the classpath.
+
+5. In a second terminal, call the endpoint and ask the Actuator about the same decision:
+
+```bash
+curl localhost:8080/ping
+curl -s localhost:8080/actuator/conditions | grep -o '"JacksonAutoConfiguration#jacksonJsonMapper":[^]]*]'
+```
+
+```text
+{
+  "service" : "orders",
+  "startedAt" : "2026-12-05T17:53:24.546130251Z"
+}
+"JacksonAutoConfiguration#jacksonJsonMapper":[{"condition":"OnBeanCondition","message":"@ConditionalOnMissingBean (types: tools.jackson.databind.json.JsonMapper; SearchStrategy: all) did not find any beans"}]
+```
+
+6. Stop the application, add the first `JsonConfig.java` from the override section (the full `JsonMapper` bean), rebuild and restart. `curl localhost:8080/ping` now returns `{"service":"orders","startedAt":"2026-12-05T17:53:45.451717678Z"}` on one line: your bean won, and `indent-output` was silently ignored. The `--debug` report lists `jacksonJsonMapper` under negative matches with `found beans of type 'tools.jackson.databind.json.JsonMapper' jsonMapper`.
+
+7. Replace `JsonConfig.java` with the customizer version, rebuild and restart. Both the property and your change now apply:
+
+```text
+{
+  "service" : "orders",
+  "started_at" : "2026-12-05T17:53:59.172569500Z"
+}
+```
+
+## Common mistakes
+
+**Replacing a bean when a customizer would do.** Symptom: properties under `spring.jackson.*` (or `spring.datasource.hikari.*` after a hand-built `DataSource`) stop having any effect, with no error. The report shows the auto-configured method under negative matches. Fix: use the customizer or property, or accept that you now own every setting.
+
+**Main class in the wrong package.** Symptom: `Parameter 0 of constructor in com.example.orders.OrderService required a bean of type 'com.example.orders.OrderRepository' that could not be found.` The implementation exists but sits outside the scanned package tree. Fix: keep the `@SpringBootApplication` class in the root package and everything else below it.
+
+**Excluding auto-configuration to silence an error.** Symptom: a service that added `spring-boot-starter-data-jpa` without a database fails with `Failed to configure a DataSource`, someone adds `exclude = DataSourceAutoConfiguration.class`, and months later nobody knows why persistence half-works. Fix: remove the starter you do not need, or configure the thing it wants.
+
+**Pinning library versions by hand.** Symptom: `NoSuchMethodError` or `ClassNotFoundException` at startup after a Boot upgrade, because a hard-coded Jackson or Hibernate version no longer matches what Boot's modules were compiled against. Fix: let the BOM choose; override a version only through its property, and only temporarily.
+
+**Reading the log from the bottom.** Symptom: a long stack trace ending in `BeanCreationException` that seems to name the wrong class. Boot prints a failure analysis above it under `APPLICATION FAILED TO START` with a `Description` and an `Action`. Fix: read that block first.
+
+<Callout kind="failure">
+Leaving `/actuator/conditions` exposed in production publishes your classpath and configuration decisions to anyone who can reach the port. Expose it locally or behind the management port, as [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) sets up.
+</Callout>
+
+## Checklist
+
+- [ ] The `@SpringBootApplication` class is in the root package and no component lives outside it.
+- [ ] Every starter in the POM is used; nothing is excluded from auto-configuration without a comment saying why.
+- [ ] No dependency managed by Boot has a hard-coded version, or each override has a ticket to remove it.
+- [ ] Every full replacement of an auto-configured bean is deliberate, and the team knows which properties it disables.
+- [ ] The conditions report has been read once for this service, and surprises (a pool, a cache, a security filter you did not expect) are explained.
+- [ ] `java -jar` on the packaged artifact starts the service, not only `spring-boot:run` from the IDE.
+- [ ] Startup time is logged and known, so a slow-starting bean shows up as a regression.
+- [ ] The `conditions`, `beans` and `env` endpoints are not exposed on the public port.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You add @Bean JsonMapper jsonMapper() returning JsonMapper.builder().build(). application.properties sets spring.jackson.serialization.indent-output=true. What does GET /ping return?",
+      options: [
+        "Indented JSON, because properties are applied to every JsonMapper",
+        "Compact JSON, because Boot's mapper backed off and your mapper never read the property",
+        "Startup fails because two JsonMapper beans exist",
+        "Indented JSON for Actuator endpoints only, compact for everything else",
+      ],
+      answer: 1,
+      why: "Boot's jacksonJsonMapper is @ConditionalOnMissingBean, so it is never created and nothing applies spring.jackson.* to yours. There is no conflict to fail on. Actuator does have its own mapper, but that does not change /ping.",
+    },
+    {
+      q: "A teammate moves InMemoryOrderRepository from com.example.orders to com.example.storage and makes it public. The build passes. What happens at startup?",
+      options: [
+        "It starts; component scanning covers the whole classpath",
+        "It starts, but GET /orders returns 404",
+        "It fails: OrderService requires a bean of type OrderRepository that could not be found",
+        "It fails with a compile error",
+      ],
+      answer: 2,
+      why: "@SpringBootApplication scans its own package and those below it. com.example.storage is a sibling, so the class is never registered and OrderService's constructor cannot be satisfied.",
+    },
+    {
+      q: "A web-only service's conditions report has no entry at all for DataSourceAutoConfiguration, positive or negative. Why?",
+      options: [
+        "The report omits auto-configurations that did not match",
+        "In Boot 4 that auto-configuration lives in the spring-boot-jdbc module, which is not on the classpath, so it is not a candidate",
+        "Actuator hides it unless the DataSource endpoint is exposed",
+        "It was excluded by default in Spring Boot 4",
+      ],
+      answer: 1,
+      why: "Candidates come from the AutoConfiguration.imports files of the modules on the classpath. Negative matches are listed, so a missing entry means it was never imported, not that it failed a condition.",
+    },
+    {
+      q: "You need a newer Tomcat patch for a CVE before the next Boot release. What is the least risky change?",
+      options: [
+        "Add tomcat-embed-core with an explicit <version> to the dependencies",
+        "Set the tomcat.version property in the POM, and remove it after the next Boot upgrade",
+        "Exclude Tomcat and switch to Jetty",
+        "Downgrade Spring Boot to a release that shipped that Tomcat",
+      ],
+      answer: 1,
+      why: "The property changes every Tomcat artifact the BOM manages in one place, keeping them consistent. Pinning one artifact leaves its siblings (el, websocket) on the old version.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Auto-configuration](https://docs.spring.io/spring-boot/reference/using/auto-configuration.html), Spring Boot reference. Replacing auto-configuration gradually, the conditions report and disabling specific classes.
+- [Creating your own auto-configuration](https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html), Spring Boot reference. The imports file, every condition annotation and how ordering works.
+- [Using the @SpringBootApplication annotation](https://docs.spring.io/spring-boot/reference/using/using-the-springbootapplication-annotation.html), Spring Boot reference. What the annotation enables and how to use its parts separately.
+- [The executable jar format](https://docs.spring.io/spring-boot/specification/executable-jar/index.html), Spring Boot specification. The `BOOT-INF` layout, nested jars and the launchers.
+- [Actuator endpoints](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html), Spring Boot reference. The `conditions` endpoint and how to expose endpoints safely.

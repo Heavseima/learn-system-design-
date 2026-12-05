@@ -1,0 +1,301 @@
+export const reviewed = "2026-12";
+
+Your team gives the support assistant three tools: look up an order, search the help centre, issue a refund. In the demo it resolves a damaged-parcel complaint in four steps. In the first week of production one run calls `search_orders` 60 times with the same arguments, another refunds an order twice after a timeout, and the median run costs eight times what the estimate said because every step resends the whole conversation.
+
+The missing parts were ordinary engineering: a loop with no bounds, a write tool with no idempotency, and no budget. An agent is a control loop around a non-deterministic planner, and it needs the limits, contracts and permissions you would put around any process that acts on your behalf. This lesson covers the loop, tool design, the Model Context Protocol, and the controls that keep a run bounded, permitted and observable.
+
+## What an agent is, mechanically
+
+An agent is a loop in your code. The model never executes anything.
+
+1. Your code sends the model the task, the conversation so far and a list of tool definitions.
+2. The model replies with either a final answer or one or more tool calls: a tool name and JSON arguments.
+3. Your code validates each call, checks it against policy, executes it and appends the result to the conversation.
+4. Repeat until the model answers without a tool call, or a limit stops the run.
+
+Here is that loop with the limits a production version needs.
+
+```ts
+async function runAgent(task: string, limits: Limits): Promise<RunResult> {
+  const messages: Message[] = [{ role: "user", content: task }];
+  const seen = new Map<string, number>();
+  const deadline = Date.now() + limits.wallClockMs;
+  let spentUsd = 0;
+
+  for (let step = 1; step <= limits.maxSteps; step++) {
+    if (Date.now() > deadline) return stop("timeout", messages);
+    const reply = await gateway.call({ messages, tools: toolDefs, maxTokens: 1024 });
+    spentUsd += priceOf(reply.usage);
+    messages.push(reply.message);
+    if (reply.toolCalls.length === 0) return done(reply.text, messages);
+    if (spentUsd > limits.maxUsd) return stop("budget", messages);
+
+    for (const call of reply.toolCalls) {
+      const key = `${call.name}:${stableJson(call.args)}`;
+      seen.set(key, (seen.get(key) ?? 0) + 1);
+      if (seen.get(key)! > 2) return stop("repeated_call", messages);
+      // Validate args against the schema, check policy, run with a timeout.
+      const result = await executeTool(call, { runId, timeoutMs: 30_000 });
+      messages.push({ role: "tool", toolCallId: call.id, content: result });
+    }
+  }
+  return stop("max_steps", messages);
+}
+```
+
+### Choose the simpler shape first
+
+A fixed workflow is the same model and tools with the control flow written in your code: classify the ticket, retrieve the order, draft a reply, check it. Anthropic's "Building effective agents" draws the same line: workflows orchestrate models and tools through predefined code paths, while agents let the model direct its own process. Its advice is to find the simplest solution that works and add complexity only when it pays.
+
+| | Fixed workflow | Agent loop |
+| --- | --- | --- |
+| Who decides the next step | Your code | The model, each turn |
+| Steps and cost per request | Known in advance | Vary per run; need budgets |
+| Testing | Each step in isolation, like any pipeline | End-to-end runs with evals over trajectories |
+| Failure surface | Bad output from a known step | Wrong tool, wrong order, loops, early or late stopping |
+| Fits | Tasks whose steps you can write down | Open-ended tasks where the path depends on what is found |
+
+<Callout kind="decision">
+If you can draw the flowchart, build the workflow. Use an agent loop when the number and order of steps genuinely depend on intermediate results, such as debugging, research or multi-system investigations, and the task is valuable enough to pay for variable cost and a harder test problem. Many production systems are workflows with one agentic step inside.
+</Callout>
+
+## Tools are APIs whose caller is a model
+
+A tool definition is an API contract read by a caller that cannot ask questions, guesses when the documentation is vague, and retries confidently.
+
+```ts
+const issueRefund = {
+  name: "orders_issue_refund",
+  description:
+    "Refund part or all of one order to its original payment method. " +
+    "Call orders_get first to confirm the refundable balance. " +
+    "amountCents is in the order's currency. Refunds cannot be reversed.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      orderId: { type: "string", pattern: "^ord_[a-z0-9]{12}$" },
+      amountCents: { type: "integer", minimum: 1 },
+      reason: { type: "string", enum: ["damaged", "late", "not_received", "other"] },
+    },
+    required: ["orderId", "amountCents", "reason"],
+    additionalProperties: false,
+  },
+};
+```
+
+- **Names and descriptions are the documentation the model reads.** Prefix by service (`orders_`, `kb_`) so tools from different systems do not collide. Say when to use the tool, what it must not be used for, units and formats, and side effects. Anthropic's guidance on writing tools suggests describing a tool as you would to a new hire.
+- **Typed inputs with JSON Schema.** Enums instead of free text, integer cents instead of a formatted amount, `additionalProperties: false`, required fields marked. Validate every call against the schema in your executor; the schema in the prompt is guidance to the model, not enforcement.
+- **Task-sized, composable tools.** One tool per job the agent does, not one per REST endpoint. A tool that returns an order with its refundable balance beats three calls the model must chain correctly. Keep each tool narrow enough that its permissions are easy to state.
+- **Small, high-signal results.** Paginate, filter and truncate by default; every token returned is resent on every later turn.
+- **Errors the model can act on.** Say what was wrong and what a valid call looks like: "amountCents 5000 exceeds refundable balance 4200 for ord_x; retry with at most 4200 or escalate". A stack trace or `500` teaches the model nothing and invites a blind retry.
+- **Idempotency for anything with side effects.** The model may call the same tool twice, and your executor may retry after a timeout. The executor, not the model, attaches an idempotency key derived from the run and the tool call id, and the downstream API deduplicates on it. The pattern is the one in [Delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+## The Model Context Protocol
+
+The Model Context Protocol (MCP) defines one protocol between an AI application and the services that give it context and tools, so each system needs one server instead of one adapter per agent host. This section follows the specification revision dated 2026-07-28, current as of December 2026; check the changelog before relying on details.
+
+**Roles.** A *host* is the AI application. It runs one *client* per connection to a *server*, a program that exposes capabilities. Messages are JSON-RPC 2.0.
+
+**What servers expose.**
+
+| Primitive | Controlled by | Use it for |
+| --- | --- | --- |
+| Tools | The model, which decides to call them | Actions and queries with a JSON Schema `inputSchema` and an optional `outputSchema` |
+| Resources | The application or user | Context identified by URI, such as files, records or schemas |
+| Prompts | The user | Templated messages or workflows the user picks |
+
+Clients can offer *elicitation*, a way for a server to ask the user for input mid-call. The 2026-07-28 revision deprecated the older client features Roots, Sampling and Logging, and moved long-running asynchronous *tasks* into an optional extension.
+
+**Tool results and errors.** The specification separates protocol errors (unknown tool, malformed request) from tool execution errors, which come back as a normal result with `isError: true`. Clients should pass execution errors to the model so it can correct itself: the same principle as the error-message rule above. Tools can carry annotations such as `readOnlyHint`, `destructiveHint` and `idempotentHint`, and the specification says clients must treat annotations as untrusted unless the server is trusted. Use them as input to your policy, never as the policy.
+
+**Transports.** Two are standard. *stdio* runs the server as a subprocess and exchanges newline-delimited JSON-RPC over standard streams. *Streamable HTTP* sends each message as an HTTP POST to one endpoint, with replies as JSON or a request-scoped SSE stream. The 2026-07-28 revision made the protocol stateless: no initialisation handshake or session, every request carries its protocol version and capabilities, and a server that needs state across calls returns an explicit handle (a basket id) that the model passes back as an argument. Remote servers can sit behind an ordinary load balancer.
+
+**Authorisation.** Optional, and defined for HTTP transports; stdio servers take credentials from their environment. A protected server is an OAuth 2.1 resource server that publishes Protected Resource Metadata (RFC 9728). Clients name the server a token is for with resource indicators (RFC 8707), and the server must reject tokens not issued for it and must not pass other tokens through to downstream APIs.
+
+<Callout kind="production">
+MCP standardises the wire, not the trust decision. Connecting a server gives the model every tool that server lists, with descriptions written by whoever wrote the server. Review third-party servers like dependencies, pin their versions, filter which of their tools your host exposes, and put your own approval rules in front of their write tools.
+</Callout>
+
+## Bounding the loop
+
+Every run gets four limits, enforced in the loop, not requested in the prompt.
+
+- **Step limit.** A maximum number of model turns, set from the distribution of successful runs (for example, the 99th percentile of steps plus a margin).
+- **Token and cost budget.** Tracked from the usage the provider returns on every call, per run and per tenant.
+- **Wall-clock timeout.** For the whole run and for each tool call, so a hung tool cannot hold a worker forever.
+- **Loop detection.** The same tool with the same arguments more than twice, or several turns with no new information, ends the run or forces a different strategy.
+
+Cost grows faster than steps, because each turn resends everything before it. Illustrative arithmetic with assumed numbers:
+
+```text
+Assume: system prompt + tool definitions = 4,000 tokens
+        each step adds 1,500 tokens (tool result + model output)
+        price = $3 per million input, $15 per million output tokens (assumed)
+
+input on step n         = 4,000 + 1,500 * (n - 1)
+input over 20 steps     = 20 * 4,000 + 1,500 * (0 + 1 + ... + 19)
+                        = 80,000 + 1,500 * 190 = 365,000 tokens
+output (200 per step)   = 4,000 tokens
+
+cost = 365,000 * 3 / 1e6 + 4,000 * 15 / 1e6 = 1.095 + 0.06 = about $1.16
+```
+
+A single call at step 1 costs about 1.5 cents. Twenty steps cost about 75 times that, and input is 95% of it. Prompt caching and context trimming attack exactly this term; the numbers are in [Cost and latency](/learn/ai-systems/llm-cost-and-latency).
+
+<ArchDiagram
+  title="An agent loop with budget and tool policy"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "loop", label: "Agent loop", kind: "service", col: 2, row: 2, note: "max 20 steps" },
+    { id: "budget", label: "Run budget", kind: "cache", col: 3, row: 1, note: "tokens, $, deadline" },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 3, row: 2 },
+    { id: "model", label: "Model", kind: "model", col: 4, row: 2 },
+    { id: "policy", label: "Tool executor", kind: "service", col: 2, row: 3, note: "schema, policy" },
+    { id: "orders", label: "Orders API", kind: "external", col: 2, row: 4 },
+    { id: "refunds", label: "Refunds API", kind: "external", col: 3, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "loop", label: "task", both: true },
+    { from: "loop", to: "budget", label: "charge", via: "v", both: true },
+    { from: "loop", to: "gw", label: "turn", both: true },
+    { from: "gw", to: "model", label: "call", both: true },
+    { from: "loop", to: "policy", label: "calls", both: true },
+    { from: "policy", to: "orders", label: "read", both: true },
+    { from: "policy", to: "refunds", label: "write + key", both: true },
+    { from: "policy", to: "client", label: "approve?", both: true },
+  ]}
+  steps={[
+    { title: "Normal run", text: "The model asks for the order, the executor validates the call and reads it, and the result goes back into context. On the next turn the model answers without a tool call and the run ends. Every turn is charged to the run budget.", path: ["client", "loop", "budget", "loop", "gw", "model", "gw", "loop", "policy", "orders", "policy", "loop", "gw", "model", "gw", "loop", "client"] },
+    { title: "Tool error, recovered", text: "The refund call asks for more than the refundable balance. The API's error says so and names the limit; the executor returns it as a tool result with isError set, and the model retries with a valid amount under the same idempotency key scheme.", path: ["loop", "policy", "refunds", "policy", "loop", "gw", "model", "gw", "loop", "policy", "refunds"] },
+    { title: "Human approval", text: "Policy says refunds above a threshold need a person. The executor pauses the call and asks the user or an operator; only an explicit yes executes it.", path: ["loop", "policy", "client", "policy", "refunds"] },
+    { title: "Stopped by budget", text: "Usage from the latest turn takes the run past its cost ceiling. The loop stops before the next turn and returns a partial result with the stop reason, instead of spending until a limit outside your control stops it.", path: ["loop", "gw", "model", "gw", "loop", "budget", "loop", "client"] },
+  ]}
+  caption="The model only proposes. Your loop decides whether to continue, and your executor decides whether a call is allowed and how it runs."
+/>
+
+## Permissions: what a run is allowed to touch
+
+The model's output is untrusted input that names an action. Anything it can read or do, a prompt injection in a retrieved document can try to make it read or do. Design permissions so the worst case is bounded, and read [Prompt injection, guardrails and data boundaries](/learn/ai-systems/llm-security) for the attack side.
+
+| Tool class | Example | Default control |
+| --- | --- | --- |
+| Read, scoped to the user | Get my orders | Run with the end user's identity and permissions, not a service account |
+| Read, broad or external | Web fetch, search all tickets | Allowlist sources; treat results as untrusted content |
+| Write, reversible | Draft a reply, create a ticket | Idempotency key, audit log, rate limit per run |
+| Write, irreversible | Refund, send email, delete, deploy | Human approval with the exact arguments shown, amount caps |
+| Code execution | Run a script the model wrote | Sandbox: no ambient credentials, no network by default, CPU, memory and time limits, disposable filesystem |
+
+**Least privilege per tool.** Each tool gets its own credential scoped to what it does, and the agent never holds a credential broader than the user it acts for. Keep read and write as separate tools so policy can treat them differently and a read-only configuration is one list.
+
+**Approval at the executor.** The check lives in code between the model and the API, shows the human the actual arguments, and cannot be skipped by anything the model says. "Ask before refunding" in the system prompt is a suggestion; a policy check is a control.
+
+## Parallel calls and sub-agents
+
+**Parallel tool calls.** Many model APIs let one turn return several tool calls. When they are independent reads (fetch three orders), run them concurrently and return all results in the next turn. The run's wall-clock time drops to the slowest call instead of the sum. Run writes sequentially unless they are provably independent.
+
+**Sub-agents.** A lead agent can hand a subtask to a sub-agent with its own fresh context and narrower tools, which returns a short summary instead of its whole transcript. That keeps the lead's context small and lets subtasks run in parallel. It costs coordination: more total tokens, duplicated work when tasks overlap, and failures that are harder to trace. Anthropic's write-up of its multi-agent research system reports that its agents used about 4 times the tokens of a chat interaction and its multi-agent setup about 15 times, that the approach paid off for broad research with independent threads, and that tasks where agents must share one context or depend heavily on each other were a poor fit.
+
+<Callout kind="rule">
+Reach for sub-agents when the subtasks are independent, each needs a lot of reading that the lead does not, and the task is worth several times the tokens. For sequential work on one shared artefact, such as editing one codebase, a single agent with good context management is usually cheaper and easier to debug.
+</Callout>
+
+## Observability: the trace of a run
+
+When a run goes wrong you need its reasoning, not just its HTTP calls. Record each run as one trace: a root span for the run, a span per model call (model and prompt version, tokens, cost, stop reason) and a span per tool call (name, arguments, result size, error flag, latency). Keep the message history alongside, redacted and with a retention period, and tag everything with run id, tenant and stop reason so "why did this run cost $9" is a query. [Evals and observability](/learn/ai-systems/evals-and-llm-observability) covers the span conventions.
+
+## Failure modes
+
+| Failure | Cause | Control |
+| --- | --- | --- |
+| **Runaway loop** | Model repeats a call that keeps returning the same result | Repeated-call detection, step limit, cost budget |
+| **Duplicate side effect** | Executor retries a write after a timeout, or the model calls it twice | Idempotency key from run id and call id, deduplicated downstream |
+| **Wrong tool or bad arguments** | Vague names, overlapping tools, free-text parameters | Prefixed names, precise descriptions, enums, schema validation |
+| **Blind retries on errors** | Tool returns a stack trace or bare status code | Errors that state the problem and a valid next call |
+| **Context flooding** | Tool returns a huge payload | Pagination and truncation by default, result size limits |
+| **Excessive agency** | Tools hold broader credentials than the user | Per-tool scoped credentials, user identity, approval for irreversible actions |
+| **Escape from code execution** | Model-written code runs with ambient secrets or network | Sandbox with no credentials, blocked egress, resource limits |
+| **Unexplainable run** | Only the final answer was logged | Per-run trace with every model and tool span and the stop reason |
+
+<Callout kind="failure">
+A tool that "just retries" a write inside the executor and also lets the model retry turns one refund into up to four. Retries belong in one layer, and every layer that can repeat a write must carry the same idempotency key.
+</Callout>
+
+The platform-level version of these controls, with queued runs, sandboxes and cost ceilings, is worked through in the [agent platform case study](/case-studies/agent-platform), and runs that last hours are the subject of [Long-running agents](/learn/ai-systems/durable-agents-and-memory).
+
+## Checklist
+
+- [ ] You wrote down why this task needs an agent loop rather than a fixed workflow.
+- [ ] Every run has a step limit, a cost budget and a wall-clock timeout enforced in code.
+- [ ] Repeated identical tool calls are detected and stop or redirect the run.
+- [ ] Every tool has a prefixed name, a description with when to use it, and a strict JSON Schema validated by the executor.
+- [ ] Tool errors return a message the model can act on, flagged as an error.
+- [ ] Every write tool receives an idempotency key derived from the run and call, and the downstream API honours it.
+- [ ] Each tool uses its own least-privilege credential, and runs act with the end user's permissions.
+- [ ] Irreversible actions require human approval enforced at the executor, showing the exact arguments.
+- [ ] Model-written code runs in a sandbox with no secrets and restricted network.
+- [ ] Each run is one trace with spans for every model and tool call, tagged with run id, tenant and stop reason.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A ticket-triage feature always does the same thing: classify the ticket, fetch the customer, draft a reply. A teammate proposes an agent loop with three tools. What do you recommend?",
+      options: [
+        "The agent loop, because it can adapt if the steps change later",
+        "A fixed workflow, because the steps are known and the workflow is cheaper, predictable and testable step by step",
+        "An agent loop with a step limit of 3 to make it predictable",
+        "Sub-agents for each step so they can run in parallel",
+      ],
+      answer: 1,
+      why: "When you can write the flowchart, code it. An agent with a step limit of 3 still pays for model-chosen control flow and is harder to test. Sub-agents add coordination cost to steps that depend on each other.",
+    },
+    {
+      q: "The refund tool timed out, the executor retried, and the customer was refunded twice. What is the right fix?",
+      options: [
+        "Tell the model in the system prompt never to call refund twice",
+        "Remove retries from the executor",
+        "Send an idempotency key derived from the run id and tool call id, and have the refunds API deduplicate on it",
+        "Increase the tool timeout so the first call always finishes",
+      ],
+      answer: 2,
+      why: "Timeouts mean you cannot know whether the write happened, so retries are needed and must be safe. A prompt instruction does not control your executor, and a longer timeout only makes the race rarer.",
+    },
+    {
+      q: "A tool returns 'Error 422' when the date is in the wrong format. Runs often retry the same call several times and then give up. What change helps most?",
+      options: [
+        "Return an error result saying the expected format with an example, flagged as an error",
+        "Raise the step limit so the model has more attempts",
+        "Hide errors from the model and return an empty result",
+        "Switch to a larger model",
+      ],
+      answer: 0,
+      why: "The model can only correct what it can see. MCP's own guidance is to return execution errors to the model so it can self-correct. More steps buys more of the same blind retry, and an empty result makes it think the call succeeded.",
+    },
+    {
+      q: "An agent's step 1 sends 4,000 input tokens and each step adds 1,500. Roughly how many input tokens does a 10-step run send in total?",
+      options: ["About 17,500", "About 40,000", "About 107,500", "About 175,000"],
+      answer: 2,
+      why: "Each step resends everything before it: 10 * 4,000 + 1,500 * (0 + ... + 9) = 40,000 + 67,500 = 107,500. 17,500 is only the final step's input, the mistake of forgetting that context is resent every turn.",
+    },
+    {
+      q: "You connect a third-party MCP server whose delete tool is annotated destructiveHint: false. What should your host do?",
+      options: [
+        "Trust the annotation and allow the tool without approval",
+        "Refuse to connect, because annotations make MCP unsafe",
+        "Treat the annotation as an untrusted hint and apply your own policy, which requires approval for deletes",
+        "Ask the model whether the tool is destructive",
+      ],
+      answer: 2,
+      why: "The specification says clients must treat annotations as untrusted unless the server is trusted. Annotations can inform your policy, but the decision belongs to code you control, not to the server or the model.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) (Anthropic, 2024). The workflow and agent distinction, common workflow patterns and the case for starting simple.
+- [Model Context Protocol specification, 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28). Architecture, tools, resources, prompts, transports and authorisation; read the changelog alongside it.
+- [Writing effective tools for agents](https://www.anthropic.com/engineering/writing-tools-for-agents) (Anthropic, 2025). Tool granularity, namespacing, token-efficient results and error messages, with an evaluation loop for tools.
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) (Anthropic, 2025). Token costs of agents and sub-agents, when parallel sub-agents pay off, and production lessons on errors and deploys.
+- [LLM06:2025 Excessive Agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/), OWASP Top 10 for LLM Applications. Excessive functionality, permissions and autonomy, with mitigations.

@@ -69,7 +69,7 @@ In this order:
 
 Rules for code in build lessons:
 
-- Every fenced block has a language: `java`, `yaml`, `dockerfile`, `bash`, `xml`, `kotlin`, `groovy`, `properties`, `sql`, `json`, `hcl`. Output the reader should see goes in a `text` block.
+- Every fenced block has a language: `java`, `yaml`, `dockerfile`, `bash`, `xml`, `kotlin`, `groovy`, `properties`, `sql`, `json`, `hcl`, `promql`, `lua`, `toml`. Output the reader should see goes in a `text` block.
 - Code must be correct and complete enough to run when placed in the file the prose names. Name the file in the sentence before the block ("In `OrderController.java`:"). No pseudo-code, no `// ...` standing in for the part that matters.
 - Use current idioms: constructor injection, records for DTOs, `RestClient` over `RestTemplate`, `SecurityFilterChain` beans, `jakarta.*` imports, `apiVersion: apps/v1`, multi-stage Dockerfiles, pinned action versions. Do not teach deprecated APIs except to say what replaced them.
 - Keep blocks under 40 lines. Split a long file across two blocks with prose between them.

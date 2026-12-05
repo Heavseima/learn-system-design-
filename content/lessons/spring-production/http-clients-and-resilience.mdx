@@ -1,0 +1,548 @@
+export const reviewed = "2026-12";
+
+The order service now asks the pricing service for the current price of a SKU before it quotes a total. Pricing usually answers in 20 ms. If it ever takes 40 seconds instead, and nobody set a timeout, every Tomcat worker in the order service ends up waiting on it and the order service's own health checks fail.
+
+By the end, the order service calls a deliberately slow and flaky pricing stub through a `RestClient` with timeouts, domain exceptions, a jittered retry, a circuit breaker and a bulkhead, and you will have watched each one change the log and the response. Written against Spring Boot 4.2.0 (Spring Framework 7.1), Resilience4j 2.4.0 and Java 25.
+
+You start from the order service built in [REST controllers](/learn/spring-core/rest-controllers). The theory of deadlines, retry budgets and breaker states is in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers); this lesson is the Spring wiring.
+
+## Which HTTP client to use
+
+Spring has four ways to make an HTTP call, and as of Framework 7.1 one of them is on its way out.
+
+| Client | Style | Status in Spring Framework 7.1 | Use it for |
+| --- | --- | --- | --- |
+| `RestClient` | Synchronous, fluent | Current, actively developed | Most calls from a Spring MVC service |
+| `WebClient` | Reactive, returns `Mono` and `Flux` | Current, actively developed | WebFlux services and streaming |
+| HTTP interface clients | Declarative: an annotated Java interface | Current; Framework 7 adds client groups | Many endpoints of one API, generated for you on top of `RestClient` or `WebClient` |
+| `RestTemplate` | Synchronous, template methods | `@Deprecated(since = "7.1", forRemoval = true)` | Nothing new; migrate to `RestClient` |
+
+The Spring team announced the `RestTemplate` deprecation with Framework 7.0 and marked it in 7.1, with removal planned for 8.0. `RestClient` sits on the same request factories and message converters, so a migration is mostly mechanical.
+
+Build the client as a bean, so every caller shares one configured instance. In `PricingConfig.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.web.client.RestClient;
+
+@Configuration
+class PricingConfig {
+
+    @Bean
+    RestClient pricingRestClient(RestClient.Builder builder,
+                                 @Value("${pricing.base-url}") String baseUrl) {
+        return builder
+                .baseUrl(baseUrl)
+                .defaultStatusHandler(HttpStatusCode::is5xxServerError, (request, response) -> {
+                    throw new PricingException.ServerError(response.getStatusCode().value());
+                })
+                .build();
+    }
+}
+```
+
+Inject the `RestClient.Builder` rather than calling `RestClient.create()`. `spring-boot-starter-restclient` provides it as a prototype bean, so each injection point gets a fresh copy already set up with Boot's JSON converters, the HTTP client settings below, and a Micrometer observation for every call. `RestClient.create()` skips all of that.
+
+The builder picks the underlying library by what is on the classpath, in this order: Apache HttpClient 5, Jetty, Reactor Netty, the JDK's `java.net.http.HttpClient`, then `HttpURLConnection`. With only the starters in this lesson you get the JDK client.
+
+## Timeouts are not optional
+
+Spring Boot sets no connect or read timeout unless you configure one, so you get the library's default. For the JDK client that means a call to a dependency that never answers waits indefinitely, holding a request thread the whole time. The hands-on shows this with a thread dump.
+
+Boot 4 has global properties for every auto-configured client. In `application.properties`:
+
+```properties
+spring.http.clients.connect-timeout=500ms
+spring.http.clients.read-timeout=1s
+```
+
+The connect timeout bounds the TCP (and TLS) handshake: if pricing's host is gone, you learn in 500 ms. The read timeout bounds the wait for the response once connected, and fires when the dependency is alive but slow. Set it from the dependency's measured p99 plus headroom: a 1 s read timeout on a call whose p99 is 1.2 s turns a slow tail into errors.
+
+When one client needs different values, or you want to tune its connection pool, build its request factory yourself. This variant of the bean in `PricingConfig.java` assumes you have added `org.apache.httpcomponents.client5:httpclient5` (Boot manages the version):
+
+```java
+        var settings = HttpClientSettings.defaults()
+                .withTimeouts(Duration.ofMillis(500), Duration.ofSeconds(1));
+        var factory = ClientHttpRequestFactoryBuilder.httpComponents()
+                .withConnectionManagerCustomizer(pool -> pool
+                        .setMaxConnPerRoute(50)
+                        .setMaxConnTotal(100))
+                .build(settings);
+        return builder
+                .baseUrl(baseUrl)
+                .requestFactory(factory)
+```
+
+`HttpClientSettings` and `ClientHttpRequestFactoryBuilder` live in `org.springframework.boot.http.client`. The pool matters: Apache HttpClient 5's pooling connection manager defaults to 5 connections per route and 25 in total (the `DEFAULT_MAX_CONNECTIONS_PER_ROUTE` and `DEFAULT_MAX_TOTAL_CONNECTIONS` constants in 5.6). With 200 request threads calling one host, 195 of them queue for a connection, and that wait looks exactly like a slow dependency in your traces. The JDK client reuses idle keep-alive connections on its own and has no per-host limit to configure through Spring.
+
+<Callout kind="production">
+A timeout on the client is only half the contract. If pricing has no deadline of its own, it keeps computing a price your service stopped waiting for 2 seconds ago. Ask the teams you call what their server-side timeouts are, and tell the teams that call you yours.
+</Callout>
+
+## Turning responses into domain exceptions
+
+By default `retrieve()` throws `HttpClientErrorException` for 4xx and `HttpServerErrorException` for 5xx, which leaks HTTP into your domain. Status handlers convert them at the edge. The bean above registered one for every 5xx; the call below adds one for 404.
+
+The exceptions, in `PricingException.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ResponseStatus;
+
+public class PricingException extends RuntimeException {
+
+    PricingException(String message, Throwable cause) {
+        super(message, cause);
+    }
+
+    @ResponseStatus(HttpStatus.NOT_FOUND)
+    public static class UnknownSku extends PricingException {
+        public UnknownSku(String sku) {
+            super("No price for " + sku, null);
+        }
+    }
+
+    public static class ServerError extends PricingException {
+        public ServerError(int status) {
+            super("Pricing answered " + status, null);
+        }
+    }
+
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    public static class Unavailable extends PricingException {
+        public Unavailable(String sku, Throwable cause) {
+            super("Pricing unavailable for " + sku, cause);
+        }
+    }
+}
+```
+
+The split is about what the caller should do next, which is what decides whether a retry helps:
+
+| What happened | Exception the client sees | Retried | What the order service returns |
+| --- | --- | --- | --- |
+| Pricing answers 404 | `PricingException.UnknownSku` | No: asking again gives the same answer | 404 |
+| Pricing answers 503 | `PricingException.ServerError` | Yes, with backoff | The price, if a retry succeeds |
+| Connect or read timeout, connection refused | `ResourceAccessException` (Spring's wrapper for I/O errors) | Yes, with backoff | The price, if a retry succeeds |
+| Breaker open | `CallNotPermittedException` | No: that is the point of the breaker | Last known price, or 503 |
+| Retries exhausted, no cached price | `PricingException.Unavailable` | No | 503 |
+
+## Retry, circuit breaker and bulkhead with Resilience4j
+
+Resilience4j provides all three as annotations backed by Spring AOP. For Boot 4 the module is `resilience4j-spring-boot4`, and the aspects need Boot 4's AspectJ starter, which replaced `spring-boot-starter-aop`. Add both to `pom.xml`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-aspectj</artifactId>
+</dependency>
+<dependency>
+    <groupId>io.github.resilience4j</groupId>
+    <artifactId>resilience4j-spring-boot4</artifactId>
+    <version>2.4.0</version>
+</dependency>
+```
+
+Spring Boot does not manage the Resilience4j version, so pin it. The response type, in `Price.java`; `source` is null when it arrives from pricing and set by the client:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+
+public record Price(String sku, BigDecimal amount, String currency, String source) {
+
+    Price withSource(String newSource) {
+        return new Price(sku, amount, currency, newSource);
+    }
+}
+```
+
+The client, in `PricingClient.java`:
+
+```java
+package com.example.orders;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import io.github.resilience4j.bulkhead.annotation.Bulkhead;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+
+@Component
+public class PricingClient {
+
+    private static final Logger log = LoggerFactory.getLogger(PricingClient.class);
+
+    private final RestClient pricing;
+    private final Map<String, Price> lastKnown = new ConcurrentHashMap<>();
+
+    public PricingClient(RestClient pricingRestClient) {
+        this.pricing = pricingRestClient;
+    }
+
+    @Retry(name = "pricing", fallbackMethod = "lastKnownPrice")
+    @CircuitBreaker(name = "pricing")
+    @Bulkhead(name = "pricing")
+    public Price price(String sku) {
+        log.info("calling pricing for {}", sku);
+        Price price = pricing.get()
+                .uri("/prices/{sku}", sku)
+                .retrieve()
+                .onStatus(status -> status.value() == 404, (request, response) -> {
+                    throw new PricingException.UnknownSku(sku);
+                })
+                .body(Price.class);
+        Price live = price.withSource("live");
+        lastKnown.put(sku, live);
+        return live;
+    }
+```
+
+The rest of the same class is the fallback:
+
+```java
+    private Price lastKnownPrice(String sku, Throwable cause) {
+        if (cause instanceof PricingException.UnknownSku unknown) {
+            throw unknown;
+        }
+        log.warn("pricing failed for {}: {}", sku, cause.toString());
+        Price cached = lastKnown.get(sku);
+        if (cached == null) {
+            throw new PricingException.Unavailable(sku, cause);
+        }
+        return cached.withSource("cached");
+    }
+}
+```
+
+The annotations do not stack in the order you write them. Resilience4j's default aspect order is `Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( method ) ) ) ) )`: the retry is outermost, so every attempt passes through the breaker and is counted by it, and the bulkhead innermost caps concurrent calls into pricing at 20. The fallback sits on `@Retry` on purpose. A fallback on `@CircuitBreaker` would turn every failure into a cached price before the retry saw it, and nothing would ever be retried.
+
+The policy lives in configuration, keyed by the instance name `pricing`. Add to `application.properties`:
+
+```properties
+pricing.base-url=http://localhost:8081
+
+resilience4j.retry.instances.pricing.max-attempts=3
+resilience4j.retry.instances.pricing.wait-duration=200ms
+resilience4j.retry.instances.pricing.enable-exponential-backoff=true
+resilience4j.retry.instances.pricing.exponential-backoff-multiplier=2
+resilience4j.retry.instances.pricing.enable-randomized-wait=true
+resilience4j.retry.instances.pricing.randomized-wait-factor=0.5
+resilience4j.retry.instances.pricing.retry-exceptions=org.springframework.web.client.ResourceAccessException,com.example.orders.PricingException$ServerError
+
+resilience4j.circuitbreaker.instances.pricing.sliding-window-size=10
+resilience4j.circuitbreaker.instances.pricing.minimum-number-of-calls=5
+resilience4j.circuitbreaker.instances.pricing.failure-rate-threshold=50
+resilience4j.circuitbreaker.instances.pricing.wait-duration-in-open-state=10s
+resilience4j.circuitbreaker.instances.pricing.permitted-number-of-calls-in-half-open-state=2
+resilience4j.circuitbreaker.instances.pricing.ignore-exceptions=com.example.orders.PricingException$UnknownSku
+
+resilience4j.bulkhead.instances.pricing.max-concurrent-calls=20
+resilience4j.bulkhead.instances.pricing.max-wait-duration=0
+```
+
+`max-attempts=3` means one call and two retries. The waits start at 200 ms and double, and the randomized factor spreads each wait by plus or minus half, so instances that failed together do not retry together. `retry-exceptions` is an allow-list: anything not on it, including `CallNotPermittedException` from an open breaker, is not retried. `ignore-exceptions` on the breaker keeps a stream of unknown SKUs from opening it, because a 404 says nothing about pricing's health. Once five calls in the last ten have been recorded and half failed, the breaker opens, rejects calls for 10 s, then lets two trial calls through.
+
+Retry only idempotent calls. A GET for a price is safe to repeat. A POST that charges a card is not, unless the server deduplicates on an idempotency key ([delivery and idempotency](/learn/distributed/delivery-and-idempotency)).
+
+<ArchDiagram
+  title="One price lookup through the resilience layers"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "quotes", label: "QuoteController", kind: "service", col: 2, row: 2 },
+    { id: "retry", label: "Retry", kind: "gateway", col: 3, row: 2, note: "3 attempts, jittered" },
+    { id: "breaker", label: "Circuit breaker", kind: "gateway", col: 4, row: 2, note: "opens at 50%" },
+    { id: "bulkhead", label: "Bulkhead", kind: "gateway", col: 5, row: 2, note: "20 concurrent" },
+    { id: "http", label: "RestClient", kind: "service", col: 5, row: 3, note: "read 1s, connect 500ms" },
+    { id: "pricing", label: "Pricing service", kind: "external", col: 5, row: 4 },
+    { id: "fallback", label: "Fallback", kind: "worker", col: 3, row: 3, note: "last known price" },
+  ]}
+  edges={[
+    { from: "client", to: "quotes", label: "GET", both: true },
+    { from: "quotes", to: "retry", label: "price()", both: true },
+    { from: "retry", to: "breaker", label: "attempt", both: true },
+    { from: "breaker", to: "bulkhead", label: "permit", both: true },
+    { from: "bulkhead", to: "http", label: "call", both: true },
+    { from: "http", to: "pricing", label: "HTTP", both: true },
+    { from: "retry", to: "fallback", label: "on failure", both: true },
+  ]}
+  steps={[
+    { title: "Success", text: "The breaker is closed and the bulkhead has room, so one HTTP call returns the price. The client caches it as the last known price.", path: ["client", "quotes", "retry", "breaker", "bulkhead", "http", "pricing", "http", "bulkhead", "breaker", "retry", "quotes", "client"] },
+    { title: "Transient failure", text: "Pricing answers 503. The status handler raises ServerError, the breaker records a failure, and the retry waits about 200 ms and tries again. The second attempt succeeds and the caller never knows.", path: ["client", "quotes", "retry", "breaker", "bulkhead", "http", "pricing", "http", "bulkhead", "breaker", "retry", "breaker", "bulkhead", "http", "pricing", "http", "bulkhead", "breaker", "retry", "quotes", "client"] },
+    { title: "Breaker open", text: "Half of recent calls failed, so the breaker rejects the attempt at once with CallNotPermittedException. That is not retried; the fallback returns the cached price marked as cached, or a 503, in milliseconds.", path: ["client", "quotes", "retry", "breaker", "retry", "fallback", "retry", "quotes", "client"] },
+  ]}
+  caption="The retry wraps the breaker, so the breaker counts every attempt and an open breaker short-circuits the retries too."
+/>
+
+There is no `@TimeLimiter` here. Resilience4j's time limiter works on asynchronous return types such as `CompletableFuture`: it can stop waiting, not stop your thread. In blocking code the HTTP read timeout is your time limiter.
+
+<Callout kind="decision">
+Spring Framework 7 ships its own `@Retryable` (with `maxRetries`, `delay`, `jitter`, `multiplier`, `maxDelay`) and `@ConcurrencyLimit` in `org.springframework.resilience.annotation`, switched on with `@EnableResilientMethods`, plus a programmatic `RetryTemplate` in `org.springframework.core.retry`. There is no circuit breaker in the framework. If retry and a concurrency cap are all you need, use those and skip the dependency; once you need a breaker, use Resilience4j for all three so they share one configuration and one set of metrics.
+</Callout>
+
+## Fallbacks, deadlines and trace context
+
+A fallback must degrade honestly. Returning the last price this instance saw, labelled `"priceSource":"cached"`, lets the caller decide whether a slightly old price is acceptable for a quote; it would not be for a payment. Returning a price of zero, or a made-up default, turns an outage into a data bug. When there is nothing honest to return, the fallback throws `Unavailable` and the client gets a 503.
+
+Timeouts compose into a deadline. With a 1 s read timeout and three attempts, the worst case is three seconds of waiting plus two backoff waits, about 3.6 s before jitter; the run behind this lesson measured 3.7 s with all three attempts timing out. If your caller gives up after 2 s, the third attempt is wasted work. Fit timeout times attempts inside your caller's budget, and pass the remainder downstream only if both sides agree on a header for it: HTTP has no standard deadline header.
+
+Trace context comes for free if you build from Boot's `RestClient.Builder`. Each call records an `http.client.requests` observation, and with a Micrometer Tracing bridge on the classpath the same observation writes the W3C `traceparent` header, so pricing's spans join the order service's trace. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) sets that up.
+
+## Hands-on
+
+You need JDK 25 and `curl`, and the order service from [REST controllers](/learn/spring-core/rest-controllers). Run each server in its own terminal.
+
+1. In the order service, add the two dependencies above to `pom.xml`, and `spring-boot-starter-restclient` if the project does not have it. Create `PricingConfig.java` (the first version), `PricingException.java`, `Price.java` and `PricingClient.java` (both blocks) from the sections above, and add the Resilience4j properties block to `application.properties`. Do not add the timeout properties yet.
+
+2. Add an endpoint that uses the client, in `QuoteController.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class QuoteController {
+
+    record Quote(String sku, int quantity, BigDecimal unitPrice, BigDecimal total, String priceSource) {}
+
+    private final PricingClient pricing;
+
+    QuoteController(PricingClient pricing) {
+        this.pricing = pricing;
+    }
+
+    @GetMapping("/quotes/{sku}")
+    Quote quote(@PathVariable String sku, @RequestParam(defaultValue = "1") int quantity) {
+        Price price = pricing.price(sku);
+        BigDecimal total = price.amount().multiply(BigDecimal.valueOf(quantity));
+        return new Quote(sku, quantity, price.amount(), total, price.source());
+    }
+}
+```
+
+3. Generate the pricing stub, a second Spring Boot app, next to the order service:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=pricing -d name=pricing -d packageName=com.example.pricing -d dependencies=web -o pricing.zip
+unzip pricing.zip -d pricing
+cd pricing
+```
+
+4. Add the stub's only class, in `src/main/java/com/example/pricing/PriceController.java`. It sleeps for `pricing.delay-ms` and fails every Nth call with a 503 if `pricing.fail-every` is set:
+
+```java
+package com.example.pricing;
+
+import java.math.BigDecimal;
+import java.util.concurrent.atomic.AtomicLong;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class PriceController {
+
+    private static final Logger log = LoggerFactory.getLogger(PriceController.class);
+
+    record Price(String sku, BigDecimal amount, String currency) {}
+
+    private final AtomicLong calls = new AtomicLong();
+    private final long delayMs;
+    private final int failEvery;
+
+    PriceController(@Value("${pricing.delay-ms:0}") long delayMs,
+                    @Value("${pricing.fail-every:0}") int failEvery) {
+        this.delayMs = delayMs;
+        this.failEvery = failEvery;
+    }
+
+    @GetMapping("/prices/{sku}")
+    ResponseEntity<Price> price(@PathVariable String sku) throws InterruptedException {
+        long call = calls.incrementAndGet();
+        log.info("call {} for {}, sleeping {} ms", call, sku, delayMs);
+        Thread.sleep(delayMs);
+        if (failEvery > 0 && call % failEvery == 0) {
+            return ResponseEntity.status(503).build();
+        }
+        return ResponseEntity.ok(new Price(sku, new BigDecimal("12.50"), "EUR"));
+    }
+}
+```
+
+5. Reproduce the hang. Start the stub so it takes ten minutes to answer, start the order service with `./mvnw spring-boot:run` in its own directory, then ask for a quote with a 5 s limit on `curl` and take a thread dump of the order service:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="--server.port=8081 --pricing.delay-ms=600000"
+curl -sS -m 5 localhost:8080/quotes/BOOK-1
+jcmd com.example.orders.OrdersApplication Thread.print
+```
+
+`curl` gives up; the order service does not. Its request thread is parked inside the JDK client, and will be for ten minutes (abbreviated; the `java.base` version is from the machine this was run on):
+
+```text
+curl: (28) Operation timed out after 5002 milliseconds with 0 bytes received
+
+"http-nio-8080-exec-1" #84 ... waiting on condition
+   java.lang.Thread.State: WAITING (parking)
+	at java.util.concurrent.CompletableFuture.get(java.base@26.0.2/CompletableFuture.java:2093)
+	at org.springframework.http.client.JdkClientHttpRequest.executeInternal(JdkClientHttpRequest.java:126)
+	at org.springframework.web.client.DefaultRestClient$DefaultRequestBodyUriSpec.exchangeInternal(DefaultRestClient.java:575)
+```
+
+The retry and the breaker did nothing: they react to exceptions, and a call that never returns never throws. Every further request parks another thread, until all 200 are gone.
+
+6. Stop both servers. Add the two `spring.http.clients` timeout properties to the order service's `application.properties` and start it again. Start the stub so every second call fails, and ask twice:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="--server.port=8081 --pricing.fail-every=2"
+curl -sS -w "\n%{http_code} %{time_total}s\n" "localhost:8080/quotes/BOOK-1?quantity=2"
+curl -sS -w "\n%{http_code} %{time_total}s\n" "localhost:8080/quotes/BOOK-1?quantity=2"
+```
+
+```text
+{"sku":"BOOK-1","quantity":2,"unitPrice":12.50,"total":25.00,"priceSource":"live"}
+200 0.823073s
+{"sku":"BOOK-1","quantity":2,"unitPrice":12.50,"total":25.00,"priceSource":"live"}
+200 0.330708s
+```
+
+Both succeed. The stub log shows three calls for two quotes: call 2 got the 503, and the order service's log shows `calling pricing for BOOK-1` twice on the same thread, 100 to 300 ms apart, depending on the jitter.
+
+7. Stop the stub and restart it slow, then ask for the same SKU twice and a SKU never priced before:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="--server.port=8081 --pricing.delay-ms=3000"
+curl -sS -w "\n%{http_code} %{time_total}s\n" "localhost:8080/quotes/BOOK-1?quantity=2"
+curl -sS -w "\n%{http_code} %{time_total}s\n" "localhost:8080/quotes/BOOK-1?quantity=2"
+curl -sS -w "\n%{http_code} %{time_total}s\n" localhost:8080/quotes/MUG-3
+```
+
+```text
+{"sku":"BOOK-1","quantity":2,"unitPrice":12.50,"total":25.00,"priceSource":"cached"}
+200 2.479327s
+{"sku":"BOOK-1","quantity":2,"unitPrice":12.50,"total":25.00,"priceSource":"cached"}
+200 0.003459s
+{"timestamp":"2026-12-05T17:50:51.320Z","status":503,"error":"Service Unavailable","path":"/quotes/MUG-3"}
+503 0.014447s
+```
+
+The first quote took 2.5 to 3 s across runs: two attempts that each hit the 1 s read timeout, plus a jittered wait. Those were the breaker's fourth and fifth failures in six calls, so it opened, and the third attempt was rejected without a network call. The order service log (timestamps trimmed):
+
+```text
+INFO  PricingClient : calling pricing for BOOK-1
+INFO  PricingClient : calling pricing for BOOK-1
+WARN  PricingClient : pricing failed for BOOK-1: io.github.resilience4j.circuitbreaker.CallNotPermittedException: CircuitBreaker 'pricing' is OPEN and does not permit further calls
+WARN  PricingClient : pricing failed for BOOK-1: io.github.resilience4j.circuitbreaker.CallNotPermittedException: CircuitBreaker 'pricing' is OPEN and does not permit further calls
+WARN  PricingClient : pricing failed for MUG-3: io.github.resilience4j.circuitbreaker.CallNotPermittedException: CircuitBreaker 'pricing' is OPEN and does not permit further calls
+```
+
+8. Restart the stub with no arguments, wait 10 s, and ask again. The breaker lets two trial calls through, they succeed, it closes, and `priceSource` is `live` again.
+
+## Common mistakes
+
+**No timeout at all.** Symptom: during a dependency incident, every endpoint slows down, the thread dump shows hundreds of threads parked in `JdkClientHttpRequest.executeInternal`, and retries and breakers never fire. Fix: set `spring.http.clients.connect-timeout` and `read-timeout`, or per-client settings, on every client.
+
+**Retrying everything.** Symptom: a `POST` that creates a payment runs twice after a read timeout, because the first attempt succeeded on the server and only the response was lost. Fix: list retryable exceptions explicitly, retry only idempotent operations, and send an idempotency key on writes.
+
+**Fallback on the wrong annotation.** Symptom: the stub's log shows one call per quote during a flaky period, and the order service returns cached prices even though a retry would have succeeded. Fix: put `fallbackMethod` on `@Retry`, the outermost aspect.
+
+**Annotations that do nothing.** Symptom: one `calling pricing` line per quote, and a 503 from pricing reaches your client as a 500 instead of being retried. The method is called from another method in the same class, so the call skips the Spring proxy, or `spring-boot-starter-aspectj` is missing. Fix: call through an injected bean and check the starter is on the classpath.
+
+**Retry storms.** Symptom: three layers each retry three times, and one failing call at the bottom becomes 27 calls. Fix: retry at one layer, usually the one closest to the user, and use jitter.
+
+<Callout kind="failure">
+A breaker shared by unrelated calls opens for all of them. If pricing serves both prices and currency rates and only rates are failing, one `pricing` breaker stops price lookups too. Give each dependency operation with its own failure profile its own instance name.
+</Callout>
+
+## Checklist
+
+- [ ] Every outbound client has a connect and a read timeout, set from the dependency's measured latency.
+- [ ] Per-attempt timeout times attempts, plus backoff, fits inside the caller's deadline.
+- [ ] Retries cover only idempotent calls and only exceptions listed as transient, with exponential backoff and jitter.
+- [ ] Clients are built from the injected `RestClient.Builder`, never `RestClient.create()` or a new `RestTemplate`.
+- [ ] 4xx and 5xx responses are mapped to domain exceptions at the client, and 4xx never counts against the breaker.
+- [ ] Each fallback returns something honestly labelled or fails with a clear 503; none invents data.
+- [ ] Connection pool size per host is at least the bulkhead's concurrency limit.
+- [ ] Breaker state and retry counts are visible in metrics and alerts.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Pricing stops answering but keeps its TCP connections open. The order service has @Retry and @CircuitBreaker on the client method but no timeouts. What do you see?",
+      options: [
+        "Three attempts, then the fallback",
+        "The breaker opens after five calls",
+        "Request threads pile up waiting, and neither the retry nor the breaker ever acts",
+        "Spring's default 30 s read timeout fires and the retry starts",
+      ],
+      answer: 2,
+      why: "Retry and breaker react to exceptions or recorded results. A call that never returns produces neither, so threads wait until the pool is gone. Boot sets no default read timeout.",
+    },
+    {
+      q: "A colleague moves fallbackMethod from @Retry to @CircuitBreaker. Pricing fails one call in two. What changes?",
+      options: [
+        "Nothing; Resilience4j applies the fallback once at the outermost layer",
+        "Failed calls go straight to the cached price and are no longer retried",
+        "The breaker stops counting failures",
+        "Retries now happen inside the breaker, so it opens sooner",
+      ],
+      answer: 1,
+      why: "The breaker aspect sits inside the retry. Its fallback turns the exception into a return value, so the retry sees a success and never tries again. The breaker still records the failure.",
+    },
+    {
+      q: "Read timeout 1 s, max-attempts 3, backoff 200 ms doubling. The caller of the order service gives up after 2 s. What is the problem?",
+      options: [
+        "The worst case for one quote is over 3 s, so the last attempt runs after the caller has gone",
+        "The backoff is too short to let pricing recover",
+        "Three attempts trip the breaker on every slow call",
+      ],
+      answer: 0,
+      why: "Three 1 s waits plus 200 ms and 400 ms of backoff is about 3.6 s before jitter. Fit timeout times attempts inside the caller's budget, for example two attempts at 600 ms.",
+    },
+    {
+      q: "Under load, traces show pricing calls spending 900 ms before the request is even sent, while pricing's own latency is 20 ms. The client uses Apache HttpClient with default settings and 200 request threads. Most likely cause?",
+      options: [
+        "DNS resolution on every call",
+        "Threads are waiting for one of the pool's 5 connections per route",
+        "The bulkhead is rejecting calls",
+        "TLS handshakes on every call",
+      ],
+      answer: 1,
+      why: "Apache HttpClient 5 defaults to 5 connections per route. The other threads queue for a connection, which looks like client-side latency. Raise the per-route limit to at least your concurrency limit.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [REST clients](https://docs.spring.io/spring-framework/reference/integration/rest-clients.html), Spring Framework reference. `RestClient`, `WebClient`, HTTP interface clients and the `RestTemplate` migration notes.
+- [Calling REST services](https://docs.spring.io/spring-boot/reference/io/rest-client.html), Spring Boot reference. The `spring.http.clients` properties, client detection order and HTTP service client groups.
+- [Resilience](https://docs.spring.io/spring-framework/reference/core/resilience.html), Spring Framework reference. `@Retryable`, `@ConcurrencyLimit` and `RetryTemplate` in Framework 7.
+- [The state of HTTP clients in Spring](https://spring.io/blog/2025/09/30/the-state-of-http-clients-in-spring), Spring blog. Why `RestTemplate` is being deprecated and the timeline to its removal.
+- [Getting started with Resilience4j and Spring Boot](https://resilience4j.readme.io/docs/getting-started-3), Resilience4j documentation. Annotations, aspect order, fallback rules and configuration properties.

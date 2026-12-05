@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Your contract-review feature sends every uploaded contract to a hosted model API. A new customer, a bank, signs on the condition that documents never leave your cloud account. At the same time finance notices that the feature's token bill has grown every month for a year, with traffic that is flat across the working day. Someone proposes running an open-weights model on your own GPUs.
 
-That can be the right call, and it can also turn a line item into a team. A GPU inference fleet behaves unlike your other services: memory, not CPU, sets its capacity; it slows down under load before it fails; and a new replica can take minutes to become useful.
+That can be the right call, and it can also turn a line item into a team. A GPU inference fleet behaves unlike your other services: memory, not CPU, sets its capacity, and a new replica can take minutes to become useful.
 
 This lesson gives you the sizing arithmetic, the levers that actually move throughput, and how to admit, scale and roll out a self-hosted model.
 
@@ -30,10 +30,10 @@ At 40% average utilisation: 4 / (3,000 * 3,600 * 0.40) * 1e6 = $0.93 per million
 At 70% average utilisation: 4 / (3,000 * 3,600 * 0.70) * 1e6 = $0.53 per million
 ```
 
-Against an assumed API price of $1.00 per million tokens for a comparable model, the GPUs win only when they stay busy. Then add the costs the formula hides: at least two nodes for redundancy even at night (2 x $4 x 720 hours = $5,760 a month under these assumptions), engineers to run them, evaluation work for every model upgrade, and capacity bought for peak. Utilisation is the variable that decides the answer, and it is the one teams most often guess.
+Against an assumed API price of $1.00 per million tokens for a comparable model, the GPUs win only when they stay busy. Then add the costs the formula hides: at least two nodes for redundancy even at night (2 x $4 x 720 hours = $5,760 a month under these assumptions), engineers to run them, evals for every model upgrade, and capacity bought for peak.
 
 <Callout kind="decision">
-If cost is the only reason, measure tokens per second for your own prompts on one rented node before committing, and plug your real traffic curve into the utilisation term. If data residency is the reason, check first whether a provider deployment inside your account meets it; that is usually cheaper than owning a fleet.
+If cost is the only reason, measure tokens per second for your own prompts on one rented node, and plug your real traffic curve into the utilisation term. If data residency is the reason, first check whether a provider deployment inside your account meets it.
 </Callout>
 
 ## Memory sets your capacity
@@ -179,9 +179,9 @@ Test a cold start end to end before launch: delete a replica under load and time
 
 ## Many models, adapters and new versions
 
-**Several full models** each need their own weights and KV memory, so a fleet of five models is five fleets. Consolidate rarely used ones, or send their traffic to an API.
+**Several full models** each need their own weights and KV memory, so five models are five fleets. Consolidate rarely used ones, or send their traffic to an API.
 
-**LoRA adapters** are the cheap form of many models: small low-rank weight deltas on top of one shared base model. vLLM serves them with `--enable-lora` and `--lora-modules`, and a request picks an adapter by naming it in the `model` field. Requests for different adapters can share a batch. Each loaded adapter costs memory, `--max-lora-rank` should match your largest adapter, and adapters only work with the exact base model they were trained on.
+**LoRA adapters** are the cheap form of many models: small low-rank weight deltas on one shared base model. vLLM serves them with `--enable-lora` and `--lora-modules`, a request picks an adapter by naming it in the `model` field, and requests for different adapters can share a batch. Each loaded adapter costs memory, and adapters only work with the exact base model they were trained on.
 
 **Rolling out a new model version** is a deploy with a quality dimension that error rates will not show.
 
@@ -231,12 +231,12 @@ The mechanics match [progressive delivery](/learn/reliability/safe-deploys); the
     {
       q: "Your inference fleet's queue time climbs to 20 seconds during a launch, but the autoscaler adds nothing. Its target is 70% CPU, and CPU reads 18%. What do you change?",
       options: [
-        "Lower the CPU target to 15%",
         "Scale on waiting requests or in-flight tokens per replica",
+        "Lower the CPU target to 15%",
         "Scale on GPU utilisation at 50%",
         "Increase max_num_seqs so each replica takes more requests",
       ],
-      answer: 1,
+      answer: 0,
       why: "The servers are GPU-bound, so CPU does not track load. GPU utilisation reads high well before headroom runs out, so it scales too early or flaps. Raising max_num_seqs trades the queue for preemption.",
     },
     {
@@ -254,11 +254,11 @@ The mechanics match [progressive delivery](/learn/reliability/safe-deploys); the
       q: "Interactive chat traffic needs a p95 time to first token under 2 seconds. Someone proposes scale to zero overnight to save GPU cost. Loading weights takes 140 seconds on a new node. What is the sound decision?",
       options: [
         "Scale to zero; the first user each morning waits a little",
-        "Keep a warm minimum for the interactive pool and scale batch pools to zero",
         "Scale to zero but set a 3-minute client timeout",
         "Move interactive traffic to CPU at night",
+        "Keep a warm minimum for the interactive pool and scale batch pools to zero",
       ],
-      answer: 1,
+      answer: 3,
       why: "Every request that arrives while capacity is zero waits minutes, far beyond the 2-second target. Batch work can tolerate that wait, so it can scale to zero.",
     },
     {

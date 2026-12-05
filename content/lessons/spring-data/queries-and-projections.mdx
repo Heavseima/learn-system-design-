@@ -1,0 +1,647 @@
+export const reviewed = "2026-12";
+
+The support team wants a screen that lists one customer's orders by status, newest first, twenty at a time, and it has to stay fast for the customers with a hundred thousand orders. The order service's `GET /orders` will not do. On Postgres it loads full entities, issues one extra query per order for its line items plus a `count(*)` on every call, and sorts by nothing at all, so the same order can appear on two pages.
+
+By the end you will have `GET /orders?customerId=c-2&status=PAID` running against a million rows in Postgres: a record projection that selects five columns, keyset pagination with an opaque cursor, the SQL Hibernate sends in your log, and an `EXPLAIN` that shows why it stays at a fraction of a millisecond on page 1,000. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), PostgreSQL 19.0 with the pgjdbc 42.7 driver, and Java 25.
+
+The lesson starts from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). The hands-on opens with the minimum JPA setup it needs (the `Order` entity, line items, the Postgres datasource); [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories) explains that setup properly.
+
+## Choosing the query tool: climb only as far as you need
+
+Spring Data gives you five ways to ask the database a question, and each step up the ladder trades convenience for control. Start at the bottom and climb when the query outgrows the rung.
+
+| Tool | Good for | What it costs | Climb when |
+| --- | --- | --- | --- |
+| Derived query method | One entity, two or three fixed conditions, a sort | Names get long; no joins worth the name | The method name stops being readable |
+| `@Query` with JPQL | Joins, projections, tuple comparisons, fixed shape | A string the compiler cannot check, though startup does | The filters are optional or user-chosen |
+| Native `@Query` | One Postgres feature JPQL lacks (`jsonb`, window functions) | Ties the repository to one database; returns entities or raw rows | You need the database's full dialect |
+| `PredicateSpecification` or the Criteria API | Search screens where any filter may be absent | Verbose, harder to read than the SQL it makes | Never for reports; use it for dynamic filters only |
+| `JdbcClient` (or jOOQ) | Reports, aggregates, bulk reads that never become entities | No persistence context, no dirty checking, you map rows | You are not loading something you will change |
+
+Derived methods are parsed once, at startup. Spring Data splits the name at `By`, resolves each property against the entity, and builds a JPQL query, so a typo fails the boot instead of the first request: `findFirstByCustomerOrderByCreatedAtDesc` stops the application with `No property 'customer' found for type 'Order'`.
+
+Open the repository with the imports for every method this lesson adds, and the derived query for a customer's latest order. In `OrderRepository.java`, which replaces the exemplar's interface:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+import org.springframework.data.domain.Limit;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Slice;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.transaction.annotation.Transactional;
+
+public interface OrderRepository extends JpaRepository<Order, Long>, JpaSpecificationExecutor<Order> {
+
+    Optional<Order> findFirstByCustomerIdOrderByCreatedAtDesc(String customerId);
+```
+
+For an admin search where customer, status and date are each optional, writing one `@Query` per combination does not scale. `PredicateSpecification`, introduced in Spring Data JPA 4.0, composes Criteria API predicates and adds only the ones you pass. In `OrderSpecifications.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+
+import org.springframework.data.jpa.domain.PredicateSpecification;
+
+final class OrderSpecifications {
+
+    private OrderSpecifications() {}
+
+    static PredicateSpecification<Order> matching(String customerId, Order.Status status,
+                                                  Instant placedAfter) {
+        PredicateSpecification<Order> spec = PredicateSpecification.unrestricted();
+        if (customerId != null) {
+            spec = spec.and((from, cb) -> cb.equal(from.get("customerId"), customerId));
+        }
+        if (status != null) {
+            spec = spec.and((from, cb) -> cb.equal(from.get("status"), status));
+        }
+        if (placedAfter != null) {
+            spec = spec.and((from, cb) -> cb.greaterThan(from.get("createdAt"), placedAfter));
+        }
+        return spec;
+    }
+}
+```
+
+`orders.findAll(Specification.where(matching("c-2", null, since)), pageable)` then logs `where o1_0.customer_id=? and o1_0.created_at>?` with no trace of the absent status filter.
+
+Reports are the top rung. A daily revenue figure is not an `Order`, will never be modified, and gains nothing from a persistence context, so step outside JPA. Spring Boot auto-configures a `JdbcClient` whenever a `DataSource` exists. In `OrderReports.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.List;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class OrderReports {
+
+    public record DailyRevenue(LocalDate day, long orders, BigDecimal revenue) {}
+
+    private final JdbcClient jdbc;
+
+    public OrderReports(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public List<DailyRevenue> dailyRevenue(String customerId, int days) {
+        return jdbc.sql("""
+                select (created_at at time zone 'UTC')::date as day,
+                       count(*) as orders, sum(total) as revenue
+                from orders
+                where customer_id = :customerId and status <> 'CANCELLED'
+                  and created_at >= now() - make_interval(days => :days)
+                group by 1
+                order by 1 desc""")
+                .param("customerId", customerId)
+                .param("days", days)
+                .query(DailyRevenue.class)
+                .list();
+    }
+}
+```
+
+`query(DailyRevenue.class)` maps columns to the record's components by name. Teams with many such queries use jOOQ instead, which generates Java types from the schema so a renamed column breaks the build.
+
+## Projections: select what the screen shows
+
+A list endpoint that loads entities pays three times. Every row becomes a managed object, and Hibernate keeps a second copy of its state (the snapshot it compares against at flush to find changes) until the transaction ends. Every column is read, including the ones the screen ignores. And every association is a query waiting to happen: the exemplar's list endpoint, mapped to JSON outside the query, logs one `select ... from line_items where order_id=?` per order on the page. [Relationships and fetching](/learn/spring-data/relationships-and-fetching) covers that N+1 pattern in depth; for a read-only list, the cheaper fix is not to load entities at all.
+
+An interface projection declares getters for the columns you want. In `OrderView.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+
+public interface OrderView {
+    Long getId();
+    Order.Status getStatus();
+    Instant getCreatedAt();
+}
+```
+
+Add a derived method returning it to `OrderRepository.java`:
+
+```java
+    List<OrderView> findTop5ByCustomerIdOrderByCreatedAtDesc(String customerId);
+```
+
+Spring Data reads the getter names and narrows the select, so the log shows `select o1_0.id,o1_0.status,o1_0.created_at from orders o1_0 where o1_0.customer_id=? order by o1_0.created_at desc fetch first ? rows only`. Each result is a JDK proxy backed by a tuple.
+
+A record projection does the same with a plain immutable type, which you can return from a controller, cache or test without a proxy in sight. In `OrderSummary.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+
+public record OrderSummary(long id, String customerId, Order.Status status,
+                           BigDecimal total, Instant createdAt) {}
+```
+
+For a derived query Spring Data reads the record's canonical constructor and generates the `select new ...` for you; in a hand-written `@Query` you write the constructor expression yourself, as the keyset section does.
+
+| Result type | Columns read | Managed, snapshot kept | Lazy loads possible | Use for |
+| --- | --- | --- | --- | --- |
+| Entity | All mapped columns | Yes | Yes | Loading something you will change |
+| Interface projection | Getters only | No | Only with nested projections | Quick read-only views |
+| Record (DTO) projection | Constructor arguments only | No | No | List endpoints, caches, reports |
+
+## Page, Slice and the count you pay for
+
+`Pageable` carries a page number, a size and a `Sort`. What you return decides how much SQL runs. Add both shapes to `OrderRepository.java`:
+
+```java
+    Page<OrderSummary> findByCustomerId(String customerId, Pageable pageable);
+
+    Slice<OrderSummary> findSliceByCustomerId(String customerId, Pageable pageable);
+```
+
+Called with `PageRequest.of(2, 20, Sort.by(desc("createdAt"), desc("id")))`, the `Page` version logs two statements:
+
+```text
+select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.total,o1_0.created_at from orders o1_0 where o1_0.customer_id=? order by o1_0.created_at desc,o1_0.id desc offset ? rows fetch first ? rows only
+select count(o1_0.id) from orders o1_0 where o1_0.customer_id=?
+```
+
+The count exists so `Page` can report `totalElements` and `totalPages`. For a customer with 100,000 orders it visits 100,000 index entries on every request, usually to draw a "page 1 of 5,000" nobody clicks. `Slice` runs only the first statement, asking for one row more than the page size; if that row comes back, `hasNext()` is true. Return `Slice` unless the client truly shows a total.
+
+Look at the sort, too. The exemplar's list logs `select ... from orders o1_0 offset ? rows fetch first ? rows only`, with no `order by`. Postgres then returns rows in whatever order the chosen plan produces, which can change between two requests, so pages can skip or repeat rows. And sorting by `createdAt` alone is not enough when two orders share a timestamp. Always end the sort with a unique column: `created_at desc, id desc`.
+
+## Keyset pagination with a compound cursor
+
+`offset 20000` does not jump anywhere. Postgres must produce the first 20,020 rows in order and discard 20,000 of them, so page 1,000 costs a thousand times page 1. Rows inserted while a user pages also shift every later page by one, so they see duplicates. [Schema design and indexes](/learn/data/schema-and-indexes) explains the B-tree underneath; what matters here is that an index sorted the way you page lets the database start reading exactly where the last page ended.
+
+Keyset (or seek) pagination remembers the last row's sort key, `(created_at, id)`, and asks for rows strictly after it. Append the index that matches the filter and the sort to `schema.sql`:
+
+```sql
+create index if not exists orders_customer_status_created
+    on orders (customer_id, status, created_at desc, id desc);
+```
+
+<ArchDiagram
+  title="Offset and keyset over the same index"
+  nodes={[
+    { id: "svc", label: "OrderService", kind: "service", col: 1, row: 2 },
+    { id: "pg", label: "Postgres executor", kind: "database", col: 2, row: 2 },
+    { id: "idx", label: "Index (cust, status, time)", kind: "storage", col: 3, row: 1, note: "25,000 match" },
+    { id: "heap", label: "orders table", kind: "database", col: 3, row: 3, note: "1,000,000 rows" },
+    { id: "sort", label: "Sort and discard", kind: "worker", col: 2, row: 3, note: "20,021 rows" },
+  ]}
+  edges={[
+    { from: "svc", to: "pg", label: "SQL", both: true },
+    { from: "pg", to: "idx", label: "descend, scan", via: "v", both: true },
+    { from: "pg", to: "heap", label: "fetch rows", via: "v", both: true },
+    { from: "pg", to: "sort", label: "sort", both: true },
+  ]}
+  steps={[
+    { title: "Keyset, any page", text: "The row comparison is an index condition. Postgres descends the B-tree to the cursor's position, reads 21 entries and fetches 21 rows: 11 buffers and 0.09 ms in the hands-on, on page 1 or page 1,000.", path: ["svc", "pg", "idx", "pg", "heap", "pg", "svc"] },
+    { title: "Offset, first page", text: "With offset 0 the same index scan stops after 21 entries. Offset is fine near the start, which is why it survives code review.", path: ["svc", "pg", "idx", "pg", "heap", "pg", "svc"] },
+    { title: "Offset, page 1,000", text: "To skip 20,000 rows the planner reads all 25,000 matching entries, fetches 25,000 rows, sorts them and throws most away: 8,131 buffers and 27 ms, growing with every page.", path: ["svc", "pg", "idx", "pg", "heap", "pg", "sort", "pg", "svc"] },
+  ]}
+  caption="Same index, same rows returned. Offset's cost grows with the page number; keyset's does not."
+/>
+
+Add the two keyset queries to `OrderRepository.java`:
+
+```java
+    @Query("""
+            select new com.example.orders.OrderSummary(o.id, o.customerId, o.status, o.total, o.createdAt)
+            from Order o
+            where o.customerId = :customerId and o.status = :status
+            order by o.createdAt desc, o.id desc""")
+    List<OrderSummary> firstPage(String customerId, Order.Status status, Limit limit);
+
+    @Query("""
+            select new com.example.orders.OrderSummary(o.id, o.customerId, o.status, o.total, o.createdAt)
+            from Order o
+            where o.customerId = :customerId and o.status = :status
+              and (o.createdAt, o.id) < (:createdAt, :id)
+            order by o.createdAt desc, o.id desc""")
+    List<OrderSummary> pageAfter(String customerId, Order.Status status,
+                                 Instant createdAt, long id, Limit limit);
+```
+
+`(o.createdAt, o.id) < (:createdAt, :id)` is a tuple comparison, which Hibernate's query language supports and translates to a SQL row comparison: older timestamp, or the same timestamp and a smaller id. Postgres treats that row comparison as a single index condition. `Limit` is a Spring Data parameter type that becomes `fetch first ? rows only`, so no count runs.
+
+The cursor travels to the client as an opaque token, so you can change its contents later without breaking anyone. In `OrderCursor.java`:
+
+```java
+package com.example.orders;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Base64;
+
+public record OrderCursor(Instant createdAt, long id) {
+
+    static OrderCursor after(OrderSummary last) {
+        return new OrderCursor(last.createdAt(), last.id());
+    }
+
+    String encode() {
+        String raw = createdAt + "|" + id;
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(raw.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static OrderCursor decode(String token) {
+        String raw = new String(Base64.getUrlDecoder().decode(token), StandardCharsets.UTF_8);
+        int bar = raw.indexOf('|');
+        return new OrderCursor(Instant.parse(raw.substring(0, bar)),
+                Long.parseLong(raw.substring(bar + 1)));
+    }
+}
+```
+
+The response envelope, in `OrderSlice.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+public record OrderSlice(List<OrderSummary> items, String next) {}
+```
+
+The service asks for one row more than the page, exactly as `Slice` does, and builds the next cursor from the last row it returns. Add this method to `OrderService.java`, before the closing brace, and add `import org.springframework.data.domain.Limit;`:
+
+```java
+    public OrderSlice search(String customerId, Order.Status status, String after, int size) {
+        Limit limit = Limit.of(size + 1);
+        List<OrderSummary> rows;
+        if (after == null) {
+            rows = orders.firstPage(customerId, status, limit);
+        } else {
+            OrderCursor cursor = OrderCursor.decode(after);
+            rows = orders.pageAfter(customerId, status, cursor.createdAt(), cursor.id(), limit);
+        }
+        if (rows.size() <= size) {
+            return new OrderSlice(rows, null);
+        }
+        List<OrderSummary> page = rows.subList(0, size);
+        return new OrderSlice(page, OrderCursor.after(page.getLast()).encode());
+    }
+```
+
+And the endpoint, in `OrderController.java`, before the closing brace. `params = "customerId"` routes `GET /orders?customerId=...` here and leaves plain `GET /orders` on the exemplar's `list`:
+
+```java
+    @GetMapping(params = "customerId")
+    public OrderSlice search(@RequestParam String customerId,
+                             @RequestParam Order.Status status,
+                             @RequestParam(required = false) String after,
+                             @RequestParam(defaultValue = "20") int size) {
+        return orders.search(customerId, status, after, Math.clamp(size, 1, 100));
+    }
+```
+
+What keyset gives up: no "jump to page 37", and the sort must match an index. Spring Data also ships keyset scrolling built in (`Window<T>` with `ScrollPosition.keyset()`); writing it by hand once shows you the SQL it relies on.
+
+## Bulk updates and the stale persistence context
+
+Cancelling 250,000 abandoned orders one entity at a time loads 250,000 objects to issue 250,000 updates. A JPQL update runs as a single statement. Close `OrderRepository.java` with it:
+
+```java
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update Order o set o.status = :to where o.status = :from and o.createdAt < :before")
+    int moveStatus(Order.Status from, Order.Status to, Instant before);
+}
+```
+
+The statement goes straight to the database and bypasses the persistence context. Any `Order` already loaded in the same transaction keeps its old state. Measured in this service: load an order, run the update without `clearAutomatically`, call `findById` again, and you get the same instance still saying `NEW` although the row says `CANCELLED`. With `clearAutomatically = true` the context is emptied after the update, so the next `findById` reads the row. `flushAutomatically = true` writes pending changes first, so the update sees them. Without a transaction the call fails with `InvalidDataAccessApiUsageException: No active transaction for update or delete query`. Bulk updates also skip entity callbacks and do not increment `@Version`.
+
+## Reading the SQL Hibernate sends, and the plan Postgres picks
+
+Never guess what a repository method does. Two log categories show every statement and every bound value:
+
+```properties
+logging.level.org.hibernate.SQL=debug
+logging.level.org.hibernate.orm.jdbc.bind=trace
+```
+
+Prefer these to `spring.jpa.show-sql=true`, which prints to standard output, bypasses your logging configuration and never shows the parameters. Then copy a statement into `psql` and prefix it with `EXPLAIN (ANALYZE, BUFFERS)`. `ANALYZE` runs the query and reports real row counts and times; `BUFFERS` reports the 8 KB pages touched, which is the number that grows with data while timings bounce around with the cache. On a busy database, run `EXPLAIN ANALYZE` for an `update` inside `begin` and `rollback`, because it executes the statement.
+
+<Callout kind="production">
+Read plans against production-sized data. On a table of 500 rows every query is a sequential scan finishing in 0.1 ms, and the plan you ship is not the plan you tested. Seed a million rows locally, as the hands-on does, or read plans on a staging copy.
+</Callout>
+
+## Hands-on
+
+You need JDK 25, Docker and the order service from the [REST controllers lesson](/learn/spring-core/rest-controllers). Allow 25 minutes.
+
+1. Start Postgres 19:
+
+```bash
+docker run -d --name orders-db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders -p 5432:5432 postgres:19
+```
+
+2. Starting point. Add JPA and the driver to `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-jpa</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.postgresql</groupId>
+    <artifactId>postgresql</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
+
+Replace `src/main/resources/application.properties` with this. Hibernate validates the mapping against the schema that `schema.sql` creates; [database migrations](/learn/spring-data/database-migrations) replaces `schema.sql` with Flyway:
+
+```properties
+spring.application.name=orders
+spring.datasource.url=jdbc:postgresql://localhost:5432/orders
+spring.datasource.username=orders
+spring.datasource.password=orders
+spring.sql.init.mode=always
+spring.jpa.hibernate.ddl-auto=validate
+spring.jpa.open-in-view=false
+logging.level.org.hibernate.SQL=debug
+```
+
+Create `src/main/resources/schema.sql`, then append the index from the keyset section:
+
+```sql
+create sequence if not exists orders_seq increment by 50;
+
+create table if not exists orders (
+    id          bigint primary key,
+    customer_id varchar(64)   not null,
+    status      varchar(16)   not null,
+    total       numeric(12,2) not null,
+    created_at  timestamptz   not null
+);
+
+create table if not exists line_items (
+    order_id   bigint        not null references orders (id),
+    sku        varchar(64)   not null,
+    quantity   int           not null,
+    unit_price numeric(12,2) not null
+);
+
+create index if not exists line_items_order_id on line_items (order_id);
+```
+
+3. Replace the exemplar's `Order` record with an entity in `Order.java`. The accessors keep the record's names, so `OrderResponse` and `CreateOrderRequest` compile unchanged. The total is stored, because a list should not sum line items per row. Line items are loaded eagerly only so the exemplar's controller works with open-in-view off; the relationships lesson shows better fetch plans:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+import jakarta.persistence.*;
+
+@Entity
+@Table(name = "orders")
+public class Order {
+
+    public enum Status { NEW, PAID, SHIPPED, CANCELLED }
+
+    @Embeddable
+    public record LineItem(String sku, int quantity, BigDecimal unitPrice) {}
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "orders_seq")
+    @SequenceGenerator(name = "orders_seq", allocationSize = 50)
+    private Long id;
+    private String customerId;
+    @Enumerated(EnumType.STRING)
+    private Status status;
+    private BigDecimal total;
+    private Instant createdAt;
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "line_items", joinColumns = @JoinColumn(name = "order_id"))
+    private List<LineItem> lineItems = new ArrayList<>();
+```
+
+The rest of the same class:
+
+```java
+    protected Order() {}
+
+    public Order(String customerId, List<LineItem> lineItems) {
+        this.customerId = customerId;
+        this.status = Status.NEW;
+        this.createdAt = Instant.now();
+        this.lineItems.addAll(lineItems);
+        this.total = lineItems.stream()
+                .map(li -> li.unitPrice().multiply(BigDecimal.valueOf(li.quantity())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    public Long id() { return id; }
+    public String customerId() { return customerId; }
+    public Status status() { return status; }
+    public BigDecimal total() { return total; }
+    public Instant createdAt() { return createdAt; }
+    public List<LineItem> lineItems() { return lineItems; }
+}
+```
+
+4. Delete `InMemoryOrderRepository.java`. Replace `OrderService.java` with this version, which keeps the exemplar's method signatures on top of Spring Data, then add `search` from the keyset section:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+import java.util.Optional;
+
+import org.springframework.data.domain.PageRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+@Transactional(readOnly = true)
+public class OrderService {
+
+    private final OrderRepository orders;
+
+    public OrderService(OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    @Transactional
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        return orders.save(new Order(customerId, lineItems));
+    }
+
+    public Optional<Order> find(long id) {
+        return orders.findById(id);
+    }
+
+    public List<Order> list(int page, int size) {
+        return orders.findAll(PageRequest.of(page, size)).getContent();
+    }
+
+    public long count() {
+        return orders.count();
+    }
+
+    @Transactional
+    public boolean delete(long id) {
+        if (!orders.existsById(id)) return false;
+        orders.deleteById(id);
+        return true;
+    }
+}
+```
+
+5. Create the remaining files from the sections: `OrderRepository.java` (its five blocks in order), `OrderSpecifications.java`, `OrderReports.java`, `OrderView.java`, `OrderSummary.java`, `OrderCursor.java`, `OrderSlice.java`, and the `search` method in `OrderController.java`. Start the service with `./mvnw spring-boot:run`.
+
+6. Load a million orders across ten customers, a second apart, so every (customer, status) pair has 25,000 rows:
+
+```bash
+docker exec -i orders-db psql -U orders -d orders <<'SQL'
+insert into orders (id, customer_id, status, total, created_at)
+select g, 'c-' || (g % 10),
+       (array['NEW','PAID','SHIPPED','CANCELLED'])[1 + (g / 10) % 4],
+       (g % 500) + 0.99,
+       timestamptz '2026-11-01 00:00:00+00' + g * interval '1 second'
+from generate_series(1, 1000000) as g;
+select setval('orders_seq', 1000001);
+analyze orders;
+SQL
+```
+
+7. Fetch the newest three paid orders for `c-2`, then pass the returned `next` to get the following three:
+
+```bash
+curl 'localhost:8080/orders?customerId=c-2&status=PAID&size=3'
+curl 'localhost:8080/orders?customerId=c-2&status=PAID&size=3&after=MjAyNi0xMS0xMlQxMzo0NjoxMlp8OTk5OTMy'
+```
+
+```text
+{"items":[{"id":999972,"customerId":"c-2","status":"PAID","total":472.99,"createdAt":"2026-11-12T13:46:12Z"},{"id":999952,"customerId":"c-2","status":"PAID","total":452.99,"createdAt":"2026-11-12T13:45:52Z"},{"id":999932,"customerId":"c-2","status":"PAID","total":432.99,"createdAt":"2026-11-12T13:45:32Z"}],"next":"MjAyNi0xMS0xMlQxMzo0NTozMlp8OTk5OTMy"}
+```
+
+PLACEHOLDER
+
+8. Compare the plans for page 1,001 by offset and by keyset:
+
+```bash
+docker exec -it orders-db psql -U orders -d orders
+```
+
+```sql
+explain (analyze, buffers, costs off)
+select id, customer_id, status, total, created_at from orders
+where customer_id = 'c-2' and status = 'PAID'
+order by created_at desc, id desc offset 20000 limit 21;
+
+explain (analyze, buffers, costs off)
+select id, customer_id, status, total, created_at from orders
+where customer_id = 'c-2' and status = 'PAID'
+  and (created_at, id) < ('2026-11-01 00:00:00+00', 0)
+order by created_at desc, id desc limit 21;
+```
+
+PLACEHOLDER2
+
+## Common mistakes
+
+**Paging without a unique tie-breaker.** Symptom: a user reports the same order on pages 3 and 4 and another order on neither; it never reproduces locally. Rows with equal `created_at` come back in arbitrary order between queries. Fix: end every sort with the primary key, in the query and in the index.
+
+**Returning `Page` from every list.** Symptom: the list endpoint's latency grows with the customer's order count although the page size is fixed, and `pg_stat_statements` ranks a `select count(...)` near the top. Fix: return `Slice` or a keyset envelope; compute totals asynchronously if the product needs them.
+
+**Mapping entities to DTOs outside the transaction.** Symptom: `LazyInitializationException: Cannot lazily initialize collection of role 'com.example.orders.Order.lineItems' with key '1' (no session)`, a 500, once open-in-view is off. Fix: select a projection, or map inside the `@Transactional` service method.
+
+**Constructor expression with the wrong types.** Symptom: startup fails because Hibernate cannot match a constructor for the `select new` arguments, for example a record declaring `int id` against a `Long` column path. Fix: make the record's component types match the entity attributes exactly, boxed or primitive as Hibernate expects.
+
+**A `@Modifying` query that leaves stale entities.** Symptom: a test updates rows in bulk and then asserts on an entity it loaded earlier, which still shows the old status. Fix: `clearAutomatically = true`, or run bulk updates in their own transaction.
+
+**Offset pagination behind an "infinite scroll".** Symptom: each scroll is slower than the last and new orders cause duplicates in the feed. Fix: keyset pagination with an opaque cursor; infinite scroll never needs page numbers.
+
+## Checklist
+
+- [ ] Every list query has an `order by` that ends in a unique column.
+- [ ] An index exists whose leading columns match the filter and whose trailing columns match the sort.
+- [ ] List endpoints return record or interface projections, not entities.
+- [ ] No list endpoint issues a count query unless the client displays the total.
+- [ ] Deep or infinite pagination uses keyset with an opaque cursor, and the page size has a maximum.
+- [ ] Every `@Modifying` query runs in a transaction and declares `clearAutomatically` when entities may already be loaded.
+- [ ] Reports go through `JdbcClient` or jOOQ, not through entities.
+- [ ] The hot queries' plans were read with `EXPLAIN (ANALYZE, BUFFERS)` on production-sized data.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A list endpoint returns Page<OrderSummary> for customers with up to 200,000 orders. p99 latency grows with the customer's size even on page 1. What is the most likely cause?",
+      options: [
+        "The record projection is slower than loading entities",
+        "The count query that Page runs on every request scans every matching row",
+        "Spring Data loads all rows and pages them in memory",
+        "The sort on created_at disables the index",
+      ],
+      answer: 1,
+      why: "Page needs totalElements, so Spring Data issues a count over the whole filter on every call. The page query itself stops after 20 rows. Returning Slice or a keyset envelope removes the count.",
+    },
+    {
+      q: "Your keyset query orders by created_at desc only, and the cursor holds just the last created_at. A batch import inserts 300 orders with the same timestamp. What do users see?",
+      options: [
+        "Nothing changes, keyset is immune to ties",
+        "A 500, because the comparison is ambiguous",
+        "Some of the 300 orders are skipped when a page boundary falls inside the group",
+        "Postgres falls back to offset pagination",
+      ],
+      answer: 2,
+      why: "Rows strictly older than the cursor's timestamp exclude the unseen rows that share it. A compound cursor (created_at, id) with a matching sort fixes it.",
+    },
+    {
+      q: "Inside one transaction you load order 42 (status NEW), call a @Modifying JPQL update without clearAutomatically that sets every NEW order to CANCELLED, then call findById(42). What status does the returned object have?",
+      options: [
+        "NEW, because findById returns the instance already in the persistence context",
+        "CANCELLED, because findById always queries the database",
+        "CANCELLED, because the update refreshes managed entities",
+        "It throws, because the entity was modified outside Hibernate",
+      ],
+      answer: 0,
+      why: "The bulk update bypasses the persistence context, and findById answers from it first. clearAutomatically = true empties the context so the next read goes to the row.",
+    },
+    {
+      q: "EXPLAIN ANALYZE for offset 20000 limit 21 shows a Bitmap Heap Scan of 25,000 rows followed by a Sort. The same query with offset 0 shows an Index Scan. Why did the plan change?",
+      options: [
+        "Statistics are stale and ANALYZE would fix it",
+        "The index does not cover the sort order",
+        "Offset must produce 20,021 ordered rows, so the planner judged reading all matches and sorting cheaper than walking the index",
+        "Postgres never uses an index with OFFSET",
+      ],
+      answer: 2,
+      why: "Both plans use the same index; at a large offset nearly all matching rows are needed anyway. The cost grows with the offset either way, which is what keyset avoids.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [JPA query methods](https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html), Spring Data JPA reference. Derived queries, `@Query`, native queries, `Limit` and `@Modifying` with its flush and clear options.
+- [Projections](https://docs.spring.io/spring-data/jpa/reference/repositories/projections.html), Spring Data JPA reference. Interface, class and record projections and how each is executed.
+- [Scrolling](https://docs.spring.io/spring-data/jpa/reference/repositories/scrolling.html), Spring Data JPA reference. The built-in offset and keyset `Window` API.
+- [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html), PostgreSQL documentation. How to read plan nodes, `ANALYZE` and `BUFFERS` output.
+- [We need tool support for keyset pagination](https://use-the-index-luke.com/no-offset), Markus Winand. Why offset degrades, with the row-value comparison that keyset relies on.

@@ -1,0 +1,409 @@
+export const reviewed = "2026-12";
+
+Six months in, the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers) has forty classes in one package. A new engineer asked to change how a refund is priced opens `com.example.orders`, scrolls past controllers, DTOs and repositories for payments, customers and shipping, and edits the wrong `PriceCalculator`. Nothing in the build stopped the payment controller from calling the order repository directly, so three features now depend on its internals.
+
+This lesson sets the project up so that does not happen: what Initializr generates and why, the build file and the wrapper you commit, the standard layout, and a package structure in which the compiler enforces the boundaries. By the end you will have moved the order service into a feature package, made everything but its public API package-private, and proved the build and the endpoints still work. Written against Spring Boot 4.2, Java 25, the Maven Wrapper 3.3.4 running Maven 3.10.2, and Gradle 9.9.3 for the Gradle variant (the versions Initializr generated in December 2026).
+
+## The choices Initializr asks for
+
+[start.spring.io](https://start.spring.io) is a template service: every IDE wizard and the `curl` command in the exemplar call the same API. Each choice ends up in the build file.
+
+| Choice | Pick | Why it matters |
+| --- | --- | --- |
+| Project | Maven or Gradle (Groovy or Kotlin DSL) | Team familiarity matters more than features; both get a wrapper |
+| Spring Boot version | The latest GA, 4.2.0 here | Snapshots and milestones are for trying upgrades, not shipping |
+| Group, artifact, package name | `com.example`, `orders`, `com.example.orders` | The package becomes the component-scan root; change it later and every file moves |
+| Packaging | Jar | War only if you must deploy into an existing servlet container |
+| Java | 25 | Initializr still defaults to 17; set it explicitly |
+| Dependencies | Starters, such as `web` for `spring-boot-starter-webmvc` | Each adds a starter, and with it a set of auto-configurations |
+
+## The build file Boot gives you
+
+The generated `pom.xml`, with the empty `licenses`, `developers` and `scm` elements removed:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>4.2.0</version>
+		<relativePath/>
+	</parent>
+	<groupId>com.example</groupId>
+	<artifactId>orders</artifactId>
+	<version>0.0.1-SNAPSHOT</version>
+	<name>orders</name>
+	<properties>
+		<java.version>25</java.version>
+	</properties>
+	<dependencies>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-webmvc</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-webmvc-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+	</dependencies>
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+</project>
+```
+
+Three parts do the work:
+
+- **The parent** (`spring-boot-starter-parent`) imports Boot's dependency BOM, so the starters need no versions, and sets plugin defaults: compilation with `-parameters` (which is why `@PathVariable long id` binds by name), and `java.version` feeding `maven.compiler.release`. The parent's own default is 17, so the `<java.version>25</java.version>` line matters.
+- **The starters** are dependency sets. `spring-boot-starter-webmvc-test` pulls in JUnit Jupiter 6.1, AssertJ, Mockito, Spring Test and MockMvc support at test scope.
+- **The Boot plugin** repackages the normal jar into an executable one with your classes under `BOOT-INF/classes` and dependencies under `BOOT-INF/lib`, and adds the `spring-boot:run` goal. [How Spring Boot works](/learn/spring-core/how-spring-boot-works) looks inside that jar.
+
+The Gradle equivalent, generated with `type=gradle-project-kotlin`, in `build.gradle.kts`:
+
+```kotlin
+plugins {
+	java
+	id("org.springframework.boot") version "4.2.0"
+	id("io.spring.dependency-management") version "1.1.7"
+}
+
+group = "com.example"
+version = "0.0.1-SNAPSHOT"
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(25)
+	}
+}
+
+repositories {
+	mavenCentral()
+}
+
+dependencies {
+	implementation("org.springframework.boot:spring-boot-starter-webmvc")
+	testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
+	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.withType<Test> {
+	useJUnitPlatform()
+}
+```
+
+The Boot plugin plays the parent's role for packaging (`bootJar`, `bootRun`), and the dependency-management plugin imports the same BOM. The toolchain block makes Gradle look for a JDK 25 rather than use whatever runs Gradle.
+
+## The wrapper, and why it is committed
+
+Initializr adds `mvnw`, `mvnw.cmd` and `.mvn/wrapper/maven-wrapper.properties` (Gradle: `gradlew`, `gradlew.bat` and `gradle/wrapper/`). The properties file pins the build tool:
+
+```properties
+wrapperVersion=3.3.4
+distributionType=only-script
+distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.2/apache-maven-3.10.2-bin.zip
+```
+
+The first `./mvnw` downloads that exact Maven into `~/.m2/wrapper` and every later run reuses it. Commit all of these files. Then a new laptop, a CI runner and a release build all use the same Maven, nobody needs it installed, and upgrading the build tool is a one-line reviewed change. If CI runs a system `mvn` instead, the day its image bumps Maven is the day a plugin starts behaving differently with no diff in your repository.
+
+## The standard layout
+
+```text
+orders/
+├── mvnw, mvnw.cmd, .mvn/wrapper/   build tool, pinned
+├── pom.xml
+└── src/
+    ├── main/
+    │   ├── java/com/example/orders/   production code; OrdersApplication.java at the root
+    │   └── resources/
+    │       ├── application.properties  configuration (or application.yaml)
+    │       ├── static/, templates/     only for server-rendered pages
+    │       └── db/migration/           Flyway scripts, once you add a database
+    └── test/
+        ├── java/com/example/orders/   tests mirror the main packages
+        └── resources/                 test-only configuration
+```
+
+Use `application.properties` or `application.yaml`, not both: Boot loads both, and with the same key in each the `.properties` value wins, which nobody guesses during an incident. [Configuration, profiles and secrets](/learn/spring-core/configuration-and-profiles) covers what goes in them. Tests live in the same package as the code they test, so they can reach package-private classes.
+
+## Package by feature, not by layer
+
+Layer packages are the default most people reach for:
+
+```text
+com/example/orders/
+├── controller/   OrderController, CustomerController, PaymentController
+├── service/      OrderService, CustomerService, PaymentService, PriceCalculator
+├── repository/   OrderRepository, CustomerRepository, PaymentRepository
+├── domain/       Order, Customer, Payment
+└── dto/          CreateOrderRequest, OrderResponse, PaymentResponse
+```
+
+Every class must be `public`, because the controller package calls the service package. So everything is reachable from everywhere, and one change (refund pricing) touches five directories. Feature packages group by what the code is for:
+
+```text
+com/example/orders/
+├── OrdersApplication.java
+├── order/      OrderController, OrderService, OrderRepository, InMemoryOrderRepository, Order, DTOs
+├── customer/   CustomerController, CustomerService, CustomerRepository, Customer
+└── payment/    PaymentController, PaymentService, RefundPricing, Payment
+```
+
+Now a feature's classes are package-private by default and only its API is `public`. Java's cheapest access modifier becomes an architecture rule the compiler enforces: when `payment` tries to use `order`'s repository, the build fails with `OrderRepository is not public in com.example.orders.order; cannot be accessed from outside package`. A feature can also be deleted or extracted into its own service as one directory, which is the first step in [From monolith to microservices](/learn/spring-microservices/monolith-to-microservices).
+
+Inside a feature, layers still exist, and the dependency direction is one way:
+
+<ArchDiagram
+  title="Layers inside the order feature"
+  nodes={[
+    { id: "client", label: "HTTP client", kind: "client", col: 1, row: 2 },
+    { id: "controller", label: "OrderController", kind: "gateway", col: 2, row: 2, note: "package-private" },
+    { id: "service", label: "OrderService", kind: "service", col: 3, row: 2, note: "public API" },
+    { id: "repo", label: "InMemoryOrderRepository", kind: "database", col: 4, row: 2, note: "package-private" },
+    { id: "domain", label: "Order", kind: "storage", col: 3, row: 4, note: "record, no Spring" },
+    { id: "report", label: "DailyReport (report feature)", kind: "worker", col: 3, row: 1 },
+  ]}
+  edges={[
+    { from: "client", to: "controller", label: "JSON", both: true },
+    { from: "controller", to: "service", label: "calls" },
+    { from: "service", to: "repo", label: "calls" },
+    { from: "report", to: "service", label: "calls" },
+    { from: "service", to: "domain", label: "uses" },
+    { from: "controller", to: "domain", label: "maps to DTO", via: "v" },
+    { from: "repo", to: "domain", label: "stores", via: "v" },
+  ]}
+  groups={[{ label: "package com.example.orders.order", col: 2, row: 2, cols: 3, rows: 3 }]}
+  steps={[
+    { title: "A request", text: "The controller translates HTTP into a service call, the service applies the rules and asks the repository to store an Order. Each arrow points inward; nothing calls back up.", path: ["client", "controller", "service", "repo"] },
+    { title: "The domain", text: "Every layer uses Order, and Order depends on nothing: no Spring annotation, no HTTP type. That is what lets the persistence lessons change the repository without touching it.", path: ["controller", "domain"] },
+    { title: "Another feature", text: "The report feature may call OrderService because it is public. It cannot reach the repository or the controller: they are package-private, so the build fails if it tries.", path: ["report", "service", "domain"] },
+  ]}
+  caption="The public surface of the feature is one class and one record; everything else is invisible outside the package."
+/>
+
+| Layer | Depends on | Must not depend on | Visibility in a feature package |
+| --- | --- | --- | --- |
+| Controller | Service, DTO records | Repository, persistence types | Package-private |
+| Service | Repository interface, domain | Controller, HTTP types | Public if other features call it |
+| Repository | Domain | Service, controller | Package-private |
+| Domain | Nothing framework-specific | Everything above | Public when it crosses features |
+
+Package-private access is a cheap rule, not a complete one: it does not stop a feature from reaching into a sub-package of another. When you need that, [Spring Modulith](https://docs.spring.io/spring-modulith/reference/) verifies module boundaries in a test.
+
+## Running and building
+
+The three commands you will use daily:
+
+```bash
+./mvnw spring-boot:run
+./mvnw verify
+java -jar target/orders-0.0.1-SNAPSHOT.jar
+```
+
+`spring-boot:run` compiles and starts the app from `target/classes`, with no jar. `verify` compiles, runs the tests and builds the executable jar, which is what CI should run. With Gradle the same three are `./gradlew bootRun`, `./gradlew build` and `java -jar build/libs/orders-0.0.1-SNAPSHOT.jar` (Gradle also writes a non-executable `-plain.jar` next to it).
+
+For a faster loop, add DevTools in `pom.xml`:
+
+```xml
+<dependency>
+	<groupId>org.springframework.boot</groupId>
+	<artifactId>spring-boot-devtools</artifactId>
+	<scope>runtime</scope>
+	<optional>true</optional>
+</dependency>
+```
+
+DevTools runs your classes in a restart class loader and watches `target/classes`. When you recompile (`./mvnw compile` in another terminal, or a build in the IDE), it throws that class loader away and starts the context again while the JVM and the library classes stay loaded. The log shows `Restarting due to 2 class path changes (1 addition, 0 deletions, 1 modification)`, and the restart of this small service took 0.118 seconds against 1.112 seconds for the cold start on the same machine. DevTools switches itself off when run from a packaged jar, and `optional` keeps it out of anything that depends on your project.
+
+The starters you will meet in this path, as resolved by Boot 4.2.0:
+
+| Starter | What it brings |
+| --- | --- |
+| `spring-boot-starter-webmvc` | Spring MVC, embedded Tomcat 11, Jackson 3 |
+| `spring-boot-starter-validation` | Hibernate Validator 9.1 for Bean Validation |
+| `spring-boot-starter-data-jpa` | Spring Data JPA, Hibernate ORM 7.4, the JDBC starter with HikariCP 7.1 |
+| `spring-boot-starter-flyway` | Flyway 12 and its auto-configuration |
+| `spring-boot-starter-security` | Spring Security 7.2 configuration and web filters |
+| `spring-boot-starter-actuator` | Health, metrics and info endpoints, Micrometer 1.18 |
+| `spring-boot-starter-webmvc-test` | JUnit Jupiter, AssertJ, Mockito, Spring Test, MockMvc |
+
+<Callout kind="production">
+Boot 4 renamed several starters. `spring-boot-starter-web` still resolves but is deprecated in favour of `spring-boot-starter-webmvc`, and each starter now has a test companion that brings `spring-boot-starter-test` with it. When upgrading a Boot 3 POM, move to the new names from the Boot 4.0 migration guide rather than relying on the deprecated ones.
+</Callout>
+
+## Hands-on
+
+Start from the finished order service of [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), with every file in `com.example.orders`. Run these from the project root. If you have `git`, commit first so the move is one reviewable diff.
+
+1. Create the feature package and move the eight order classes into it:
+
+```bash
+mkdir src/main/java/com/example/orders/order
+cd src/main/java/com/example/orders
+mv Order.java CreateOrderRequest.java OrderResponse.java OrderPage.java OrderRepository.java InMemoryOrderRepository.java OrderService.java OrderController.java order/
+cd -
+```
+
+`OrdersApplication.java` stays at the root, as does `WebConfig.java` if you added it: cross-cutting configuration belongs beside the application class.
+
+2. Change the package declaration in each moved file. Perl's in-place edit behaves the same on Linux and macOS:
+
+```bash
+perl -pi -e 's/^package com\.example\.orders;/package com.example.orders.order;/' src/main/java/com/example/orders/order/*.java
+```
+
+3. Shrink the public surface. Remove `public` from the type declaration in five files, so the first lines read `record CreateOrderRequest(`, `record OrderResponse(`, `record OrderPage(`, `interface OrderRepository {` and `class OrderController {`. Leave `Order` and `OrderService` public: they are the feature's API. `InMemoryOrderRepository` was already package-private.
+
+4. Build and run the tests:
+
+```bash
+./mvnw verify
+```
+
+```text
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+The one test is Initializr's `contextLoads`, which starts the whole context. It passing proves component scanning found every bean in the new package. Spring creates package-private classes and calls their constructors without trouble.
+
+5. Start the service with `./mvnw spring-boot:run` and, in a second terminal, check the endpoints:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl 'localhost:8080/orders?page=0&size=1'
+```
+
+```text
+HTTP/1.1 201
+Location: http://localhost:8080/orders/1
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Sat, 05 Dec 2026 17:57:58 GMT
+
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:57:58.029427522Z"}
+{"items":[{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:57:58.029427522Z"}],"page":0,"size":1,"totalItems":1}
+```
+
+Jackson reads and writes the package-private records as before.
+
+6. Prove the boundary. Create a second feature that reaches past the API, in `src/main/java/com/example/orders/report/DailyReport.java`:
+
+```java
+package com.example.orders.report;
+
+import org.springframework.stereotype.Component;
+
+import com.example.orders.order.OrderRepository;
+
+@Component
+class DailyReport {
+
+    private final OrderRepository orders;
+
+    DailyReport(OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    long ordersToday() {
+        return orders.count();
+    }
+}
+```
+
+`./mvnw verify` now fails at compile time with `com.example.orders.order.OrderRepository is not public in com.example.orders.order; cannot be accessed from outside package`. Change the field and constructor to take `OrderService` (which needs a public `count()`, already there) and it compiles. Delete the file when you are done.
+
+## Common mistakes
+
+**A package above the application class.** Symptom: after a move, startup fails with `Parameter 0 of constructor in com.example.orders.OrderService required a bean of type 'com.example.orders.OrderRepository' that could not be found.` The class went to `com.example.storage`, a sibling of the scan root. Fix: every component lives in or below the package of `OrdersApplication`.
+
+**Making everything public out of habit.** Symptom: the IDE's "new class" template adds `public`, feature packages exist, and the payment code still calls `InMemoryOrderRepository`. The structure is cosmetic. Fix: default to package-private and widen only what another feature needs.
+
+**Not committing the wrapper.** Symptom: `./mvnw: No such file or directory` in CI, or `.mvn/wrapper` in `.gitignore`, so builds use whatever Maven the runner has. Fix: commit `mvnw`, `mvnw.cmd` and `.mvn/`, and mark `mvnw` executable.
+
+**Both `application.properties` and `application.yaml`.** Symptom: a setting changed in the YAML has no effect, because the same key is in the properties file. Fix: pick one format per project.
+
+**Versions on Boot-managed dependencies.** Symptom: a `<version>` copied from a blog post pins Jackson or Hibernate to something older than the BOM, and startup fails with `NoSuchMethodError`. Fix: delete the version and let the parent manage it.
+
+<Callout kind="rule">
+Split by feature first and by layer second, inside the feature. A feature package with more than about twenty classes usually hides two features; a layer package never tells you that.
+</Callout>
+
+## Checklist
+
+- [ ] The project builds from a clean clone with `./mvnw verify` (or `./gradlew build`) and no installed build tool.
+- [ ] `mvnw`, `mvnw.cmd` and `.mvn/` (or the Gradle wrapper files) are committed and CI uses them.
+- [ ] `java.version` (or the toolchain) names the Java release you run in production.
+- [ ] No Boot-managed dependency has an explicit version without a comment and a ticket.
+- [ ] The application class is in the root package and every feature is a sub-package of it.
+- [ ] Inside each feature, only the classes other features call are `public`.
+- [ ] Controllers depend on services, services on repositories, and the domain on nothing framework-specific.
+- [ ] DevTools is `optional` and `runtime` scoped, and never in a production image.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "After restructuring, OrderController is package-private in com.example.orders.order. A teammate predicts its endpoints will now return 404. What actually happens?",
+      options: [
+        "They return 404, because Spring only maps public controllers",
+        "Startup fails because the controller cannot be instantiated",
+        "They work: component scanning registers package-private classes and Spring MVC invokes their handler methods",
+        "They work only if @RestController is changed to @Controller",
+      ],
+      answer: 2,
+      why: "Spring creates beans reflectively and does not require public classes. The access modifier limits other Java code, not the container.",
+    },
+    {
+      q: "CI runs mvn verify from the runner image's Maven instead of ./mvnw. The runner image is updated. What risk did the team take on?",
+      options: [
+        "None, because Maven is backwards compatible",
+        "The build tool version can change with no change in the repository, so plugin behaviour can shift silently",
+        "Boot will refuse to build with a different Maven",
+        "Dependencies will resolve to different versions from the BOM",
+      ],
+      answer: 1,
+      why: "The wrapper pins the Maven version in a committed file. Without it, the build depends on whatever the image ships. The BOM still pins library versions, so dependencies are not what changes.",
+    },
+    {
+      q: "A payment feature class adds a constructor parameter of type com.example.orders.order.OrderRepository, which is package-private. When does the problem surface?",
+      options: [
+        "At compile time: OrderRepository is not public and cannot be accessed from outside its package",
+        "At startup, as an unsatisfied dependency",
+        "At the first request that uses it",
+        "Never; Spring injects it reflectively",
+      ],
+      answer: 0,
+      why: "The Java compiler rejects the reference before Spring is involved, which is exactly the cheap enforcement feature packages buy. Spring could inject it reflectively, but the code never compiles.",
+    },
+    {
+      q: "Which package layout lets you delete or extract the customer feature by removing one directory?",
+      options: [
+        "controller, service, repository and domain packages",
+        "One flat package with naming conventions",
+        "order, customer and payment packages, each holding its own layers",
+        "A separate Maven module per layer",
+      ],
+      answer: 2,
+      why: "With feature packages everything a feature owns is in one place. Layer packages, and modules per layer, spread one feature across every directory.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Structuring your code](https://docs.spring.io/spring-boot/reference/using/structuring-your-code.html), Spring Boot reference. Where the main class goes and why the default package is a problem.
+- [Build systems](https://docs.spring.io/spring-boot/reference/using/build-systems.html), Spring Boot reference. Dependency management, the Maven and Gradle setups, and the full list of starters.
+- [Spring Boot Maven plugin](https://docs.spring.io/spring-boot/maven-plugin/index.html) and [Gradle plugin](https://docs.spring.io/spring-boot/gradle-plugin/index.html), Spring Boot reference. Repackaging, `run` and `bootRun`, and overriding managed versions.
+- [Developer tools](https://docs.spring.io/spring-boot/reference/using/devtools.html), Spring Boot reference. How restart works, what triggers it and how to exclude files.
+- [Maven Wrapper](https://maven.apache.org/tools/wrapper/), Apache Maven. The wrapper's distribution types and how to upgrade it.
+- [Spring Modulith reference](https://docs.spring.io/spring-modulith/reference/). Verifying feature-package boundaries in a test once package-private access is not enough.

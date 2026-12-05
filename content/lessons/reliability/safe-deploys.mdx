@@ -1,0 +1,217 @@
+export const reviewed = "2026-12";
+
+Your orders service runs on 30 pods and takes about 200 requests a second. A Friday deploy rolls out over ten minutes. Seven minutes in, the error rate reaches 20%: the new version publishes an `OrderPlaced` event with a renamed field, and the invoicing consumer, still on the old schema, rejects every one. Rolling back means another ten-minute rolling update, and the events already published are still poison when it finishes.
+
+Nothing in that deploy was unusual. The code passed its tests. What failed was the process: every user was exposed before anyone knew the change was bad, the old and new versions could not run side by side, and undoing it was as slow as doing it.
+
+This lesson covers the practices that fix each of those: separating deploy from release, choosing a rollout strategy, letting canary analysis decide instead of a person watching a graph, using feature flags without drowning in them, and designing every change so two versions can run at once.
+
+## Deploy is not release
+
+A **deploy** puts a new build on servers. A **release** exposes a behaviour to users. When they are the same event, every deploy is a bet with your whole user base, made at whatever time the pipeline happened to finish.
+
+Separate them and each gets cheaper. New code ships dark, behind a flag that is off. Deploys become routine, frequent and boring because they change nothing users can see. Release becomes a product decision: turn the flag on for staff, then 1% of users, then everyone, and turn it off in seconds if something looks wrong, without a rollback.
+
+The SRE Workbook's chapter on canarying releases makes the same point: feature flags and experiment configuration let a problematic feature be disabled without waiting for a new build.
+
+## Three ways to replace a running version
+
+| Strategy | Extra cost | Blast radius of a bad build | Rollback speed | Prerequisites |
+| --- | --- | --- | --- | --- |
+| Rolling update | A surge of one or a few extra pods | Grows with each batch until someone stops it; ends at 100% | Another rolling update, minutes | Old and new versions compatible; readiness probes that mean something |
+| Blue-green | Double capacity during the switch | Everyone, at the moment of the switch | Seconds: point the router back at blue | A full second environment; shared data compatible with both |
+| Canary | A few extra pods plus analysis tooling | The traffic share you choose, such as 5% | Seconds: set the canary weight to zero | Weighted traffic splitting, metrics per version, enough traffic to judge |
+
+Rolling updates are the default in Kubernetes and fine for low-risk services, provided someone or something stops them on errors. Blue-green buys instant rollback at the price of exposing everyone at once, and its rollback only works if green did not write data blue cannot read. Canaries cost the most tooling and give the best ratio of signal to damage, which is why services with an SLO that matters end up there. The [Kubernetes rollouts lesson](/learn/kubernetes/rollouts-helm-and-kustomize) shows the mechanics of each on a cluster.
+
+## Let canary analysis decide
+
+A canary is a small slice of production running the new version, compared against the rest running the old one. The comparison, not a human watching dashboards, decides whether to continue.
+
+<ArchDiagram
+  title="A canary that passes and one that rolls back"
+  nodes={[
+    { id: "users", label: "Users", kind: "client", col: 1, row: 2 },
+    { id: "router", label: "Traffic split", kind: "balancer", col: 2, row: 2, note: "95 / 5" },
+    { id: "stable", label: "v41 stable", kind: "service", col: 3, row: 1, note: "95% of traffic" },
+    { id: "canary", label: "v42 canary", kind: "service", col: 3, row: 3, note: "5% of traffic" },
+    { id: "controller", label: "Rollout controller", kind: "worker", col: 5, row: 2, note: "compares, decides" },
+  ]}
+  edges={[
+    { from: "users", to: "router", label: "requests" },
+    { from: "router", to: "stable", label: "95%", via: "v" },
+    { from: "router", to: "canary", label: "5%", via: "v" },
+    { from: "stable", to: "controller", label: "metrics" },
+    { from: "canary", to: "controller", label: "metrics" },
+    { from: "controller", to: "router", label: "set weights" },
+  ]}
+  steps={[
+    { title: "Canary takes 5%", text: "The router sends 5% of requests to v42 and the rest to v41. Both report the same SLIs, labelled by version.", path: ["users", "router", "canary"] },
+    { title: "Analysis passes", text: "Over the bake period v42's error rate and p99 stay within the thresholds of v41's. The controller raises the weight to 25%, 50%, then 100%, checking again at each step.", path: ["canary", "controller", "router", "canary"] },
+    { title: "Analysis fails", text: "v42 returns 5xx on 2% of requests against 0.1% for v41. The controller sets the canary weight to zero; all users are back on v41 within seconds, with no new deploy.", path: ["canary", "controller", "router", "stable"] },
+  ]}
+  caption="The decision compares two populations at the same moment, so time-of-day effects cancel out."
+/>
+
+The SRE Workbook's guidance on what to compare is worth following closely:
+
+- **Compare canary against control at the same time**, not against yesterday. Traffic and behaviour vary by hour and weekday.
+- **Use the SLIs first**, a handful of metrics that indicate real user-visible problems; the chapter suggests no more than about a dozen. Noisy metrics like whole-host CPU make the analysis flaky and teach people to override it.
+- **Keep absolute checks too.** If both populations degrade together (a shared dependency), a pure comparison passes.
+- **Exclude client errors** (most 4xx) from the failure signal; they measure callers, not your build.
+
+### How big and how long
+
+A canary only detects what its traffic can show. Assume the service takes 200 requests a second and the canary 5%:
+
+```text
+canary traffic = 200 * 0.05 = 10 requests/s
+over a 10-minute analysis = 10 * 600 = 6,000 requests
+
+expected errors at 0.1%: 6
+expected errors at 1%:   60   (a 10x regression is obvious)
+expected errors at 0.2%: 12   (a 2x regression is lost in noise)
+```
+
+Small canaries catch big regressions quickly. To catch subtle ones, run longer, send more traffic, or rely on the next stage. Amazon's write-up on automating safe, hands-off deployments describes the same shape at scale: a "one box" stage serving at most about 10% of a zone's or region's requests, then waves of increasing size, with bake times of at least an hour after one-box stages and longer after the first regional wave, and automatic rollback when alarms fire.
+
+The canary also spends error budget in proportion to its share. The Workbook's example: a 20% error rate on a 5% canary is about a 1% error rate overall. Against a 99.9% objective that is a burn rate of 10, tolerable for minutes and not for hours.
+
+Tools such as Argo Rollouts and Flagger implement this loop on Kubernetes: weighted steps, an analysis query against your metrics backend, and automatic promotion or abort. The [continuous delivery lesson](/learn/cicd/continuous-delivery) covers where the canary sits in the pipeline from merge to production.
+
+## Two versions run at once, so every change must be compatible
+
+During every strategy above, old and new versions serve traffic simultaneously, for minutes in a rolling update and for hours in a slow canary. After a rollback, the old version reads whatever the new one wrote. This is the constraint behind everything else in the lesson: **version N and version N+1 must both work against every interface the other touches.**
+
+| Interface | Breaking change | Compatible sequence |
+| --- | --- | --- |
+| HTTP or gRPC API | Rename or remove a field; make an optional field required | Add the new field; deploy readers that accept both; switch writers; remove the old field later |
+| Database schema | Rename a column in the same deploy as the code | Expand (add column), migrate code to write both and read new, backfill, then contract (drop old) |
+| Messages and events | Producer emits a new format consumers cannot parse | Consumers learn to read the new format first; producers switch only after every consumer has |
+| Cache entries | New code writes a shape old code crashes on | Version the key, or read both shapes before writing the new one |
+
+The Amazon Builders' Library article on rollback safety calls this a two-phase deployment. In the **prepare** phase every server learns to read the new format while still writing the old one; rolling that back is safe because nothing new has been written. Only once every server has it does the **activate** phase start writing the new format. The opening incident skipped the prepare phase.
+
+Schema changes in particular should never ship in the same deploy as the code that needs them. Run them as their own step, expanded before and contracted after, as the [zero-downtime migrations lesson](/learn/reliability/zero-downtime-migrations) shows.
+
+## Feature flags: release toggles, ops toggles and flag debt
+
+Pete Hodgson's article on feature toggles, published on martinfowler.com, sorts flags by how long they live and how often they change. Two categories matter most for safe delivery:
+
+| Kind | Purpose | Lifetime | Example |
+| --- | --- | --- | --- |
+| Release toggle | Ship unfinished or risky code dark, then expose it gradually | Days to weeks; delete after full rollout | New checkout flow on for 5% of users |
+| Ops toggle | Let operators change behaviour under load or failure | Some short; kill switches live as long as the feature | Turn off recommendations when the service is degraded |
+| Experiment toggle | A/B test a variant | Until the experiment concludes | Two pricing page layouts |
+| Permission toggle | Gate a feature by plan or user group | Long-lived | Beta features for opted-in customers |
+
+A **kill switch** is an ops toggle wired to a fallback, so the on-call engineer can shed a non-essential feature in seconds without a deploy. It pairs with the fallbacks in the [timeouts and retries lesson](/learn/reliability/timeouts-retries-breakers). Test it, or it will not work when you need it.
+
+**Flag debt** is the cost of flags nobody removed: every flag doubles the code paths in principle, old flags interact in ways nobody tested, and a stale flag flipped by accident can resurrect dead code. Give every release toggle an owner and an expiry date when it is created, fail the build or open a ticket when it passes, and delete the losing branch of the code along with the flag.
+
+<Callout kind="production">
+Evaluate flags locally from a cached rule set that the flag service pushes or the SDK polls, not with a network call per request. When the flag service is down, the SDK must fall back to the last known rules or a safe default, never to an error.
+</Callout>
+
+## Roll back, or roll forward
+
+When a release goes bad, there are two ways out.
+
+**Roll back** to the last known good build or flag state. It is fast, it is a decision anyone on call can make without understanding the bug, and it is safe only if the previous version can read everything the new one wrote. That is why the compatibility rules above are a precondition, not a nicety.
+
+**Roll forward** with a fix. Use it when rollback is impossible (a one-way migration has already contracted the schema) or when the fix is a one-line change and the pipeline is fast. It is the riskier path under pressure: an untested fix written during an incident is another deploy that can fail.
+
+<Callout kind="decision">
+Default to rollback or turning off the flag first, then investigate. Roll forward only when you have confirmed rollback is unsafe, and say so explicitly in the incident channel.
+</Callout>
+
+### Measure delivery with the DORA metrics
+
+DORA's research programme, described in the book *Accelerate* (Forsgren, Humble and Kim, 2018), published four key metrics of software delivery performance: **deployment frequency**, **lead time for changes**, **change failure rate** and **time to restore service**. As of its guide updated in January 2026, DORA lists five: change lead time, deployment frequency, failed deployment recovery time (the successor to time to restore), change fail rate, and a new **deployment rework rate**, the share of deployments that are unplanned and made because of a production incident.
+
+The same guide states that speed and stability are not trade-offs and that the metrics are correlated for most teams. Every practice in this lesson moves both: smaller, separately released changes deploy more often and fail less, and flags and canaries shorten recovery. DORA also warns against turning the metrics into targets or comparing teams with them; use them to track one service's improvement over time.
+
+## Failure modes
+
+**Incompatible versions side by side.** A field rename or new message format breaks whichever version did not expect it, and rollback does not help because the data is already written. Use prepare-then-activate for every format change.
+
+**Canary with no teeth.** Analysis runs but nobody wired it to abort, or thresholds are so loose nothing fails. Test the rollback path by deliberately shipping a build that returns errors to a staging canary.
+
+**Canary too small to see.** At a few requests a second, a doubled error rate is indistinguishable from noise. Size the canary and bake time from traffic, as in the arithmetic above.
+
+**Schema change bundled with code.** The deploy that adds a column also drops the old one, so the previous build cannot start. Ship schema changes separately, expand first, contract last.
+
+**Flag service on the request path.** A flag outage becomes a site outage. Evaluate flags locally with a safe default.
+
+**Flags that never die.** Hundreds of stale toggles and code paths nobody can reason about. Expiry dates and owners at creation.
+
+## Checklist
+
+- [ ] New behaviour ships behind a flag, and deploys alone change nothing users see.
+- [ ] Every change to an API, schema, message or cache format is readable by both the current and previous version.
+- [ ] Schema changes deploy separately from the code that uses them, expand before contract.
+- [ ] Canary analysis compares canary and control on SLIs at the same time, and aborts automatically.
+- [ ] Canary size and bake time are derived from traffic, so the regression you care about is detectable.
+- [ ] Rollback to the previous build or flag state takes seconds to minutes and has been exercised.
+- [ ] Every release toggle has an owner and an expiry date; kill switches are tested.
+- [ ] Deployment frequency, lead time, change fail rate and recovery time are tracked for the service.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A new build writes cache entries in a new JSON shape. The canary passes and the rollout completes. An unrelated bug forces a rollback an hour later, and the old version starts crashing. What should the team have done?",
+      options: [
+        "Used blue-green so rollback is instant",
+        "Shipped a prepare release that reads both shapes before the release that writes the new one",
+        "Run the canary longer",
+        "Flushed the cache after every deploy",
+      ],
+      answer: 1,
+      why: "The old build cannot read what the new one wrote, so any rollback hits it, however fast. Teaching readers the new shape first makes the later rollback safe. Flushing the cache hides the symptom and costs a cold cache on every deploy.",
+    },
+    {
+      q: "A service takes 40 requests a second. A canary gets 5% for 10 minutes. The baseline error rate is 0.2%. Which regression can this canary reliably catch?",
+      options: [
+        "A rise from 0.2% to 0.3%",
+        "A rise from 0.2% to 0.4%",
+        "A rise from 0.2% to 5%",
+        "Any regression, since it runs on real traffic",
+      ],
+      answer: 2,
+      why: "The canary sees 40 * 0.05 * 600 = 1,200 requests, so about 2.4 errors are expected at baseline. Five or so errors is within noise; 60 is not. Small canaries only catch large regressions.",
+    },
+    {
+      q: "Mid-incident, the new release is failing and the last migration already dropped a column the old build reads. What is the right move?",
+      options: [
+        "Roll back immediately; rollback is always the safe default",
+        "Turn off the release flag if the failure is behind one; otherwise roll forward with a minimal fix, stating that rollback is unsafe",
+        "Restore the database from last night's backup",
+        "Wait for the canary analysis to finish",
+      ],
+      answer: 1,
+      why: "Rollback is the default only when the previous build can run against current data, and here it cannot. A flag, if present, is the fastest safe lever. Restoring a backup loses a day of writes to fix a deploy.",
+    },
+    {
+      q: "Leadership proposes ranking teams by deployment frequency and rewarding the top three. What does DORA's guidance say about this?",
+      options: [
+        "It is the intended use; frequency is the leading metric",
+        "Use change fail rate for the ranking instead",
+        "Ranking is fine as long as all five metrics are used",
+        "Setting metrics as targets invites gaming, and they are meant to track one service's improvement, not to compare teams",
+      ],
+      answer: 3,
+      why: "DORA warns that mandating a metric makes teams game it, for example by splitting deploys, and that cross-team comparisons are misleading. Using more metrics in the ranking keeps the same problem.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Canarying Releases](https://sre.google/workbook/canarying-releases/), Google SRE Workbook. Canary versus control, metric selection, sizing and the error budget cost of a canary.
+- [Automating safe, hands-off deployments](https://builder.aws.com/content/3ErTKQOTKc5NIw031UePBPxTQ6I/automating-safe-hands-off-deployments), Amazon Builders' Library. One-box stages, waves, bake times and alarm-driven rollback.
+- [Ensuring rollback safety during deployments](https://builder.aws.com/content/3F04j2yRAAMBuPSPs50xwXZqg01/ensuring-rollback-safety-during-deployments), Amazon Builders' Library. The prepare and activate phases for format changes.
+- [Feature Toggles (aka Feature Flags)](https://martinfowler.com/articles/feature-toggles.html) (Pete Hodgson, martinfowler.com). The four toggle categories and how to keep them manageable.
+- [DORA's software delivery performance metrics](https://dora.dev/guides/dora-metrics/), DORA. Current definitions of the five metrics and how not to use them.
+- [Accelerate](https://itrevolution.com/product/accelerate/) (Forsgren, Humble and Kim, IT Revolution, 2018). The research behind the original four key metrics.

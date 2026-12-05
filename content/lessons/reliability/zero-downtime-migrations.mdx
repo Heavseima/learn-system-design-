@@ -26,7 +26,7 @@ Here is the rename, done safely. Each row is one deploy or one migration, and th
 | 6. Stop old writes | Both; drop `NOT NULL` on `email` if it has one | v4: reads and writes `contact_email` only | Back to v3 only after re-syncing `email` |
 | 7. Contract | Drop `email` | v4 | None: restore from backup |
 
-Notice where the risk sits. Steps 1 to 5 are all trivially reversible because the old column stays complete. Step 6 is the first one where going back costs work, and step 7 is the only one that cannot be undone, which is why it waits until v4 has run in production long enough that nobody would roll back past it. Many teams wait a full release cycle.
+Notice where the risk sits. Steps 1 to 5 are all trivially reversible because the old column stays complete. Step 6 is the first one where going back costs work, and step 7 is the only one that cannot be undone, which is why it waits until v4 has run in production long enough that nobody would roll back past it. Set that waiting period before you start, so nobody contracts early under deadline pressure.
 
 <ArchDiagram
   title="Renaming a column across four code versions"

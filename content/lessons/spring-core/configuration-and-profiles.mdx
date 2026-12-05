@@ -1,0 +1,393 @@
+export const reviewed = "2026-12";
+
+The order service hard-codes its page size cap as `100` inside the controller. Operations want it lower in production while a slow query is fixed, finance wants prices reported in euros for the first market and dollars for the second, and the payment provider has just issued an API key that must not end up in Git. Each of those is the same problem: a value that differs per environment and must reach the code without a rebuild.
+
+By the end you will have the cap and a pricing currency bound into a typed, validated record, overridden in turn by a file, a profile, an environment variable and a command-line argument, and a bad value stopping the service at startup instead of at 3 a.m. Written against Spring Boot 4.2 (Spring Framework 7.1, Hibernate Validator 9) and Java 25.
+
+You start from the order service built in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
+
+## Where a property value comes from
+
+Spring Boot collects every source of configuration into one `Environment`: an ordered list of property sources. When code asks for `orders.max-page-size`, the `Environment` walks that list from the top and returns the first value it finds. Nothing is merged per key; the highest source that defines the key wins.
+
+The Spring Boot 4.2 reference lists fifteen sources. These are the ones you will meet in a service, highest first:
+
+| Source | Example | Typical use |
+| --- | --- | --- |
+| Test annotations | `@SpringBootTest(properties = ...)`, `@TestPropertySource` | A test that needs one value changed |
+| Command-line arguments | `--orders.max-page-size=300` | A one-off override when starting a jar |
+| Java system properties | `-Dorders.max-page-size=300` | JVM flags set by a launcher script |
+| OS environment variables | `ORDERS_MAXPAGESIZE=200` | Containers, Kubernetes, CI: the normal production channel |
+| Profile-specific files | `application-prod.properties` | Values that differ per environment and are not secret |
+| `application.properties` or `application.yaml` | `orders.max-page-size=100` | Defaults the whole team agrees on |
+| Code defaults | `@DefaultValue("20")` on the record | The value when nothing is configured |
+
+Inside the config file layer there is a second ordering. A file outside the jar (in `./config/` or the working directory) beats the one packaged inside it, and a profile-specific file beats the plain one at the same location. So an `application.properties` dropped next to the jar on a server overrides the one you built, which is useful in an emergency and confusing at any other time.
+
+<ArchDiagram
+  title="Resolving orders.max-page-size at startup"
+  nodes={[
+    { id: "record", label: "OrderProperties", kind: "client", col: 1, row: 1 },
+    { id: "binder", label: "Binder", kind: "service", col: 2, row: 1, note: "@DefaultValue last" },
+    { id: "env", label: "Environment", kind: "gateway", col: 3, row: 1 },
+    { id: "args", label: "Command-line args", kind: "storage", col: 4, row: 1 },
+    { id: "vars", label: "OS environment", kind: "storage", col: 5, row: 1 },
+    { id: "profile", label: "application-dev.properties", kind: "storage", col: 5, row: 2 },
+    { id: "app", label: "application.properties", kind: "storage", col: 5, row: 3 },
+    { id: "validator", label: "Bean Validation", kind: "service", col: 2, row: 2, note: "@Validated" },
+    { id: "fail", label: "Startup fails", kind: "external", col: 3, row: 2 },
+  ]}
+  edges={[
+    { from: "record", to: "binder", label: "bind", both: true },
+    { from: "binder", to: "env", label: "lookup", both: true },
+    { from: "env", to: "args", label: "first", both: true },
+    { from: "args", to: "vars", label: "miss", both: true },
+    { from: "vars", to: "profile", label: "miss", both: true },
+    { from: "profile", to: "app", label: "miss", both: true },
+    { from: "binder", to: "validator", label: "check" },
+    { from: "validator", to: "record", label: "valid", via: "v" },
+    { from: "validator", to: "fail", label: "invalid" },
+  ]}
+  steps={[
+    { title: "Argument wins", text: "The Environment asks the highest source first. --orders.max-page-size=300 answers, so no file is consulted and the binder converts the string to an int.", path: ["record", "binder", "env", "args", "env", "binder", "validator", "record"] },
+    { title: "Falls through to a file", text: "No argument, no variable and the dev profile is not active, so the lookup reaches application.properties and gets 100. Each miss costs nothing; the list is walked once at startup.", path: ["record", "binder", "env", "args", "vars", "profile", "app", "profile", "vars", "args", "env", "binder", "validator", "record"] },
+    { title: "Bad value stops startup", text: "Someone sets 5000. Binding succeeds, @Max(500) does not, and the context refuses to start with the property, value and origin in the log.", path: ["record", "binder", "env", "args", "env", "binder", "validator", "fail"] },
+  ]}
+  caption="The first source that has the key answers. Validation runs after binding, before any bean can use the value."
+/>
+
+## Typed configuration on a record
+
+`@ConfigurationProperties` binds a whole prefix onto one object, converts each value to its Java type, and lets you validate the result. On a record it uses constructor binding, so the object is immutable and no `@ConstructorBinding` is needed unless the record has several constructors.
+
+Validation needs a Bean Validation implementation on the classpath. In `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-validation</artifactId>
+</dependency>
+```
+
+The settings, in `OrderProperties.java`:
+
+```java
+package com.example.orders;
+
+import java.util.Currency;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+import org.springframework.validation.annotation.Validated;
+
+@ConfigurationProperties("orders")
+@Validated
+public record OrderProperties(
+        @DefaultValue("20") @Min(1) @Max(500) int maxPageSize,
+        @NotNull @Valid Pricing pricing) {
+
+    public record Pricing(@NotNull Currency currency) {}
+}
+```
+
+The prefix `orders` plus the component name `maxPageSize` gives the canonical property name `orders.max-page-size`. `Pricing` is nested, so its currency is `orders.pricing.currency`, and the string `EUR` is converted to a `java.util.Currency` during binding. `@Validated` is what tells Boot to run Bean Validation on the bound record; without it the constraint annotations are decoration. `@Valid` on `pricing` cascades validation into the nested record.
+
+A record annotated this way is not a bean until something registers it. Either put `@ConfigurationPropertiesScan` on the application class, or name it explicitly. In `OrderConfig.java`, which also logs what was bound so you can watch precedence in the hands-on:
+
+```java
+package com.example.orders;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(OrderProperties.class)
+class OrderConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderConfig.class);
+
+    @Bean
+    ApplicationRunner logOrderSettings(OrderProperties props) {
+        return args -> log.info("orders.max-page-size={} orders.pricing.currency={}",
+                props.maxPageSize(), props.pricing().currency());
+    }
+}
+```
+
+Now the controller can take the record like any other dependency. In `OrderController.java`, replace the field and constructor with:
+
+```java
+    private final OrderService orders;
+    private final OrderProperties props;
+
+    public OrderController(OrderService orders, OrderProperties props) {
+        this.orders = orders;
+        this.props = props;
+    }
+```
+
+And in `list`, replace the clamp line so the cap comes from configuration:
+
+```java
+        int safeSize = Math.clamp(size, 1, props.maxPageSize());
+```
+
+The defaults, in `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+orders.max-page-size=100
+orders.pricing.currency=EUR
+spring.profiles.group.local=dev
+```
+
+<Callout kind="rule">
+One record per feature, injected where it is used, is the default. It gives you one place to read every setting the feature has, IDE completion from the generated metadata, and a startup failure when a value is wrong.
+</Callout>
+
+## Relaxed binding and why `@Value` is the lesser tool
+
+Environment variables cannot contain dots or dashes on most shells, so Boot maps them. The documented rule for turning a canonical name into a variable: replace dots with underscores, remove dashes, uppercase. `orders.max-page-size` becomes `ORDERS_MAXPAGESIZE` and `orders.pricing.currency` becomes `ORDERS_PRICING_CURRENCY`. A list index goes between underscores: `orders.regions[0].name` is `ORDERS_REGIONS_0_NAME`. When we tried `ORDERS_MAX_PAGE_SIZE` on Boot 4.2 it also bound, but the documented form is the one to put in a deployment manifest.
+
+`@Value("${orders.max-page-size}")` reads one key into one field. It works, and it is the right tool for a single value that needs a SpEL expression. For anything else it loses:
+
+- **No validation.** A bad value is discovered by the code path that uses it.
+- **Limited relaxed binding.** The Boot reference recommends writing the key in canonical kebab case; `@Value("${orders.maxPageSize}")` will not see `orders.max-page-size` in a file.
+- **No grouping or metadata.** Ten `@Value` fields across six classes are ten places to grep, with no completion in the IDE.
+- **Stringly typed defaults.** `${orders.max-page-size:100}` hides a default in an annotation, often a different one in each class.
+
+## Profiles: same code, different values
+
+A profile is a named set of configuration and beans. Activate one with `spring.profiles.active`, set like any other property: `--spring.profiles.active=dev`, or `SPRING_PROFILES_ACTIVE=prod` in a container. With nothing set, Boot activates a profile called `default`.
+
+An active profile does two things. Boot loads `application-{profile}.properties` on top of `application.properties`, and beans annotated `@Profile` are created only when it is active. In `src/main/resources/application-dev.properties`:
+
+```properties
+orders.max-page-size=10
+```
+
+A bean that only exists in development, in `DevDataLoader.java`. It seeds 25 orders so paging has something to page:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+
+@Configuration(proxyBeanMethods = false)
+@Profile("dev")
+class DevDataLoader {
+
+    @Bean
+    ApplicationRunner seedOrders(OrderService orders) {
+        return args -> {
+            for (int i = 1; i <= 25; i++) {
+                orders.place("c-" + i, List.of(
+                        new Order.LineItem("BOOK-" + i, 1, new BigDecimal("9.99"))));
+            }
+        };
+    }
+}
+```
+
+The `spring.profiles.group.local=dev` line in `application.properties` defines a profile group: activating `local` also activates `dev`, so a team can add `local-db` or `local-mq` to the group later without changing anyone's run configuration. The reference allows `spring.profiles.active`, `include` and `group` only in non-profile-specific files; setting `spring.profiles.active` in `application-prod.properties` fails at startup.
+
+<Callout kind="failure">
+Profiles that change behaviour, not just values, are how staging passes and production breaks. `@Profile("!prod")` on a security bypass, an in-memory repository in `dev` and a real one in `prod`, or a retry policy only in `prod`: each means the code you tested is not the code you ship. Keep profiles to values and to genuinely local conveniences such as seed data, and run your integration tests with the production wiring.
+</Callout>
+
+## Secrets stay out of the repository
+
+A secret committed once stays in Git history and in every clone, even after the line is deleted. The rule is simple: the repository holds the property name, never the value. Production supplies the value in one of two ways.
+
+**Environment variables.** `ORDERS_PAYMENTS_APIKEY` set by the orchestrator binds to `orders.payments.api-key`. Easy, but variables leak into crash dumps, `/proc/<pid>/environ` and child processes, and they cannot change without a restart.
+
+**Mounted files, read as a config tree.** Kubernetes Secrets and Docker secrets can mount each value as a file. Boot reads a directory of such files as properties when you import it with the `configtree:` prefix. In `application.properties`:
+
+```properties
+spring.config.import=optional:configtree:/run/secrets/
+```
+
+A file at `/run/secrets/orders/payments/api-key`, or one named `/run/secrets/orders.payments.api-key`, becomes the property `orders.payments.api-key`, its content the value. `optional:` lets the service start on a laptop where the directory does not exist; without it a missing location fails startup with `ConfigDataLocationNotFoundException`. Imported trees are config data, so an environment variable or argument with the same name still overrides them, which we confirmed by setting both.
+
+Where the values live before they reach the pod (a cloud secret manager, sealed secrets, an external secrets operator) is a platform decision covered in [Environments, configuration and secrets management](/learn/platform/environments-and-secrets). How they are mounted is in [ConfigMaps, Secrets and configuration](/learn/kubernetes/configuration-and-secrets).
+
+<Callout kind="production">
+Never log a secret to prove it loaded. Log that it is present, or its length. The startup logger in this lesson prints the page size and currency, which are safe; extend it to an API key and the key lands in your log aggregator, which usually has wider access than the secret store.
+</Callout>
+
+## Hands-on
+
+Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers). You need JDK 25 and `curl`.
+
+1. Add the validation starter to `pom.xml`, create `OrderProperties.java`, `OrderConfig.java` and `DevDataLoader.java`, make the two edits to `OrderController.java`, and write `application.properties` and `application-dev.properties` from the sections above.
+
+2. Build the jar. Running the jar rather than `./mvnw spring-boot:run` keeps arguments and variables unambiguous:
+
+```bash
+./mvnw -q package -DskipTests
+```
+
+3. Start with no overrides and look for the profile and settings lines (your timestamps and process ids will differ), then stop it with Ctrl+C:
+
+```bash
+java -jar target/orders-0.0.1-SNAPSHOT.jar
+```
+
+```text
+2026-12-06T00:55:48.479+07:00  INFO 489694 --- [orders] [           main] com.example.orders.OrdersApplication     : No active profile set, falling back to 1 default profile: "default"
+2026-12-06T00:55:49.872+07:00  INFO 489694 --- [orders] [           main] com.example.orders.OrderConfig           : orders.max-page-size=100 orders.pricing.currency=EUR
+```
+
+4. Activate the `local` group. The profile file beats `application.properties`, and the dev seed runs:
+
+```bash
+java -jar target/orders-0.0.1-SNAPSHOT.jar --spring.profiles.active=local
+```
+
+```text
+2026-12-06T00:55:55.392+07:00  INFO 490252 --- [orders] [           main] com.example.orders.OrdersApplication     : The following 2 profiles are active: "local", "dev"
+2026-12-06T00:55:57.813+07:00  INFO 490252 --- [orders] [           main] com.example.orders.OrderConfig           : orders.max-page-size=10 orders.pricing.currency=EUR
+```
+
+In a second terminal, ask for 50 orders and get 10 of 25:
+
+```bash
+curl -s 'localhost:8080/orders?size=50' | grep -o '"page".*'
+```
+
+```text
+"page":0,"size":10,"totalItems":25}
+```
+
+5. Stop it, then add an environment variable. It beats the profile file:
+
+```bash
+ORDERS_MAXPAGESIZE=200 java -jar target/orders-0.0.1-SNAPSHOT.jar --spring.profiles.active=local
+```
+
+```text
+2026-12-06T00:56:07.223+07:00  INFO 490850 --- [orders] [           main] com.example.orders.OrderConfig           : orders.max-page-size=200 orders.pricing.currency=EUR
+```
+
+6. Add an argument as well. It beats the variable:
+
+```bash
+ORDERS_MAXPAGESIZE=200 java -jar target/orders-0.0.1-SNAPSHOT.jar --spring.profiles.active=local --orders.max-page-size=300
+```
+
+```text
+2026-12-06T00:56:15.521+07:00  INFO 491573 --- [orders] [           main] com.example.orders.OrderConfig           : orders.max-page-size=300 orders.pricing.currency=EUR
+```
+
+7. Now break it. A value over the `@Max(500)` limit stops the service before Tomcat accepts a request:
+
+```bash
+java -jar target/orders-0.0.1-SNAPSHOT.jar --orders.max-page-size=5000
+```
+
+```text
+***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Binding to target com.example.orders.OrderProperties failed:
+
+    Property: orders.maxPageSize
+    Value: "5000"
+    Origin: "orders.max-page-size" from property source "commandLineArgs"
+    Reason: must be less than or equal to 500
+
+
+Action:
+
+Update your application's configuration
+```
+
+The `Origin` line names the source that won, which is the first thing to read when a value is not what you expected. Try `ORDERS_PRICING_CURRENCY=EURO` too: that one fails earlier, in conversion, with `Origin: System Environment Property "ORDERS_PRICING_CURRENCY"` and the reason `The input currency code: "EURO" must have a length of 3 characters`.
+
+## Common mistakes
+
+**Forgetting `@Validated`.** Symptom: `orders.max-page-size=5000` starts cleanly and the first list request scans 5,000 rows. The constraints are only read when the record carries `@Validated` and a validator is on the classpath. Fix: both, and a test that starts the context with a bad value.
+
+**The record is never registered.** Symptom: `Parameter 1 of constructor in com.example.orders.OrderController required a bean of type 'com.example.orders.OrderProperties' that could not be found.` Fix: `@EnableConfigurationProperties(OrderProperties.class)` or `@ConfigurationPropertiesScan`. Do not reach for `@Component` on the record: Spring then tries to construct it as an ordinary bean and fails with `Parameter 0 of constructor in com.example.orders.OrderProperties required a bean of type 'int' that could not be found.`
+
+**Property names used as variable names.** Symptom: `export orders.max-page-size=50` in a startup script fails with `not a valid identifier`, the script carries on, and the service starts with the default. Shells only accept letters, digits and underscores in variable names. Fix: the documented uppercase form, `ORDERS_MAXPAGESIZE`.
+
+**Activating profiles from a profile file.** Symptom: startup fails with `InvalidConfigDataPropertyException: Property 'spring.profiles.active' imported from location 'file [config/application-staging.properties]' is invalid in a profile specific resource`. Fix: set it in `application.properties`, an argument or `SPRING_PROFILES_ACTIVE`, and use a group to activate several.
+
+**An external file nobody knew about.** Symptom: one server uses a different page size from the others, and the jar is identical. A `config/application.properties` beside the jar outranks the packaged one. Fix: read the `Origin` in a binding failure or the Actuator `env` endpoint ([Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability)), and keep per-server values in the environment, where the deployment tooling can see them.
+
+**Secrets in `application-prod.properties`.** Symptom: a secret scanner flags the repository, or worse, it does not. Fix: rotate the key now, then supply it through a variable or a config tree.
+
+## Checklist
+
+- [ ] Every setting a feature needs lives on one `@ConfigurationProperties` record with `@Validated` constraints.
+- [ ] Out-of-range or unconvertible values fail startup, and you have seen the failure message.
+- [ ] `@Value` is used only where a single value or SpEL is genuinely needed.
+- [ ] Deployment manifests use the documented uppercase variable names.
+- [ ] Profile files change values, not which implementation of a bean runs in production.
+- [ ] No secret value exists in the repository, its history or a profile file.
+- [ ] Secrets arrive through variables or a `configtree:` import marked `optional:`.
+- [ ] Nothing logs a secret value at startup or on error.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "application.properties sets orders.max-page-size=100, application-prod.properties sets 50, the container has ORDERS_MAXPAGESIZE=200, and the service starts with --spring.profiles.active=prod. What value is bound?",
+      options: ["50, because the profile file is the most specific", "100, because it is the packaged default", "200, because environment variables outrank every config file"],
+      answer: 2,
+      why: "OS environment variables sit above all config data files, profile-specific or not. The profile file beats only the plain application.properties; an argument would beat the variable.",
+    },
+    {
+      q: "A teammate adds @Max(500) to maxPageSize, sets 5000 in a profile file, and the service starts without complaint. What is most likely missing?",
+      options: ["@Valid on the record component", "@Validated on the record, or a Bean Validation implementation on the classpath", "@ConstructorBinding on the record", "A @Component annotation on the record"],
+      answer: 1,
+      why: "Boot validates configuration properties only when the class has @Validated and a validator is available. @Valid cascades into nested objects; @ConstructorBinding is not needed for a single-constructor record.",
+    },
+    {
+      q: "Startup fails with InvalidConfigDataPropertyException mentioning spring.profiles.active and application-staging.properties. What happened?",
+      options: ["The staging profile name contains an invalid character", "spring.profiles.active was set inside a profile-specific file, which is not allowed", "The staging file is missing", "Two profiles set the same property"],
+      answer: 1,
+      why: "spring.profiles.active, include and group may only be set in non-profile-specific documents. A missing file is simply skipped, and duplicate keys resolve by precedence without an error.",
+    },
+    {
+      q: "Production sets ORDERS_PAYMENTS_APIKEY and also mounts the same key at /run/secrets/orders.payments.api-key imported with configtree. The two values differ after a rotation. Which one does the service use?",
+      options: ["The mounted file, because imports are processed last", "The environment variable, because config trees are config data and rank below variables", "Startup fails because the key is defined twice"],
+      answer: 1,
+      why: "A configtree import is config data, in the same layer as application.properties, so an environment variable with the same name wins. Rotating only the file leaves the old key live, which is why one channel per secret is the rule.",
+    },
+    {
+      q: "Integration tests pass in staging, but in production orders are lost on restart. The code has @Profile(\"prod\") on JpaOrderRepository and @Profile(\"!prod\") on InMemoryOrderRepository. What is the real problem?",
+      options: ["Profiles are evaluated in the wrong order", "The tests never ran the production wiring, so a profile-driven behaviour difference was never exercised", "@Profile cannot be negated", "The prod profile file is missing"],
+      answer: 1,
+      why: "Negated profiles are legal; that is the trap. Staging ran a different repository from production. Keep one implementation per environment-independent role and vary only values.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Externalized configuration](https://docs.spring.io/spring-boot/reference/features/external-config.html), Spring Boot reference. The full precedence list, config data files and imports, config trees, relaxed binding rules and `@ConfigurationProperties` validation.
+- [Profiles](https://docs.spring.io/spring-boot/reference/features/profiles.html), Spring Boot reference. Activation, groups, `@Profile` and where profile properties may be set.
+- [Manage secrets securely in Docker Compose](https://docs.docker.com/compose/how-tos/use-secrets/), Docker documentation. How secrets are mounted as files under `/run/secrets`, which is what a `configtree:` import reads.
+- [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/), Kubernetes documentation. Mounting a Secret as files or variables, and the risks of each.
+- [The Twelve-Factor App: Config](https://12factor.net/config). The original argument for keeping configuration in the environment and out of the code.

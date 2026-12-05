@@ -209,34 +209,34 @@ If callers time out after 2 seconds, every job that waits more than that is fini
     {
       q: "A public API advertises 600 requests per minute and implements it with a Redis counter per key that resets on the minute. A customer's integration occasionally sends about 1,200 requests within a few seconds without being limited. Why?",
       options: [
-        "Redis INCR is not atomic under load",
         "The fixed window resets at the boundary, so 600 at the end of one minute and 600 at the start of the next both pass",
+        "Redis INCR is not atomic under load",
         "The customer is using several API keys",
         "The counter's TTL is being reset on each request",
       ],
-      answer: 1,
+      answer: 0,
       why: "A fixed window only counts within its own window, so a burst that straddles the boundary gets two full allowances. A sliding window counter or token bucket closes the gap; INCR itself is atomic.",
     },
     {
       q: "Every tenant is within quota, but a database slowdown has doubled request latency and the Orders API is timing out. Which control addresses this?",
       options: [
         "Lower every tenant's rate limit by half",
-        "A concurrency limit on the service that rejects new requests quickly when too many are in flight",
         "A larger request queue in front of the service",
         "Switch the gateway from token bucket to sliding window",
+        "A concurrency limit on the service that rejects new requests quickly when too many are in flight",
       ],
-      answer: 1,
+      answer: 3,
       why: "The overload comes from cost per request, not from any caller's rate. A concurrency limit adapts automatically: twice the latency admits half the rate. A bigger queue only converts the overload into more waiting.",
     },
     {
       q: "Workers handle 500 jobs a second and 550 arrive for ten minutes, into an unbounded queue. Callers give up after 5 seconds. Roughly when does every newly queued job start finishing too late?",
       options: [
         "Immediately",
-        "After about 50 seconds",
         "After about 10 minutes",
+        "After about 50 seconds",
         "Never, because the workers keep up on average",
       ],
-      answer: 1,
+      answer: 2,
       why: "The queue grows by 50 jobs a second. A wait of 5 seconds means 2,500 jobs ahead, which takes 2,500 / 50 = 50 seconds to build up. After that, every job waits longer than its caller will.",
     },
     {

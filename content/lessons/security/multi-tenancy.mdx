@@ -1,0 +1,220 @@
+export const reviewed = "2026-12";
+
+Your B2B product runs 3,000 customer organisations on one service fleet and one Postgres cluster. On Monday one customer starts a bulk import, the database's CPU climbs to 95%, and p99 latency rises for all 3,000. On Tuesday a sales call ends with an enterprise prospect asking for their data in the EU, on a database no one else uses. On Wednesday a code review finds a query that filters on a `tenant_id` read from the request body.
+
+Those are the three problems of multi-tenancy: isolation, noisy neighbours and operations at scale. This lesson gives you the isolation spectrum per layer, the mechanisms that make a cross-tenant leak structurally hard rather than merely unlikely, and the operational tooling that lets you move a tenant between tiers when it grows.
+
+## Choose an isolation model per layer, not per product
+
+A **tenant** is the unit of isolation and billing: usually a customer organisation, with its own users, data, configuration and limits. Every request belongs to exactly one tenant, and the system must never let one tenant read, change or slow down another beyond agreed limits.
+
+AWS's SaaS Lens names three models. In the **pool** model tenants share resources and rows carry a tenant id. In the **silo** model a tenant gets dedicated resources, up to a full stack. **Bridge** acknowledges that most systems mix the two: a common bridge design runs pooled compute in front of a schema or database per tenant.
+
+| Model | Cost per tenant | Isolation | Operational load | Suits |
+| --- | --- | --- | --- | --- |
+| Pool (shared everything, `tenant_id` column) | Lowest; capacity is shared | Logical only; one missed filter leaks | One schema, one deploy | Many small tenants, free and self-serve tiers |
+| Bridge (shared compute, schema or database per tenant) | Medium; per-tenant storage overhead | Data separated; compute still shared | Migrations run once per schema | Mid-size tenants, per-tenant restore needs |
+| Silo (dedicated stack) | Highest; idle capacity per tenant | Strongest, including performance | One deploy per tenant, fleet management | Large or regulated tenants who pay for it |
+
+The choice is per layer. A product can pool its API servers, give each enterprise tenant its own database, pool the cache with tenant-prefixed keys and run a dedicated queue consumer group for its largest customer. It is also per tier: free tenants in the pool, enterprise tenants in a silo, all sharing one identity, onboarding and control plane. That last part is what the SaaS Lens says separates a silo SaaS from running a separate copy of the product for each customer.
+
+<Callout kind="decision">
+Start pooled at every layer, with the tenant id designed in from the first table. Make "move this tenant to a dedicated database" a supported operation early. Silo a layer when a tenant's load, contract or regulator requires it, not before.
+</Callout>
+
+## Make cross-tenant leaks structurally hard
+
+In a pooled system a cross-tenant leak is one forgotten `WHERE` clause. The goal is a design where forgetting is caught by the structure, not by code review.
+
+**Derive tenant context from the authenticated identity, never from request parameters.** The tenant comes from the verified session or token (a `tenant_id` claim, or the user's membership looked up at login). A `tenantId` in the path, query string, body or a header the client controls is input to validate against that context, never a source of it. If users belong to several tenants, the selected tenant is checked against their memberships on every request.
+
+**Set it in one place.** Middleware resolves the tenant once per request and puts it in a request context that every repository, cache client, queue producer and logger reads. Handlers never pass a tenant id around by hand.
+
+**Scope every query.** The repository layer adds `tenant_id = $current` to every statement, and composite keys lead with the tenant: `PRIMARY KEY (tenant_id, id)`. This also makes per-tenant indexes efficient and prepares the table for partitioning by tenant later.
+
+**Back it with Postgres row-level security.** A policy on the table makes the database refuse rows from other tenants even when the application forgets the filter:
+
+```sql
+CREATE TABLE invoices (
+  tenant_id    uuid   NOT NULL,
+  id           uuid   NOT NULL DEFAULT gen_random_uuid(),
+  amount_cents bigint NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;  -- applies to the table owner too
+
+CREATE POLICY tenant_isolation ON invoices
+  USING      (tenant_id = current_setting('app.tenant_id')::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);
+
+-- Per request, inside the transaction. The third argument (true) makes the
+-- setting transaction-local, so a pooled connection cannot carry it over.
+BEGIN;
+SELECT set_config('app.tenant_id', $1, true);
+SELECT * FROM invoices WHERE id = $2;
+COMMIT;
+```
+
+`USING` filters the rows a statement can see or target; `WITH CHECK` rejects inserts and updates that would write a row for another tenant. If the setting was never set, or was reset to an empty string, `current_setting` or the `uuid` cast raises an error, so the query fails instead of returning rows. Three details decide whether this works. The PostgreSQL documentation states that superusers and roles with `BYPASSRLS` always bypass row security, and table owners do too unless the table has `FORCE ROW LEVEL SECURITY`, so the application must connect as a separate, unprivileged role. A plain `SET` is session-scoped and survives on a connection returned to a pool, which hands the next request someone else's tenant; use the transaction-local form. And a table with RLS enabled but no policy returns nothing at all, which is the right default.
+
+**Carry the tenant id everywhere data goes.** Each of these is a place a leak has a path:
+
+| Where | Pattern | What goes wrong without it |
+| --- | --- | --- |
+| Cache keys | `t:{tenant}:invoice:{id}` | Tenant B is served tenant A's cached object for the same id |
+| Queue messages | Tenant id in the envelope, re-established by the consumer | A worker runs a job with no tenant context, or the last one's |
+| Object storage | `tenants/{tenant}/exports/...`, with access policies on the prefix | A signed URL or listing crosses tenants |
+| Logs and traces | Tenant id on every line and span | You cannot answer "which tenants were affected" during an incident |
+| Search indexes | Tenant filter enforced in the query layer, or an index per tenant | Search results include other tenants' documents |
+
+The [authorization lesson](/learn/security/authorization) covers the checks inside a tenant: which users may do what. Tenant isolation is the invariant underneath that must hold even when those checks are wrong.
+
+## Contain noisy neighbours
+
+Sharing capacity means one tenant's spike is everyone's latency. The defences work at increasing cost.
+
+**Per-tenant rate limits and quotas.** Limit requests per second per tenant at the gateway, and limit expensive things (exports, imports, concurrent jobs, storage) with quotas. Return 429 with `Retry-After`. The [rate limiting lesson](/learn/distributed/rate-limiting-and-backpressure) covers the algorithms; the point here is the key, which is the tenant.
+
+**Fair scheduling for background work.** One shared FIFO queue lets a tenant who enqueues 200,000 jobs delay everyone behind them. Give each tenant its own logical queue and let workers take from tenants in round-robin or weighted turns, so a large backlog slows only its owner.
+
+**Workload isolation for the largest tenants.** Move the biggest tenants to dedicated worker pools, database instances or a full silo. Shuffle sharding, described in the Amazon Builders' Library, assigns each tenant to a small random combination of workers from a larger fleet, so a tenant that poisons its workers shares all of them with very few other tenants.
+
+**The hot-tenant partition.** Sharding by `tenant_id` keeps a tenant's data together, which is what you want for queries, until one tenant is big. Assume 16 shards and one tenant with 30% of all rows, the rest spread evenly:
+
+```text
+big tenant's shard = 30% + 70% / 16 = 30% + 4.4% = 34.4% of rows
+every other shard  = 4.4% of rows
+ratio              = 34.4 / 4.4, about 8 times
+```
+
+That shard runs out of disk and CPU eight times sooner. The fixes are to give that tenant a dedicated shard or database, or to shard its data by a finer key such as `(tenant_id, project_id)`. The [partitioning lesson](/learn/data/partitioning-and-sharding) covers hot keys and rebalancing in general.
+
+<ArchDiagram
+  title="Routing by tenant: pool, limits and a silo"
+  nodes={[
+    { id: "client", label: "Tenant client", kind: "client", col: 1, row: 2 },
+    { id: "gw", label: "Gateway and tenant router", kind: "gateway", col: 2, row: 2, note: "placement map" },
+    { id: "limits", label: "Per-tenant limits", kind: "cache", col: 2, row: 1, note: "token bucket each" },
+    { id: "pool", label: "Pooled service", kind: "service", col: 3, row: 2 },
+    { id: "pooldb", label: "Shared Postgres", kind: "database", col: 4, row: 2, note: "RLS on tenant_id" },
+    { id: "silo", label: "Silo stack, tenant X", kind: "service", col: 3, row: 4 },
+    { id: "silodb", label: "Dedicated database", kind: "database", col: 4, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "gw", label: "request", both: true },
+    { from: "gw", to: "limits", label: "take token", both: true },
+    { from: "gw", to: "pool", label: "route", both: true },
+    { from: "pool", to: "pooldb", label: "query", both: true },
+    { from: "gw", to: "silo", label: "tenant X", via: "v", both: true },
+    { from: "silo", to: "silodb", label: "query", both: true },
+  ]}
+  steps={[
+    { title: "Pooled request", text: "The router reads the tenant from the verified token, takes a token from that tenant's bucket and forwards to the shared service, which sets the tenant on the transaction so RLS scopes every query.", path: ["client", "gw", "limits", "gw", "pool", "pooldb"] },
+    { title: "Noisy tenant limited", text: "A tenant running a bulk import has emptied its bucket. The gateway answers 429 with Retry-After before the request reaches shared capacity, so the other tenants see no change.", path: ["client", "gw", "limits"] },
+    { title: "Large tenant to silo", text: "The placement map says tenant X lives in its own stack. Same identity, same gateway, same limits, but compute and data are dedicated, so its load and its data stay apart.", path: ["client", "gw", "limits", "gw", "silo", "silodb"] },
+  ]}
+  caption="Placement is data in the router, so moving a tenant between pool and silo is a change to one map entry after the data has moved."
+/>
+
+## Operate per tenant
+
+Multi-tenancy multiplies every operational task by the tenant count, so tooling has to work per tenant from day one.
+
+**Metrics and cost attribution.** Tag request logs, traces and usage events with the tenant id, and roll them up into per-tenant request rate, error rate, latency, storage and compute. Be careful with metrics systems: a tenant id as a label on every time series multiplies series count by the number of tenants. Keep tenant labels on a few key metrics, or report the top tenants by usage and aggregate the rest. Per-tenant cost lets you price tiers from data and spot a tenant on a plan that loses money.
+
+**Migrations across thousands of schemas.** In a bridge model one schema change becomes thousands. Assume 5,000 tenant schemas and a migration that takes 2 seconds each: run serially that is 10,000 seconds, about 2.8 hours, during which old and new schemas coexist. Run them with bounded concurrency, record the schema version per tenant, make the application work with both versions, and treat a failure on schema 3,412 as normal and resumable. The [zero-downtime migrations lesson](/learn/reliability/zero-downtime-migrations) covers the expand and contract pattern this relies on.
+
+**Backup, restore, export and deletion per tenant.** In a pool, backups are per database, so restoring one tenant's accidentally deleted data means restoring the whole database to a side instance and copying that tenant's rows back. Build and rehearse that tool before you need it. Export (a customer leaving, or a legal request) and deletion must reach every store that holds tenant data: database, object storage, search index, caches, analytics and backups, which is why the tenant id has to be on all of it. The [privacy and retention lesson](/learn/security/privacy-and-data-lifecycle) covers deletion through backups.
+
+## Residency and tiering as tenants grow
+
+**Data residency.** Some customers require their data to stay in a region. Give each tenant a home region in the tenant catalog, deploy a regional copy of the data plane, and route each request to the tenant's region at the edge. The control plane that stays global (the tenant directory, billing, identity lookups) must hold only what is allowed to cross borders, so decide what it stores deliberately. Check what leaves the region in logs, traces, backups and support tooling too.
+
+**Tiering.** Map product tiers to isolation levels: free and self-serve tenants in the pool, business tenants in the pool with higher limits or a dedicated database, enterprise tenants in a silo in their region. Tenants move up as they grow, so a **tenant move** is a core operation: copy the tenant's data to the new placement, keep it in sync or freeze writes briefly, switch the placement map, verify row counts and checksums, then delete the old copy. A move you have run a hundred times on small tenants is safe to run on a large one.
+
+<Callout kind="note">
+The [multi-tenant data layer exercise](/practice/multi-tenant-database) asks you to design exactly this: pooled storage with row-level security, a path to dedicated databases and per-tenant restore. Try it after this lesson.
+</Callout>
+
+## Failure modes
+
+**Tenant id from the request.** A handler trusts `tenantId` from the body or a header, and any user can read any tenant by changing it. Derive tenant from the verified identity in middleware and reject mismatches.
+
+**Pooled connection carries the last tenant.** A session-level `SET app.tenant_id` stays on a connection returned to the pool, and the next request runs as the previous tenant. Use the transaction-local setting and open a transaction per request.
+
+**RLS silently bypassed.** The application connects as the table owner or a role with `BYPASSRLS`, so every policy is ignored and tests that run as the same role pass. Use a dedicated unprivileged role, `FORCE ROW LEVEL SECURITY`, and a test that reads another tenant's row and expects nothing.
+
+**Cache key without tenant.** `invoice:42` exists for two tenants and one sees the other's. Prefix every key with the tenant and lint for keys built without it.
+
+**One tenant starves the rest.** A bulk job floods a shared queue or database. Per-tenant rate limits, per-tenant queues with fair scheduling, and dedicated capacity for the largest tenants.
+
+**Restore that cannot target one tenant.** A customer deletes a project and the only option is restoring the whole database to last night. Build and rehearse a per-tenant restore path from a side instance.
+
+## Checklist
+
+- [ ] The tenant is resolved from the authenticated identity in one middleware, never from request parameters.
+- [ ] Every tenant-owned table has `tenant_id` leading its primary key and an RLS policy with `FORCE ROW LEVEL SECURITY`.
+- [ ] The application's database role is not the table owner, a superuser or `BYPASSRLS`.
+- [ ] The tenant setting is transaction-local, and a test proves a pooled connection does not leak it.
+- [ ] Cache keys, queue messages, object paths, search queries and log lines all carry the tenant id.
+- [ ] Rate limits and quotas are keyed by tenant, and background queues schedule fairly across tenants.
+- [ ] A placement map routes each tenant to its pool, silo and region, and a tenant move has been rehearsed.
+- [ ] Per-tenant usage and cost are reported, without a tenant label on every metric series.
+- [ ] Schema migrations across tenants are resumable and record the version per tenant.
+- [ ] Per-tenant restore, export and deletion have been tested end to end.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Your API reads the tenant from an X-Tenant-Id header set by the frontend, and every query filters on it. Is that sufficient isolation?",
+      options: [
+        "Yes, every query is filtered by tenant",
+        "No, the client controls the header, so any user can name any tenant; derive the tenant from the verified identity",
+        "Yes, as long as the header is sent over TLS",
+        "No, the tenant should be in the query string instead",
+      ],
+      answer: 1,
+      why: "Filtering is only as good as the value filtered on. A header, path or body value is attacker-controlled input; TLS protects it in transit but not from the user who sends it. The tenant must come from the session or token and be checked against memberships.",
+    },
+    {
+      q: "You enable row-level security on every table, but an integration test shows tenant A can still read tenant B's rows. The app connects as the role that ran the migrations. What is the likely cause?",
+      options: [
+        "The policy needs WITH CHECK as well as USING",
+        "The connecting role owns the tables, and owners bypass RLS unless FORCE ROW LEVEL SECURITY is set",
+        "RLS only applies to INSERT statements",
+        "Postgres caches query plans across tenants",
+      ],
+      answer: 1,
+      why: "Per the PostgreSQL documentation, table owners normally bypass row security, as do superusers and BYPASSRLS roles. Connect as a separate unprivileged role and set FORCE ROW LEVEL SECURITY. WITH CHECK governs writes, not this read.",
+    },
+    {
+      q: "You shard by tenant_id across 10 shards. One tenant holds 46% of all rows; the rest are spread evenly. Roughly how much more data does that tenant's shard hold than the others?",
+      options: ["About 1.5 times", "About 4.6 times", "About 9 times", "About 46 times"],
+      answer: 2,
+      why: "Each shard gets 54% / 10 = 5.4% from the other tenants, so the big tenant's shard holds 46% + 5.4% = 51.4%, about 9.5 times 5.4%. More shards do not help; the tenant needs its own shard or a finer shard key.",
+    },
+    {
+      q: "Free-tier tenants occasionally run huge exports that slow everyone's background jobs, which share one FIFO queue. What is the most direct fix?",
+      options: [
+        "Move every tenant to a silo",
+        "Add more workers to the shared queue",
+        "Give each tenant a logical queue with fair scheduling across tenants, plus an export quota per tier",
+        "Raise the job timeout",
+      ],
+      answer: 2,
+      why: "Fair scheduling bounds how much one tenant's backlog delays others, and a quota caps the expensive operation. More workers only shortens the queue until the next bigger export; silos for free tenants cost far more than the problem.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Silo, pool, and bridge models](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/silo-pool-and-bridge-models.html), AWS Well-Architected SaaS Lens. The three models and why most systems mix them per service.
+- [SaaS Architecture Fundamentals](https://docs.aws.amazon.com/whitepapers/latest/saas-architecture-fundamentals/saas-architecture-fundamentals.html), AWS whitepaper. Control plane versus application plane, onboarding and tiering.
+- [Row security policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html), PostgreSQL documentation. `USING`, `WITH CHECK`, default deny and who bypasses policies.
+- [Workload isolation using shuffle-sharding](https://aws.amazon.com/builders-library/workload-isolation-using-shuffle-sharding/), Amazon Builders' Library. How assigning tenants to random worker combinations shrinks the blast radius.
+- [Architect multitenant solutions on Azure](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/overview), Azure Architecture Center. Tenancy models, noisy neighbours and per-tenant operations, from a second vendor's view.

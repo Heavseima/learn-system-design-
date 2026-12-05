@@ -1,0 +1,265 @@
+export const reviewed = "2026-12";
+
+Users say the invoice assistant's answers are too long. An engineer adds "be concise" to the prompt, tries six invoices, likes what they see and ships on Friday. On Monday the finance team reports that the extracted due dates are missing on a fraction of invoices: the shorter answers dropped a field the downstream parser needed. Nobody can say how large the fraction is, when it started or which prompt version caused it, because nothing recorded the prompt version per request.
+
+A prompt is code, a model identifier is a dependency version, and both change behaviour in ways you cannot see by reading the diff. The output is also non-deterministic, so six examples tell you almost nothing. You need what every other kind of code has: a test suite that runs before release, and telemetry that explains production.
+
+This lesson covers building an eval set, choosing graders, gating releases offline and measuring online without fooling yourself, evaluating retrieval and generation separately, and tracing every LLM request.
+
+## Evals are the test suite
+
+An eval is a set of inputs, the model system under test, and a grader that scores each output. It differs from a unit test in three ways, and each shapes the design.
+
+- **Outputs vary.** The same input can pass on one run and fail on the next, so results are rates with error bars, not booleans.
+- **Correctness is often a judgement.** "Is this summary faithful" needs a rubric, and someone or something to apply it.
+- **Changes are global.** A prompt edit aimed at verbose answers can change extraction, tone and refusals at once. The suite has to cover every behaviour you care about, not only the one you are changing.
+
+Treat any change to a prompt, a model identifier, sampling settings, the tool list or the retrieval pipeline as a release that needs the suite to pass.
+
+## Build the eval set from real traffic and real failures
+
+Synthetic examples written at a desk test what you already thought of. The valuable cases come from production.
+
+**Sources.** Sample production traces, stratified by intent or customer segment so rare but important cases are present. Add every bug report and incident as a case with its expected behaviour. Add edge cases deliberately: empty input, very long input, other languages, adversarial instructions, inputs that should be refused.
+
+**Size.** Start with 50 to 100 cases you have read and labelled yourself; it is enough to catch gross regressions and teaches you what failure looks like. Grow it per feature as failures arrive. How large it must be depends on the smallest change you want to detect, which the statistics section below makes concrete.
+
+**Coverage.** Tag each case with its slice (intent, language, document type) and report results per slice. An average that holds steady can hide one slice falling from 95% to 70%.
+
+**Held-out discipline.** Split the set. Iterate on prompts against a development set; run the held-out test set only at release. If you tune until the held-out set passes, it becomes a development set and stops predicting production. Refresh it from new traffic every few months.
+
+**Labelling.** Write the rubric before labelling: what makes an answer correct, acceptable or wrong, with examples of each. Have two people label a shared subset and compare. Where they disagree, the rubric is ambiguous, and so will be any grader you build from it.
+
+## Graders, and how each one misleads you
+
+| Grader | Strengths | Failure modes |
+| --- | --- | --- |
+| Exact or programmatic checks | Fast, free, deterministic: valid JSON, schema match, field equals label, tool called with right arguments, SQL runs | Only covers what can be checked mechanically; brittle to harmless variation in wording |
+| Reference-based metrics | Cheap comparison to a gold answer: string overlap, embedding similarity | Rewards resemblance, not correctness; a fluent wrong answer can score well, a correct rephrasing badly |
+| Model-graded rubric | Scales judgement: faithfulness, helpfulness, tone, policy adherence | Biased and inconsistent unless validated; drifts when its own model changes; costs tokens |
+| Human review | The ground truth for judgement calls; finds failure types nobody wrote down | Slow, expensive, inconsistent between reviewers without a rubric |
+
+Use the cheapest grader that measures the property. Most features need several: programmatic checks for structure, a model grader for judgement, and humans to calibrate the model grader and review a sample.
+
+### Validate a model grader before you trust it
+
+A model grader is a classifier, so measure it like one. Have humans label 100 to 200 outputs pass or fail using the rubric, run the grader on the same outputs, and compare. Illustrative numbers:
+
+```text
+200 human-labelled outputs: 40 fail, 160 pass
+grader flags 30 of the 40 failures       recall on failures   = 30 / 40  = 75%
+grader flags 10 of the 160 passes        false positive rate  = 10 / 160 = 6.25%
+```
+
+This grader misses a quarter of real failures. Whether that is acceptable depends on the cost of a missed failure; improve the rubric, give the grader the reference answer, or ask for a short justification before the verdict, then re-measure. Zheng et al.'s study of LLM-as-a-judge documents position bias, verbosity bias and self-enhancement bias in model graders, so randomise answer order in pairwise comparisons and do not let a model grade its own output unchecked. Pin the grader's model identifier and prompt version: a grader that changes silently moves every score.
+
+## Offline gates, online evaluation and honest statistics
+
+**Offline evals in CI.** Every change runs the suite. The gate compares the candidate to the current production version on the same cases and blocks on any slice that regresses beyond noise, on any failure of a must-pass case (the incident regressions), and on cost or latency per request rising past a limit.
+
+**Online evaluation** answers what offline cannot: how real users and real inputs respond.
+
+- **Shadow.** Send a copy of production requests to the candidate, discard its output, grade both. No user risk; doubles the model cost for the sampled traffic; cannot measure user reaction.
+- **Canary.** Route a small share of traffic to the candidate and watch the production signals below, with automatic rollback, as in [Safe deploys and progressive delivery](/learn/reliability/safe-deploys).
+- **A/B test.** Randomise users, not requests, between versions and compare product metrics such as task completion, retries and escalations to a human.
+
+### Statistics that stop you fooling yourself
+
+A pass rate on a finite set is an estimate. With `n` cases and pass rate `p`, its standard error is `sqrt(p(1 - p) / n)`:
+
+```text
+n = 200, p = 0.85
+SE = sqrt(0.85 * 0.15 / 200) = sqrt(0.000638) = 0.025
+95% interval = 0.85 +/- 1.96 * 0.025 = 0.85 +/- 0.05
+
+difference between two independent runs: SE = sqrt(2) * 0.025 = 0.036, +/- 0.07
+cases needed for +/- 0.02 at p = 0.85: 1.96^2 * 0.1275 / 0.02^2 = about 1,225
+```
+
+So on 200 cases, an 85% that becomes 82% is indistinguishable from noise. Three habits make results trustworthy, and Miller's "Adding Error Bars to Evals" sets out the method in detail.
+
+1. **Compare paired.** Run both versions on the same cases and analyse the per-case differences. Case difficulty cancels out, which narrows the interval considerably compared with two independent averages.
+2. **Repeat runs.** Sample each case several times (three to five is common) at production temperature. That measures the model's own variance, and a case that passes 2 times in 5 is a finding in itself.
+3. **Decide the threshold before you look.** Write down the slice, metric and minimum detectable change before running, so a lucky run does not become the release decision.
+
+<ArchDiagram
+  title="The eval and release loop"
+  nodes={[
+    { id: "change", label: "Prompt or model change", kind: "client", col: 1, row: 1 },
+    { id: "ci", label: "Eval gate in CI", kind: "worker", col: 2, row: 2 },
+    { id: "evalset", label: "Eval set", kind: "database", col: 1, row: 2, note: "held-out, by slice" },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 3, row: 2 },
+    { id: "cand", label: "Candidate", kind: "model", col: 4, row: 2, note: "pinned model id" },
+    { id: "grader", label: "Grader model", kind: "model", col: 3, row: 1, note: "pinned, validated" },
+    { id: "canary", label: "Canary", kind: "service", col: 2, row: 3, note: "5% of traffic" },
+    { id: "traces", label: "Traces and feedback", kind: "storage", col: 2, row: 4 },
+  ]}
+  edges={[
+    { from: "change", to: "ci", label: "PR, verdict", both: true },
+    { from: "ci", to: "evalset", label: "cases", both: true },
+    { from: "ci", to: "gw", label: "run", both: true },
+    { from: "gw", to: "cand", label: "infer", both: true },
+    { from: "gw", to: "grader", label: "grade", both: true },
+    { from: "ci", to: "canary", label: "release" },
+    { from: "canary", to: "gw", label: "live traffic", both: true },
+    { from: "canary", to: "traces", label: "spans" },
+    { from: "traces", to: "evalset", label: "new cases", style: "async" },
+  ]}
+  steps={[
+    { title: "Change passes", text: "CI runs the candidate and the production version on the held-out cases, several samples each, and grades both. No slice regresses beyond its threshold, so the change goes to a canary whose traces feed the dashboards.", path: ["change", "ci", "evalset", "ci", "gw", "cand", "gw", "grader", "gw", "ci", "canary", "traces"] },
+    { title: "Change regresses", text: "The average holds, but the invoice slice drops six points with a paired interval that excludes zero. The gate blocks the merge and reports the failing cases to the author.", path: ["change", "ci", "evalset", "ci", "gw", "cand", "gw", "grader", "gw", "ci", "change"] },
+    { title: "Production teaches", text: "A failure reported by a user is found in the traces, labelled and added to the eval set, so the next change is tested against it.", path: ["canary", "traces", "evalset"] },
+  ]}
+  caption="The eval set grows from production, and every change reaches production only through it."
+/>
+
+## Evaluate retrieval and generation separately
+
+In a retrieval-augmented system, a wrong answer has two possible causes, and an end-to-end score cannot tell you which.
+
+- **Retrieval.** For each eval question, label which documents or chunks contain the answer. Measure recall at k (did the right chunk appear in the top k) and the rank of the first relevant result. These are cheap, deterministic metrics, and they catch a chunking or embedding change before any model call.
+- **Generation.** Fix the context to known-good retrieved chunks and grade the answer for correctness and faithfulness to that context. This isolates the prompt and model from retrieval quality.
+- **End to end.** Run the full pipeline on a smaller set to catch interaction effects.
+
+When the end-to-end score drops, the component scores tell you which team owns the fix. The pipeline itself is covered in [Retrieval-augmented generation, end to end](/learn/ai-systems/rag-pipelines).
+
+## Trace every LLM request
+
+Logs of the final answer do not explain a bad answer. Instrument each request as a trace, following [Observability: metrics, logs and traces](/learn/reliability/observability): a root span for the request, a child span for retrieval (query, top k, document ids, scores), a span for every model call and a span for every tool call.
+
+On every model-call span record the requested and returned model identifiers, the prompt name and version, input, cached and output tokens, cost, time to first token and total latency, finish reason, and the tenant and feature. OpenTelemetry defines semantic conventions for generative AI. As of December 2026 they live in their own repository, had a first standalone release (v0.1.0) in November 2026, and are marked Development, so names can still change; pin the version your instrumentation targets.
+
+```text
+span "chat model-x-2026-09-01"
+  gen_ai.operation.name               chat
+  gen_ai.request.model                model-x-2026-09-01
+  gen_ai.response.model               model-x-2026-09-01
+  gen_ai.prompt.name                  invoice-extract
+  gen_ai.prompt.version               14
+  gen_ai.usage.input_tokens           6100
+  gen_ai.usage.cache_read.input_tokens 1200
+  gen_ai.usage.output_tokens          350
+  gen_ai.response.finish_reasons      ["stop"]
+  app.cost_usd                        0.0236   (computed from your price table)
+  app.tenant_id                       t_481
+```
+
+Tool calls get their own spans (operation name `execute_tool` in the conventions). Prompt and response content is opt-in in the conventions for good reason: it contains user data. Store it separately from spans, redacted, with a short retention period and access control, and sample it rather than keeping all of it.
+
+<Callout kind="production">
+Compute cost per span from token counts and a versioned price table you own, and record it at write time. Recomputing from a price table changed later rewrites history, and reconciling with the provider's invoice is then guesswork.
+</Callout>
+
+## Production signals, drift and versioning
+
+Watch these per feature, per model and per prompt version:
+
+- **User feedback**: thumbs, edits to the output, regenerate clicks, abandonment, escalation to a human. Explicit ratings are sparse and skewed toward unhappy users; behavioural signals are denser.
+- **Refusal rate** and **fallback rate** (requests served by a secondary model or a canned response).
+- **Guardrail triggers** and **output validation failures**: schema failures, policy blocks, repair retries.
+- **Output length distribution** and **finish reason**: a jump in `length` means truncation.
+- **Online grader scores** on a sample of live traffic.
+
+**Drift after a provider model update.** Some model identifiers are aliases that move to newer snapshots, and providers also deprecate and retire versions on published schedules. Pin the exact identifier your evals ran against, alert when the `response.model` on spans differs from what you requested, and treat every identifier change as a release that goes through the gate.
+
+**Prompt versioning.** Store prompts as versioned, immutable artefacts in the repository or a prompt registry, deploy them like code, record the version on every span, and roll back by version. "Which prompt produced this answer" must be answerable for any request in the retention window.
+
+## Failure modes
+
+**Vibe-check releases.** A handful of examples looks better and the change ships; a different behaviour regresses unseen. Gate every prompt and model change on the suite, per slice.
+
+**Overfitted eval set.** The team tuned against the test set until it passed, and production disagrees. Keep a held-out set and refresh it from traffic.
+
+**Unvalidated model grader.** Scores move because the grader is biased or its model changed. Measure agreement with human labels and pin the grader version.
+
+**Noise read as signal.** A 3-point change on 200 cases is celebrated or blocked. Paired comparisons, repeated samples and a threshold set in advance.
+
+**Silent model change.** An alias moved to a new snapshot and behaviour shifted. Pin identifiers and alert on mismatched response models.
+
+**Unexplainable answer.** Nothing recorded which prompt, model or retrieved documents produced it. Trace every request with versions and retrieval results.
+
+<Callout kind="failure">
+Logging full prompts and responses into the general log pipeline puts customer data into a system with broad access and long retention. Keep content out of span attributes by default and in a separate, access-controlled store.
+</Callout>
+
+## Checklist
+
+- [ ] The eval set is built from production samples and every reported failure, tagged by slice.
+- [ ] A held-out test set is run only at release and refreshed from new traffic.
+- [ ] A written rubric exists, and two labellers agree on a shared subset.
+- [ ] Each model grader has a measured agreement with human labels and a pinned model and prompt version.
+- [ ] CI blocks a prompt or model change on per-slice regressions beyond a pre-set threshold, using paired comparison and repeated samples.
+- [ ] Retrieval has its own metrics on labelled relevant documents, separate from answer quality.
+- [ ] Every request is a trace with spans for retrieval, each model call and each tool call, carrying tokens, cost, latency, model and prompt version.
+- [ ] Model identifiers are pinned, and a mismatch between requested and returned model raises an alert.
+- [ ] Refusal, fallback, guardrail and validation-failure rates are on a dashboard per prompt version.
+- [ ] Prompt and response content is stored separately from spans, redacted, access-controlled and time-limited.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A prompt change moves the pass rate on a 200-case eval set from 85% to 82%, from one run of each version. What should you conclude?",
+      options: [
+        "The change regressed quality by 3 points and must be reverted",
+        "The difference is within noise; rerun as a paired comparison with several samples per case before deciding",
+        "The change improved quality, because shorter prompts are better",
+        "The eval set is broken and should be replaced",
+      ],
+      answer: 1,
+      why: "On 200 cases the 95% interval on each rate is about plus or minus 5 points, and about 7 for the difference of two independent runs. Paired, repeated runs on the same cases narrow that enough to decide.",
+    },
+    {
+      q: "Your model grader agrees with humans on 92% of outputs overall, but humans marked only 10% of outputs as failures. Why might 92% agreement still be inadequate?",
+      options: [
+        "Because 92% is below the industry standard of 99%",
+        "Because model graders cannot be used for pass or fail judgements",
+        "Because agreement should be measured against another model, not humans",
+        "Because a grader that passes almost everything can reach high agreement while missing most failures; measure recall on failures",
+      ],
+      answer: 3,
+      why: "With 10% failures, a grader that passes everything scores 90% agreement. What matters is how many real failures it catches and how many passes it wrongly flags.",
+    },
+    {
+      q: "Answer quality on a RAG assistant dropped after a release that changed both the chunking and the prompt. What tells you which change caused it fastest?",
+      options: [
+        "A larger end-to-end eval set",
+        "Retrieval recall at k on labelled questions, plus generation graded on fixed known-good context",
+        "User thumbs-down rate over the next week",
+        "Asking the model which change it prefers",
+      ],
+      answer: 1,
+      why: "Component evals separate the two causes: if recall at k fell, chunking is responsible; if answers on fixed context got worse, the prompt is. A bigger end-to-end set measures the same mixture more precisely.",
+    },
+    {
+      q: "Spans show requests to an alias returning a different response model since Tuesday, and refusal rate rose the same day. Nobody deployed. What happened, and what prevents it?",
+      options: [
+        "The alias moved to a new snapshot; pin exact model identifiers and alert when the returned model differs from the requested one",
+        "A provider outage; add a fallback model",
+        "A prompt injection attack; add a guardrail",
+        "Random variation; widen the alert threshold",
+      ],
+      answer: 0,
+      why: "The changed response model on the spans is the evidence. Pinning makes model changes your release decision, and the mismatch alert catches anything that still slips through.",
+    },
+    {
+      q: "You want to know whether a new model reduces escalations to human agents before switching everyone. Offline evals already pass. Which online method answers the question?",
+      options: [
+        "Shadow traffic graded by a model",
+        "Re-running the offline suite with more samples",
+        "An A/B test that randomises users between versions and compares escalation rates",
+        "A canary at 1% watched for error rates only",
+      ],
+      answer: 2,
+      why: "Escalation is a user reaction, so users must see the new version; shadow output is never shown to anyone. A canary watching only errors limits blast radius but does not measure the product outcome.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Your AI Product Needs Evals](https://hamel.dev/blog/posts/evals/) (Hamel Husain, 2024). A practitioner's account of building eval sets from traces, layering assertion, model and human evals, and the iteration loop around them.
+- [Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena](https://arxiv.org/abs/2306.05685) (Zheng et al., 2023). Agreement between model and human judges, and the position, verbosity and self-enhancement biases.
+- [Adding Error Bars to Evals](https://arxiv.org/abs/2411.00640) (Miller, 2024). Standard errors, clustered and paired analysis, and resampling for language model evaluations.
+- [OpenTelemetry semantic conventions for generative AI](https://github.com/open-telemetry/semantic-conventions-genai). Span, metric and event definitions for model calls, tool execution, retrieval and agents, with their stability status.

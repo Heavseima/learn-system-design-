@@ -1,0 +1,214 @@
+export const reviewed = "2026-12";
+
+Traffic grew 10% last quarter and the cloud bill grew 40%. Finance asks which feature caused it. Nobody can answer, because the bill is organised by service type (compute, database, data transfer) and your product is organised by feature and customer. Three weeks of spreadsheet work later, the answer is a new AI summary feature, a debug log level left on after an incident, and traffic between availability zones that nobody knew was billed.
+
+Cost is a property of the design, like latency and availability. It is set mostly by decisions made early (what runs where, what gets stored, what crosses a network boundary) and it is cheap to measure and expensive to retrofit. This lesson shows you how to state cost as a unit number, where bills usually go, which architectural levers move them, and how to see spending by team and feature before finance asks.
+
+## Cost as a unit number
+
+"The bill is $30,000 a month" tells you nothing about whether the system is efficient. A unit cost does: what one request, one active user or one tenant costs you. Unit costs let you compare against revenue, spot a regression in a deploy, and price a plan.
+
+Here is an illustrative month for a document service with an AI summary feature. **Every price below is an assumed figure for the arithmetic, not any provider's current price.** Use your own provider's pricing page for real numbers.
+
+```text
+Workload: 300M requests, 200,000 monthly active users, 400 tenants,
+          2M AI summaries
+
+Compute        30 instances x $150 (assumed)                  =  $4,500
+Database       managed Postgres, primary + standby (assumed)  =  $3,000
+Egress         40,000 GB x $0.05 per GB (assumed)             =  $2,000
+Observability  6,000 GB logs ingested x $0.50 per GB (assumed)=  $3,000
+Model calls    per summary: 1,500 input tokens x $3/M
+               + 300 output tokens x $15/M = $0.009 (assumed)
+               2M x $0.009                                     = $18,000
+Total                                                          = $30,500
+
+Per 1,000 requests   $30,500 / 300,000      = $0.10
+Per active user      $30,500 / 200,000      = $0.15
+Per tenant (mean)    $30,500 / 400          = $76
+```
+
+The averages hide the decision. Suppose one tenant generates 800,000 of the 2 million summaries. Its model cost alone is 800,000 × $0.009 = $7,200 a month. If its plan costs $500 a month, that customer is losing you money on one feature, and no amount of compute tuning will fix it. The fix is a product decision: a summary quota per plan, a cheaper model for long documents, or a higher tier.
+
+<Callout kind="rule">
+Pick the unit your business sells. Per request suits an API priced by call, per active user suits consumer products, per tenant suits B2B plans. Track it on the same dashboard as latency, and alert when it moves after a deploy.
+</Callout>
+
+## Where the bill usually goes
+
+The large line items are predictable. The surprises come from the ones that scale with something other than traffic.
+
+| Driver | Why it surprises | The usual lever |
+| --- | --- | --- |
+| Compute | Sized for a peak that happens two hours a day, then never revisited | Right-size from utilisation, autoscale, commitments for the floor |
+| Managed databases | Billed by provisioned size and storage, not use; replicas and standbys multiply it | Right-size, fewer idle replicas, archive cold rows |
+| Data transfer and egress | Internet egress, cross-zone and cross-region traffic and NAT processing are billed per GB on several major clouds, and nobody owns them | Keep chatty paths in one zone, CDN offload, compress |
+| Storage | Grows forever: snapshots, old object versions, logs nobody reads | Lifecycle rules, tiering, retention limits |
+| Observability | Log and trace volume grows with traffic and verbosity; high-cardinality metrics bill per series | Sampling, log levels, retention tiers, cardinality limits |
+| Model calls for AI features | Billed per token; cost grows with prompt length, retries and agent loops, not request count | Shorter prompts, prompt caching, smaller models for easy cases |
+
+<ArchDiagram
+  title="Where a request's cost accrues"
+  nodes={[
+    { id: "users", label: "Users", kind: "client", col: 1, row: 2 },
+    { id: "cdn", label: "CDN", kind: "balancer", col: 2, row: 2, note: "egress per GB" },
+    { id: "objects", label: "Object storage", kind: "storage", col: 2, row: 3, note: "per GB-month" },
+    { id: "api", label: "Document API", kind: "service", col: 3, row: 2, note: "instance-hours" },
+    { id: "model", label: "Model API", kind: "model", col: 3, row: 1, note: "per token" },
+    { id: "logs", label: "Logs and traces", kind: "storage", col: 3, row: 3, note: "per GB ingested" },
+    { id: "db", label: "Postgres primary", kind: "database", col: 4, row: 2, note: "provisioned size" },
+    { id: "standby", label: "Standby, zone B", kind: "database", col: 5, row: 2, note: "cross-zone per GB" },
+  ]}
+  edges={[
+    { from: "users", to: "cdn", label: "HTTPS", both: true },
+    { from: "cdn", to: "objects", label: "origin" },
+    { from: "cdn", to: "api", label: "miss" },
+    { from: "api", to: "model", label: "prompt" },
+    { from: "api", to: "logs", label: "telemetry", style: "async" },
+    { from: "api", to: "db", label: "SQL" },
+    { from: "db", to: "standby", label: "WAL", style: "async" },
+  ]}
+  steps={[
+    { title: "Cached asset", text: "The CDN answers from its cache. You pay CDN egress per GB and nothing else: no compute, no database, no logs from your service.", path: ["users", "cdn"] },
+    { title: "Dynamic request", text: "A cache miss reaches the API, which queries the database. You pay instance time and database capacity, and every write is shipped across zones to the standby, billed per GB.", path: ["users", "cdn", "api", "db", "standby"] },
+    { title: "AI summary", text: "The API sends a long prompt to a model. At the assumed prices this one call costs about as much as 200 requests that do not touch the model.", path: ["users", "cdn", "api", "model"] },
+    { title: "Telemetry", text: "Every request also writes logs and spans. At debug level, or with every trace kept, this path can cost more than the request it describes.", path: ["users", "cdn", "api", "logs"] },
+  ]}
+  caption="The further a request gets from the edge, the more meters it runs; the model call and the telemetry are the ones that scale with something other than traffic."
+/>
+
+The comparison in the AI step is arithmetic on the assumed figures. Without model calls the month costs $30,500 - $18,000 = $12,500, or $12,500 / 300M = about $0.00004 per request. One summary at $0.009 is 0.009 / 0.00004, about 200 of those requests.
+
+## Architectural levers
+
+**Right-sizing and autoscaling.** Most fleets are sized for a peak and run well below it. Look at p95 CPU and memory per service over a few weeks; an instance whose p95 CPU stays under 20% is a candidate for a smaller size. Then scale the count with load so the night does not pay for the day. [Autoscaling](/learn/scaling/autoscaling-and-serverless) covers the signals.
+
+**How you buy capacity.** Clouds sell the same machine several ways. The shape is consistent across providers, though names and discounts differ and change:
+
+| Option | You commit to | Fits | Risk |
+| --- | --- | --- | --- |
+| On-demand | Nothing | Spiky or new workloads, anything you might turn off | Highest unit price |
+| Commitments (reserved, savings plans, committed use) | A spend or capacity level for one to three years | The steady floor of your fleet | Paying for capacity you stop using |
+| Spot or preemptible | Nothing, and the provider can reclaim it | Work that tolerates interruption | Reclaimed at short notice |
+
+Spot capacity can be taken back with little warning: AWS documents a two-minute interruption notice that is best-effort, and in rare cases none. Workloads that tolerate that: stateless web servers in a mixed fleet behind a load balancer, queue consumers with idempotent handlers, CI runners, and batch jobs that checkpoint. Workloads that do not: a single-instance database, a stateful service without replication, and long jobs that restart from zero. A common shape is commitments for the overnight floor, on-demand for the daily peak, and spot for batch.
+
+**Storage tiering.** Move objects nobody reads to cheaper tiers with lifecycle rules, and expire what has no reason to exist (old object versions, snapshots past retention, temporary exports). Read the fine print: colder tiers usually add retrieval fees and minimum storage durations, so tiering data you read weekly can cost more.
+
+**Caching and CDN offload.** Every request the CDN answers skips compute, database and telemetry. Raising the CDN hit ratio on a read-heavy service is often the largest single saving. See [CDNs and the edge](/learn/scaling/cdn-and-edge).
+
+**Less cross-zone and cross-region traffic.** Zone-aware routing keeps a request and its cache or replica in one zone. Batch and compress replication and service-to-service payloads. Watch managed NAT gateways, which on AWS bill per GB processed, and route traffic to cloud services through private endpoints where that is cheaper. Do not give up multi-zone redundancy to save transfer: that trades a small bill for an outage.
+
+**Telemetry sampling.** Keep every error trace and a sample of successful ones (tail-based sampling), drop debug logs in production by default, set retention by usefulness (seven days hot, longer in cheap storage), and cap metric label cardinality. The [observability lesson](/learn/reliability/observability) covers what to keep.
+
+<Callout kind="ai">
+For AI features, the levers are per token: shorter prompts, prompt caching for repeated context, routing easy requests to a smaller model, and caps on agent steps and retries. Model prices change often, so keep the per-call cost as a computed metric fed by a price table you update. The [LLM cost lesson](/learn/ai-systems/llm-cost-and-latency) and the [LLM cost lab](/labs/llm-cost) work through them.
+</Callout>
+
+## Seeing cost by team and feature
+
+You cannot manage what the bill does not attribute.
+
+- **Tags on every resource**: at least team, service and environment, enforced in infrastructure as code so untagged resources fail review. Report the untagged share; it is the cost nobody owns.
+- **Attribution for shared resources.** A shared database or cluster serves many features. Split its cost by a usage signal you already measure, such as queries, CPU seconds or requests per feature, and say which signal you used.
+- **Per-feature and per-tenant cost from your own metrics.** Emit request counts, token counts and bytes stored labelled by feature and tenant, then multiply by unit prices. This is how the $7,200 tenant above is found.
+- **Budgets with alerts** per team and per environment, at forecast thresholds, so a runaway job is caught in days.
+- **Anomaly alerts** on daily spend per service. Most cloud providers offer this; a sudden step after a deploy is usually a log level, a retry loop or a missing cache.
+
+The FinOps Foundation's FinOps Framework is the common vocabulary for organising this work. It defines FinOps as an operational framework and cultural practice for getting business value from technology spend, with shared accountability across engineering, finance and the business. Its principles include that teams collaborate, everyone takes ownership of their usage, and data is accessible, timely and accurate. It organises the practice into Inform, Optimize and Operate phases and four domains (understand usage and cost, quantify business value, optimise usage and cost, manage the practice). For an engineer, the practical message is that cost data should reach the team that can change the design, quickly.
+
+## Cost against reliability and engineering time
+
+Cost is traded, not minimised.
+
+**Against reliability.** A standby database, a second region, spare capacity for a zone loss and generous retention for logs are all "waste" on a cost report and all things you will want during an incident. Decide them from an availability or recovery target ([multi-region and DR](/learn/reliability/multi-region-and-dr) prices this) and label them, so the next cost review does not delete them.
+
+**Against engineering time.** An engineer-week is not free. With an assumed fully loaded cost of $4,000 per engineer-week, a two-week project that saves $500 a month pays back in 8,000 / 500 = 16 months; one that saves $5,000 a month pays back in under two. Do the large, recurring items first, and prefer changes that keep paying (a lifecycle rule, a sampling policy) over one-off clean-ups.
+
+<Callout kind="decision">
+Before a cost project, write the monthly saving, the engineering cost and what it does to reliability. If the payback is longer than the expected life of the system, skip it.
+</Callout>
+
+## Failure modes
+
+**Cost nobody owns.** Untagged resources and shared clusters grow without anyone accountable. Fix: tag enforcement in infrastructure as code and a monthly report of untagged spend.
+
+**Telemetry bill shock.** A debug flag or a new high-cardinality label doubles observability spend overnight. Fix: anomaly alerts on ingest volume and cardinality limits at the collector.
+
+**The unpriced AI feature.** A model-backed feature ships without a per-call cost estimate or a per-tenant limit, and one heavy user dominates the bill. Fix: compute unit cost before launch and enforce quotas per plan.
+
+**Spot where it cannot survive.** A stateful service on spot loses data or availability when capacity is reclaimed. Fix: spot only for interruption-tolerant work, with interruption handling tested.
+
+**Savings that removed redundancy.** A cost review deletes the standby or drops to one zone, and the next failure becomes an outage. Fix: record which spend exists for reliability and why.
+
+**Commitments for a shrinking workload.** A three-year commitment outlives the service it was bought for. Fix: commit only to the floor you are confident in, and review coverage quarterly.
+
+## Checklist
+
+- [ ] The system has a unit cost (per request, per active user or per tenant) on a dashboard, with an alert on step changes.
+- [ ] Every resource carries team, service and environment tags, and untagged spend is reported.
+- [ ] Shared infrastructure is attributed by a stated usage signal.
+- [ ] Every AI feature has a computed per-call cost and a per-tenant or per-plan limit.
+- [ ] Instances are sized from measured utilisation, and steady load is covered by commitments.
+- [ ] Spot capacity runs only interruption-tolerant work, and the interruption path has been tested.
+- [ ] Storage has lifecycle and retention rules, and logs have a retention per tier.
+- [ ] Budgets and daily spend anomaly alerts exist per team and environment.
+- [ ] Spend that exists for reliability is labelled with the target it serves.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Average cost per tenant is $76 a month and the cheapest plan is $99. A product manager concludes every plan is profitable. What should you check first?",
+      options: [
+        "Whether compute instances are right-sized",
+        "The distribution of cost per tenant, especially usage-priced items such as model calls",
+        "Whether the CDN hit ratio can be raised",
+        "Whether commitments cover the compute floor",
+      ],
+      answer: 1,
+      why: "An average hides skew. If a few tenants drive most of a usage-priced cost such as tokens, those tenants can cost many times their plan price while the mean looks healthy. The other options cut cost but do not answer the profitability question.",
+    },
+    {
+      q: "A team wants to move all workloads to spot capacity to cut compute cost. Which workload should stay off spot?",
+      options: [
+        "Stateless API servers behind a load balancer in a mixed fleet",
+        "A nightly batch job that checkpoints every five minutes",
+        "A single-instance self-managed database with no replica",
+        "CI build runners",
+      ],
+      answer: 2,
+      why: "Spot capacity can be reclaimed with about two minutes' notice, or none. A lone database instance loses availability and possibly data. The other three tolerate interruption by design: other instances absorb traffic, the job resumes, the build is retried.",
+    },
+    {
+      q: "After an incident, observability spend doubled overnight while traffic stayed flat. What is the most likely cause?",
+      options: [
+        "A log level left at debug, or a new high-cardinality label",
+        "The CDN hit ratio dropped",
+        "A reserved instance commitment expired",
+        "Cross-region replication was enabled",
+      ],
+      answer: 0,
+      why: "Telemetry cost scales with verbosity and cardinality, not just traffic. A debug level turned on during the incident and never reverted is the classic cause. The other options change different line items.",
+    },
+    {
+      q: "A proposal will take two engineers three weeks and save $1,200 a month. Assume $4,000 per engineer-week. The service is planned for retirement in a year. What do you recommend?",
+      options: [
+        "Do it; any recurring saving is worth it",
+        "Skip it; payback is 20 months, longer than the service will live",
+        "Do it, but on spot capacity",
+        "Defer it until the bill grows",
+      ],
+      answer: 1,
+      why: "Six engineer-weeks at $4,000 is $24,000; at $1,200 a month that pays back in 20 months. The service will be gone in 12. The saving is real but the trade is negative.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [FinOps Framework](https://www.finops.org/framework/), FinOps Foundation. The principles, phases, domains and personas behind organisational cost management.
+- [Cost Optimization Pillar](https://docs.aws.amazon.com/wellarchitected/latest/cost-optimization-pillar/welcome.html), AWS Well-Architected Framework. Design principles and practices for expenditure awareness, right-sizing and purchasing options.
+- [Spot Instance interruption notices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html), Amazon EC2 documentation. How the two-minute notice works and its best-effort caveats.
+- [Cloud FinOps](https://www.oreilly.com/library/view/cloud-finops-2nd/9781492098348/) (J.R. Storment and Mike Fuller, O'Reilly). Book-length treatment of cost allocation, unit economics and running a FinOps practice.

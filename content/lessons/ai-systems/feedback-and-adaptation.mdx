@@ -1,0 +1,258 @@
+export const reviewed = "2026-12";
+
+Your support assistant has been live for three months. About one answer in eight gets a thumbs-down, the support lead forwards a few bad transcripts every week, and the team meeting has settled on a plan: fine-tune a model on your support history. That plan costs weeks of work and a model you then own forever.
+
+Before anyone builds a training pipeline, someone should read a hundred failures. In a typical review most of them turn out to be retrieval missing the right article or the answer coming back in the wrong shape, and neither is fixed by fine-tuning.
+
+This lesson gives you the diagnosis step, a decision table from failure type to fix, the feedback plumbing that makes the diagnosis possible, and what fine-tuning is and is not for.
+
+## Error analysis decides the fix
+
+Error analysis is reading failures, writing down why each one failed, and counting. It sounds too simple to need a method, and teams skip it for exactly that reason. Hamel Husain and Shreya Shankar's evals guidance describes the version that works:
+
+1. **Sample real traces.** Pull failures flagged by users or reviewers plus a random sample, because flagged ones over-represent the loud cases. Aim for roughly a hundred.
+2. **Note each failure in your own words** ("cited the 2024 refund policy", "answer is right but too long for the ticket widget"). Do not start from a fixed list of labels like "hallucination"; you will miss what is specific to your product.
+3. **Group the notes into causes** and assign each trace one primary cause.
+4. **Count, and fix the biggest bucket first.** Then repeat on fresh traces.
+
+An illustrative result for the support assistant:
+
+```text
+120 failing traces reviewed (illustrative counts)
+
+Retrieval missed the right article          46   38%
+Wrong output shape for the ticket system    21   18%
+Used an outdated policy that was retrieved  18   15%
+Arithmetic wrong on refund amounts          14   12%
+Too slow (over 10 s), user abandoned        12   10%
+Tone wrong for an upset customer             9    8%
+```
+
+With this table the fine-tuning plan looks different: the biggest bucket is a retrieval problem, and only the 8% tone bucket is clearly something tuning addresses well.
+
+## Match the fix to the failure
+
+Order your options by what they cost to change and to undo. A prompt edit ships in an hour and reverts in a minute. A fine-tuned model takes weeks and becomes a dependency.
+
+| Failure type found | Try first | Then | Does fine-tuning help |
+| --- | --- | --- | --- |
+| Missing knowledge (the fact was never in the context) | Fix ingestion and [retrieval](/learn/ai-systems/rag-pipelines): coverage, chunking, hybrid search, reranking | Add a lookup tool for live data | Not reliably; facts change and tuning does not keep up |
+| Knowledge present but ignored or misused | Prompt: clearer instructions, fewer and better chunks, conflicting sources removed | A stronger model | Rarely the first fix |
+| Wrong format | Structured output with a schema, examples, validate and retry | Fine-tune if the format is complex and volume is high | Yes, for consistency |
+| Wrong behaviour or style | Prompt with good and bad examples | Fine-tune | Yes, this is its strength |
+| Reasoning or calculation errors | Give it a tool (calculator, code, query), break the task into steps | A stronger model | Sometimes, with high-quality reasoning examples |
+| Latency or cost | Route easy requests to a smaller model, cache, shorten prompts | Distil into a smaller model | Yes, through distillation |
+
+<Callout kind="rule">
+Change one thing at a time and rerun the same evals. If you change the prompt, the chunker and the model in one release, you cannot tell which helped and which hurt.
+</Callout>
+
+## Collect feedback you can actually use
+
+Error analysis needs a steady supply of failures linked to the exact conditions that produced them. Most teams collect feedback that cannot be acted on: a thumbs-down with no trace, or a trace with no record of which prompt version served it.
+
+**Explicit signals** such as thumbs and star ratings are cheap and biased. Few users give them, and those who do skew towards frustration or delight. A thumbs-down also does not say why. Treat explicit feedback as a pointer to traces worth reading, not as a quality metric.
+
+**Implicit signals** come from behaviour and arrive on far more requests. Each is ambiguous on its own, so read them together:
+
+| Signal | Often means | Can also mean |
+| --- | --- | --- |
+| User edits a drafted reply heavily | Draft was wrong or off-tone | User has a personal style |
+| Retry or regenerate | First answer failed | User was curious |
+| Abandonment mid-stream | Too slow or obviously wrong | User got what they needed early |
+| Escalation to a human | Assistant could not resolve it | Policy requires a human for this case |
+| Same question rephrased | Answer missed the intent | A follow-up that looks similar |
+
+**Link every signal to the trace.** The feedback event must carry the trace id, and the trace must record every version that shaped the answer. Without the versions you cannot tell whether last week's thumbs-down applies to this week's prompt.
+
+```ts
+interface FeedbackEvent {
+  traceId: string;            // joins to the full trace: input, retrieved chunks, output
+  tenantId: string;
+  kind: "thumbs" | "edit" | "retry" | "abandon" | "escalate";
+  value?: number;             // +1 / -1 for thumbs, edit distance ratio for edits
+  comment?: string;           // free text, redacted before storage
+  promptVersion: string;      // e.g. "support-answer@41"
+  modelId: string;            // provider model id or your own model version
+  retrievalIndexVersion: string;
+  occurredAt: string;         // ISO 8601
+}
+```
+
+Tracing itself is covered in [evals and LLM observability](/learn/ai-systems/evals-and-llm-observability).
+
+## Turn traffic into eval cases, and sometimes training data
+
+Production traffic is the best source of test cases you have, because it contains the questions your users really ask. The loop below shows how a failure becomes an eval case, and how a much smaller, stricter stream becomes training data.
+
+<ArchDiagram
+  title="The improvement loop"
+  nodes={[
+    { id: "users", label: "Users", kind: "client", col: 1, row: 2 },
+    { id: "app", label: "Assistant", kind: "service", col: 2, row: 2 },
+    { id: "gate", label: "Regression gate", kind: "service", col: 2, row: 1 },
+    { id: "traces", label: "Trace store", kind: "database", col: 3, row: 2, note: "versions + feedback" },
+    { id: "review", label: "Review and labelling", kind: "worker", col: 3, row: 3, note: "humans" },
+    { id: "evals", label: "Eval set", kind: "storage", col: 4, row: 3, note: "held out" },
+    { id: "train", label: "Training set", kind: "storage", col: 3, row: 4, note: "consented, reviewed" },
+    { id: "tune", label: "Fine-tune job", kind: "worker", col: 4, row: 4 },
+  ]}
+  edges={[
+    { from: "users", to: "app", label: "ask", both: true },
+    { from: "app", to: "traces", label: "trace", style: "async" },
+    { from: "traces", to: "review", label: "sample" },
+    { from: "review", to: "evals", label: "case" },
+    { from: "review", to: "train", label: "approve" },
+    { from: "train", to: "tune", label: "train" },
+    { from: "tune", to: "evals", label: "score" },
+    { from: "evals", to: "gate", label: "pass or block", via: "v" },
+    { from: "gate", to: "app", label: "release" },
+  ]}
+  steps={[
+    { title: "Capture", text: "Every answer is traced with its prompt, model and index versions, and feedback events join to the trace by id.", path: ["users", "app", "traces"] },
+    { title: "Failure to eval case", text: "Reviewers read sampled failures, label the cause and the correct answer, and add the case to the held-out eval set.", path: ["traces", "review", "evals"] },
+    { title: "Prompt fix ships", text: "A prompt or retrieval change is scored against the eval set. The gate releases it only if no slice regresses.", path: ["evals", "gate", "app"] },
+    { title: "Fine-tune path", text: "Only consented, reviewed examples enter the training set. The tuned candidate faces the same held-out evals and gate as any other change.", path: ["traces", "review", "train", "tune", "evals", "gate", "app"] },
+  ]}
+  caption="Every change, a prompt edit or a new model, passes the same held-out evals before it reaches users."
+/>
+
+The constraints on this loop are legal and ethical before they are technical. State them in the design:
+
+- **Consent and contract.** Check that your terms and each customer's contract allow using their content for evaluation, and separately for training. Enterprise customers often permit the first and forbid the second.
+- **Privacy.** Redact personal data before examples enter either set, and keep the redaction step in the pipeline rather than relying on reviewers.
+- **Deletion.** When a user or tenant deletes data, remove their examples from eval and training sets. A model already trained on them cannot simply forget, so hold training data to a stricter bar than eval data.
+- **Lineage.** Record where every example came from, who reviewed it and when, so you can answer "was this customer's data used" with a query. The mechanics are in [privacy and retention](/learn/security/privacy-and-data-lifecycle).
+
+## What fine-tuning is good for
+
+Fine-tuning adjusts a model's weights on examples of the input and output you want. It is good at **behaviour**: a consistent format, a house style, a narrow classification or extraction task, and following instructions that would otherwise take a long prompt. Moving those instructions into the weights also shortens every prompt, which saves tokens on every call.
+
+It is not a reliable way to **add facts**. Gekhman and colleagues (EMNLP 2024) found that models learn fine-tuning examples containing new knowledge more slowly than examples consistent with what they already know, and that as those examples are learned the model's tendency to hallucinate rises. Facts also change: a policy updated on Tuesday is in your retrieval index on Tuesday and in a tuned model only after the next training run. Put facts in retrieval and behaviour in weights.
+
+**Parameter-efficient methods** make tuning cheaper. LoRA (Hu et al., 2021) freezes the base model and trains small low-rank matrices added to some of its layers. The result is an adapter that is a small fraction of the model's size, trains on less hardware, and can be served alongside many other adapters on one copy of the base model, as covered in [serving models yourself](/learn/ai-systems/inference-serving). An adapter only works with the exact base model it was trained on.
+
+**Distillation** trains a smaller model to reproduce a larger model's outputs on your task. You run the large model over representative inputs, review the outputs, and fine-tune the small one on them. Illustrative arithmetic with assumed prices:
+
+```text
+Assume 2 million requests a month at 1,500 tokens each = 3 billion tokens.
+Assume the large model costs $5.00 per million tokens and a small tuned
+model costs $0.50 per million tokens.
+
+Large model: 3,000 * $5.00 = $15,000 a month
+Small model: 3,000 * $0.50 = $1,500 a month
+Gross saving: $13,500 a month, before the costs of owning the small model
+```
+
+Check your provider's terms before distilling: some restrict using a model's outputs to train other models.
+
+### What owning a tuned model costs
+
+| Cost | When it recurs |
+| --- | --- |
+| Building and labelling the training set | Every tuning run, as the product changes |
+| Running full evals on each candidate | Every run, plus every base-model change |
+| Re-tuning when the base model is updated or retired | On the provider's schedule, not yours |
+| Serving: hosted fine-tune pricing or your own GPUs | Every month |
+| Debugging failures nobody can explain from a prompt | Whenever quality drifts |
+
+A prompt is a file you can read in review. A tuned model is an artefact whose behaviour you can only learn by testing it. That is the real price.
+
+<Callout kind="decision">
+Fine-tune when error analysis shows a behaviour or format bucket that prompting has failed to fix after real effort, the volume makes token savings matter, and you have a team willing to own evals and re-tuning. If any of those is missing, keep improving the prompt and retrieval.
+</Callout>
+
+## Keep the loop safe
+
+A feedback loop can make the system worse as easily as better.
+
+- **Hold evals out.** Never train on eval cases, or the scores stop meaning anything. Split by conversation or by tenant, not by turn, so near-duplicates do not leak across.
+- **Gate every release.** A candidate prompt, retrieval change or model must not regress any important slice (a language, a product area, a tenant tier) beyond an agreed threshold, even if the average improves.
+- **Never train on unreviewed model output.** Training on what the model already says reinforces its mistakes. Only reviewed or human-written examples enter the training set.
+- **Treat feedback as attacker-controlled.** Users can mass-submit thumbs or crafted conversations to steer what you train on. OWASP lists this under LLM05:2026 Data and Model Poisoning; review and rate-limit what reaches training data.
+
+## Failure modes
+
+**Tuning for a retrieval problem.** The team fine-tunes on support history to fix wrong answers about policy. Symptom: confident answers from last year's policy. Fix: error analysis first; put facts in retrieval.
+
+**Feedback with no versions.** Thumbs-down events cannot be tied to a prompt or model version. Symptom: dashboards that never explain a change. Fix: version ids on every trace and every feedback event.
+
+**Thumbs as the quality metric.** The rate moves with who bothers to click, not with quality. Fix: use explicit feedback to find traces, and measure quality with evals.
+
+**Eval contamination.** Eval cases leak into training data. Symptom: eval scores jump and users notice nothing. Fix: separate stores, split by conversation or tenant, and a check that rejects overlap.
+
+**Orphaned tuned model.** The base model is retired and nobody remembers how the training set was built. Fix: keep the dataset, the training config and the evals versioned together, and schedule re-tuning.
+
+**Training on unconsented data.** A customer's content ends up in training data their contract excludes. Fix: consent flags checked by the pipeline, and lineage on every example.
+
+## Checklist
+
+- [ ] At least a hundred failing and random traces have been read, labelled with causes and counted.
+- [ ] The chosen fix targets the largest bucket, and the decision is written down.
+- [ ] Every trace records prompt, model and retrieval index versions.
+- [ ] Every feedback event carries a trace id.
+- [ ] Explicit and implicit signals feed a review queue, not a headline quality metric.
+- [ ] Consent for eval use and for training use is tracked separately per tenant.
+- [ ] Personal data is redacted before examples enter any dataset, and deletion propagates to them.
+- [ ] Eval sets are held out, split by conversation or tenant, and never trained on.
+- [ ] Every change passes a regression gate with per-slice thresholds.
+- [ ] Any tuned model has an owner, a versioned dataset and a re-tuning plan for base model changes.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Error analysis of 100 bad answers finds 45 where the right document was never retrieved, 20 with the wrong format and 10 with the wrong tone. A teammate wants to fine-tune on past tickets. What do you do first?",
+      options: [
+        "Fine-tune, since it can address all three buckets at once",
+        "Fix retrieval for the 45, then use structured output for the 20, and revisit tone afterwards",
+        "Switch to a larger model to raise quality across the board",
+        "Collect more thumbs-down data before deciding",
+      ],
+      answer: 1,
+      why: "The largest bucket is missing knowledge, which fine-tuning does not reliably fix. Format has a cheap targeted fix. A larger model cannot answer from a document it never received.",
+    },
+    {
+      q: "Your thumbs-down rate fell from 12% to 9% the week you shipped a new prompt. What can you conclude?",
+      options: [
+        "The new prompt is about 25% better",
+        "The model provider must have improved the model",
+        "Little on its own: check the eval scores for the new prompt version and whether the users giving feedback changed",
+        "The prompt should be rolled out to all tenants immediately",
+      ],
+      answer: 2,
+      why: "Explicit feedback is sparse and its population shifts. It points to traces worth reading; the eval suite, scored per prompt version, is what measures the change.",
+    },
+    {
+      q: "A product owner asks to fine-tune the model on the price list so it stops quoting old prices. Prices change monthly. What is the better design?",
+      options: [
+        "Fetch prices through a tool or retrieval at answer time, and test that quoted prices match the source",
+        "Fine-tune monthly after each price change",
+        "Put the whole price list in the system prompt and fine-tune as well",
+        "Use LoRA so retraining is cheaper",
+      ],
+      answer: 0,
+      why: "Fresh, changing facts belong in retrieval or tools, where an update takes effect immediately. Fine-tuning on new facts is unreliable and lags every change; LoRA makes the wrong approach cheaper, not right.",
+    },
+    {
+      q: "Someone proposes automatically adding every answer that got a thumbs-up to the training set. What is the main risk?",
+      options: [
+        "The training set will be too small",
+        "Thumbs-up answers are too short to train on",
+        "It will slow down the assistant",
+        "It trains on unreviewed model output that anyone can promote, reinforcing errors and opening a poisoning path",
+      ],
+      answer: 3,
+      why: "A thumbs-up is a weak, gameable signal, and the answers are the model's own output. Without human review the loop amplifies existing mistakes and lets users steer training.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Why is error analysis so important in LLM evals, and how is it performed?](https://hamel.dev/blog/posts/evals-faq/why-is-error-analysis-so-important-in-llm-evals-and-how-is-it-performed.html) (Hamel Husain and Shreya Shankar). The open-then-group method for reading traces and building a failure taxonomy.
+- [Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?](https://arxiv.org/abs/2405.05904) (Gekhman et al., EMNLP 2024). Controlled evidence that fine-tuning is a poor way to add facts.
+- [LoRA: Low-Rank Adaptation of Large Language Models](https://arxiv.org/abs/2106.09685) (Hu et al., 2021). The method behind most parameter-efficient fine-tuning and adapter serving.
+- [Distilling the Knowledge in a Neural Network](https://arxiv.org/abs/1503.02531) (Hinton, Vinyals and Dean, 2015). The original framing of training a small model to match a large one.
+- [OWASP Top 10 for LLM Applications 2026](https://genai.owasp.org/resource/owasp-genai-llm-top-10-2026/), OWASP GenAI Security Project. Data and model poisoning, and what to control in training pipelines.

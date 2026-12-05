@@ -198,8 +198,8 @@ Low-traffic services break ratio alerts. With 50 requests an hour, two failures 
   questions={[
     {
       q: "A service has a 99.9% availability objective over 28 days and serves a steady 100 requests a second. A bad deploy returns errors for every request for 15 minutes. Roughly how much of the request budget is spent?",
-      options: ["About 4%", "About 37%", "About 15%", "All of it"],
-      answer: 1,
+      options: ["About 37%", "About 4%", "About 15%", "All of it"],
+      answer: 0,
       why: "The budget is 100 * 86,400 * 28 * 0.001, about 241,920 requests. Fifteen minutes of total failure is 100 * 900 = 90,000, about 37%. With flat traffic this matches the time view: 15 of 40.3 minutes.",
     },
     {

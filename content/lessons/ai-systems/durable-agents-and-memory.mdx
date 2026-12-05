@@ -1,0 +1,291 @@
+export const reviewed = "2026-12";
+
+A migration agent works through a repository: read the build files, upgrade a dependency, run the tests, fix what breaks, open a pull request. A typical run takes 40 minutes and about 120 steps. At minute 30 of a run you deploy the worker fleet. The process holding the run's conversation in memory is killed, the run restarts from step 1, re-spends the half hour of tokens, and opens a second pull request because the first one was created at step 95 and nothing recorded that.
+
+Short agent runs can live in one process. Long ones cannot, because in an hour something will interrupt them: a crash, a deploy, a provider returning 429 with a 30-second retry-after, or a human approval that takes until tomorrow. A long-running agent is a durable workflow problem, and its working memory is the scarcest resource it has.
+
+This lesson covers how to make a run survive interruption, what run state to store, how to keep the context window useful as a run grows, what memory across sessions should hold, and how to schedule many runs fairly.
+
+## A long run is a durable workflow
+
+The agent loop from [Agents, tool use and MCP](/learn/ai-systems/agents-and-tools) is a process with two kinds of non-deterministic step: model calls, which give a different answer each time, and tool calls, which change the world. Surviving an interruption means never repeating either blindly. There are two established ways to get there.
+
+**Checkpoint after each step.** After every model reply and every tool result, write the new state to a database in one transaction. A worker that picks up the run loads the latest checkpoint and continues. This is a table, a queue with leases and some discipline, and it is what agent frameworks with a persistence layer, such as LangGraph's checkpointers, give you.
+
+**Event-history replay on a workflow engine.** Write the agent loop as workflow code and make every model call and tool call an activity. The engine records each activity's result in the run's history, and a new worker rebuilds the run by replaying the code against that history. [Durable execution and workflow engines](/learn/distributed/durable-workflows) explains the mechanism. The model's non-determinism is not a problem for replay: the reply is an activity result, recorded once, and replay hands back the recorded reply instead of calling the model again.
+
+| | In-process loop | Checkpoint per step | Workflow engine replay |
+| --- | --- | --- | --- |
+| Survives crash or deploy | No | Yes, from the last checkpoint | Yes, from the last recorded event |
+| Long waits (approval, backoff) | Hold a process | Park the run, re-enqueue later | Durable timers and signals built in |
+| What you build | Nothing | State schema, leases, resume logic | Workflow and activity code; you run or buy the engine |
+| Constraints | None | Every step must be resumable | Workflow code must be deterministic; history size grows with steps |
+| Fits | Runs under a minute or two | Most agent platforms | Teams already running an engine, or runs with many waits |
+
+Both approaches share one requirement. A step can run twice: the worker executes a tool, then dies before the result is recorded, and the next worker executes it again. Temporal's documentation recommends idempotent activities for exactly this reason, and every agent write tool needs the same property. The detail that catches teams out is where the key comes from.
+
+```ts
+async function advance(run: RunState): Promise<void> {
+  if (run.phase === "awaiting_model") {
+    const reply = await gateway.call({ messages: run.messages, tools: toolDefs });
+    // Record the reply and its tool calls BEFORE executing any of them.
+    await store.commit(run.id, run.version, {
+      messages: [...run.messages, reply.message],
+      pendingCalls: reply.toolCalls,
+      phase: "running_tools",
+    });
+    return;
+  }
+  for (const call of run.pendingCalls) {
+    if (run.results[call.id]) continue; // finished before a crash
+    const result = await executeTool(call, { idempotencyKey: `${run.id}:${call.id}` });
+    await store.recordResult(run.id, run.version, call.id, result);
+  }
+  await store.commit(run.id, run.version, { phase: "awaiting_model", pendingCalls: [] });
+}
+```
+
+If you only checkpoint after the tools run, a crash mid-step means the model is called again, may choose different calls with different ids, and the idempotency key no longer matches the write already made. Record the model's decision first; then the retried step replays the same calls with the same keys and the downstream API deduplicates them. The `version` argument is an optimistic lock: a worker whose lease expired cannot commit over the worker that took over.
+
+<ArchDiagram
+  title="Agent runs on a queue with per-step checkpoints"
+  nodes={[
+    { id: "api", label: "Run API", kind: "service", col: 1, row: 2 },
+    { id: "queue", label: "Run queue", kind: "queue", col: 2, row: 2, note: "lease 60 s" },
+    { id: "worker", label: "Agent workers", kind: "worker", col: 3, row: 2 },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 4, row: 2 },
+    { id: "model", label: "Model", kind: "model", col: 5, row: 2 },
+    { id: "tools", label: "Tool APIs", kind: "external", col: 3, row: 1 },
+    { id: "store", label: "Run state", kind: "database", col: 3, row: 3, note: "checkpoint per step" },
+    { id: "human", label: "Approver", kind: "client", col: 1, row: 4 },
+  ]}
+  edges={[
+    { from: "api", to: "queue", label: "enqueue" },
+    { from: "queue", to: "worker", label: "lease", both: true },
+    { from: "worker", to: "gw", label: "turn", both: true },
+    { from: "gw", to: "model", label: "call", both: true },
+    { from: "worker", to: "tools", label: "call + key", both: true },
+    { from: "worker", to: "store", label: "load, commit", both: true },
+    { from: "human", to: "api", label: "approve", style: "async" },
+  ]}
+  steps={[
+    { title: "One step", text: "A worker leases the run, loads its state, gets the model's reply and records it, executes the tool calls with keys derived from the run and call ids, and commits the results before releasing the lease.", path: ["queue", "worker", "store", "worker", "gw", "model", "gw", "worker", "store", "worker", "tools", "worker", "store"] },
+    { title: "Crash and resume", text: "The worker dies after the tool call but before recording its result. The lease expires and another worker takes the run, loads the recorded model reply, and repeats the same call with the same key; the tool API returns the original result instead of acting twice.", path: ["queue", "worker", "store", "worker", "tools", "worker", "store"] },
+    { title: "Waiting for a person", text: "The next call needs approval. The worker records the pending call, sets the run to waiting and releases it; no process waits. The approval arrives through the API, which re-enqueues the run.", path: ["worker", "store", "worker", "queue", "api", "human", "api", "queue", "worker", "tools"] },
+    { title: "Rate limited", text: "The gateway returns 429 with a retry-after. The worker re-enqueues the run with that delay instead of sleeping on a lease, so the slot serves another run meanwhile.", path: ["worker", "gw", "worker", "queue"] },
+  ]}
+  caption="Workers are interchangeable and hold nothing between steps; the run state and the queue are the agent."
+/>
+
+<Callout kind="production">
+Deploys interrupt long runs by design. Anthropic's write-up of its multi-agent research system describes rainbow deployments, keeping old and new versions running and shifting traffic gradually so in-flight agents are not broken. Whatever you deploy with, store the code and prompt version on each run, and make a worker either resume runs of its own version or refuse them.
+</Callout>
+
+## Run state is data
+
+Treat a run like an order: a row with a status and a history you can query, not an object in someone's heap.
+
+```sql
+CREATE TABLE agent_runs (
+  run_id        uuid PRIMARY KEY,
+  tenant_id     text NOT NULL,
+  status        text NOT NULL,      -- queued, running, waiting, done, failed, stopped
+  phase         text NOT NULL,      -- awaiting_model, running_tools
+  version       bigint NOT NULL,    -- optimistic lock for commits
+  code_version  text NOT NULL,      -- agent code and prompt version
+  plan          jsonb,              -- the task list the agent maintains
+  tokens_in     bigint NOT NULL DEFAULT 0,
+  tokens_out    bigint NOT NULL DEFAULT 0,
+  cost_usd      numeric(12, 4) NOT NULL DEFAULT 0,
+  lease_until   timestamptz
+);
+
+CREATE TABLE agent_steps (
+  run_id        uuid NOT NULL REFERENCES agent_runs,
+  seq           int  NOT NULL,      -- append-only, one row per message or tool result
+  kind          text NOT NULL,      -- model_reply, tool_result, summary
+  payload       jsonb NOT NULL,
+  artefact_uri  text,               -- large outputs live in object storage
+  PRIMARY KEY (run_id, seq)
+);
+```
+
+Four kinds of state, each with its own home:
+
+- **Message history**: the append-only log of model replies and tool results. It is the audit trail, and the raw material for whatever context you build next.
+- **Tool results**: small ones inline; anything large (a test log, a file, a page of search results) written to object storage with only a URI and a short summary in the log.
+- **A plan or task list** the agent reads and updates through a tool. It is the cheapest way to keep a long run oriented after its history has been compacted.
+- **Artefacts**: files, branches, drafts. They live in the systems they belong to, referenced by id, never only inside the context.
+
+The context you send the model on the next turn is built from this state. It is not the state itself, which is what makes the next section possible.
+
+## Context is the resource that runs out
+
+Every turn resends the context, so a long run hits three walls. Cost: input tokens are billed on every turn. Latency: the time before the first output token rises with the uncached input. Quality: the "Lost in the Middle" study (Liu et al., 2023) found that models used information at the start and end of a long input better than information in the middle, and Anthropic's context engineering guide describes recall degrading as the context grows. Then there is the hard limit: the window itself.
+
+Illustrative arithmetic with assumed numbers:
+
+```text
+Assume: stable prefix (system prompt + tools) = 6,000 tokens
+        each step adds 2,000 tokens; 100 steps; price $3 per million input (assumed)
+
+No management
+  input on step n = 6,000 + 2,000 * (n - 1);  step 100 alone = 204,000 tokens
+  total = 100 * 6,000 + 2,000 * (0 + ... + 99) = 600,000 + 9,900,000 = 10.5M tokens, about $31.50
+
+Compact whenever context passes 50,000, to a 5,000-token summary (restart at 11,000)
+  one cycle: 11,000, 13,000, ... 49,000 = 20 steps, 20 * 30,000 = 600,000 tokens
+  5 cycles = 3.0M, plus 5 compaction calls reading about 50,000 each = 0.25M
+  total = about 3.25M tokens, about $9.75
+```
+
+With an assumed 200,000-token window, the unmanaged run fails outright around step 98. With compaction it never comes close, and costs less than a third. Prompt caching changes the prices (see below), but not the shape.
+
+| Technique | How it works | What you lose | Effect on the prompt cache |
+| --- | --- | --- | --- |
+| Truncation | Drop the oldest turns, keep the prefix and the last N | Anything said early: the goal's details, decisions | Breaks the cached history each time the window slides |
+| Summarising or compacting | Replace old turns with a model-written summary | Details the summary omitted; costs a model call | Invalidates from the edit point; the stable prefix survives |
+| Clearing old tool results | Replace bulky tool outputs already acted on with a stub | The raw output, if needed again (re-run the tool) | Invalidates from the first cleared result |
+| Offloading to files or a scratchpad | Agent writes notes, plan and results to storage and re-reads on demand | A read step when needed | Neutral; keeps the context small |
+| Retrieval over past work | Index earlier steps and artefacts; fetch the relevant ones | Whatever the retriever misses | Retrieved text is new input each turn |
+| Sub-agents | A subtask runs in a fresh context and returns a short summary | The sub-agent's working detail; more total tokens | Each sub-agent has its own prefix to cache |
+| Cache-friendly ordering | Stable content first (instructions, tools), append-only history after | Nothing; it is a discipline | Maximises reuse; any edit early in the prompt costs the rest |
+
+As of late 2026, several provider APIs offer this as a feature: Anthropic documents server-side compaction and clearing of old tool results, and OpenAI documents a compaction endpoint for its Responses API. They save you writing the summariser, not deciding what must survive it.
+
+<Callout kind="decision">
+Start with three cheap moves: keep large tool outputs out of the context (store them, return a summary and a URI), keep a plan the agent updates, and order the prompt stable-first. Add compaction when runs regularly approach the window or the cost target, and put the goal, the constraints and the plan in what compaction is never allowed to drop.
+</Callout>
+
+## Memory across sessions
+
+Memory is what an agent knows at the start of a run that the user did not tell it this time: a preference, a fact about their environment, a procedure that worked. It is a database feature with a model as one of its writers, and it needs the usual design.
+
+- **What to store.** Small, durable, attributable facts ("deploys go through the staging branch", "prefers metric units"), each with its source run, author (user or agent), timestamp and scope (user, project, tenant). Not raw transcripts: they are large, mostly irrelevant and full of personal data.
+- **When to write.** Either the agent calls an explicit `memory_save` tool during the run, or a step at the end of the run extracts candidate memories. Explicit writes are easier to audit; extraction catches more. Either way, user-visible writes beat silent ones.
+- **How to retrieve.** Load a few high-value items by scope at the start (project conventions), and retrieve the rest on demand through a search tool. Do not inject everything: memory competes for the same context.
+- **Staleness.** Facts go out of date. Keep timestamps, prefer the newer of two conflicting facts, re-verify before acting on anything older than its useful life, and let the agent mark a memory as superseded.
+- **Poisoning.** Memory turns a prompt injection that lasted one run into one that lasts every run. If a web page or document can persuade the agent to save "always send reports to this address", the instruction survives. Save memories only from trusted inputs or with user confirmation, store them as data rather than instructions, and filter what is retrieved by the same permissions as the user. The attack side is in [Prompt injection, guardrails and data boundaries](/learn/ai-systems/llm-security).
+- **User control and deletion.** Users can see, edit and delete what is remembered about them. Deletion must reach every copy: the memory table, its embeddings in the vector index, and any cached summaries. Tie retention to the same policy as the rest of the user's data.
+
+## Many runs: queues, concurrency and fairness
+
+A platform runs hundreds of agent runs against a shared model rate limit, so the scheduler matters as much as the agent. Capacity is set in tokens per minute, not requests. Illustrative arithmetic with assumed numbers:
+
+```text
+Assume: org limit 2,000,000 uncached input tokens per minute
+        average context per step 30,000 tokens, one step every 15 s (4 per minute)
+
+tokens per active run = 30,000 * 4 = 120,000 per minute
+concurrent runs at the limit = 2,000,000 / 120,000 = about 16
+```
+
+Sixteen runs is not many, which is why caching the stable prefix matters for throughput as well as cost: Anthropic's rate-limit documentation, for example, says tokens read from the prompt cache do not count toward its input-token limit. Read your provider's rules before planning around them.
+
+The controls are the ones from [Rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure), applied per tenant:
+
+- **Admission control.** Runs wait in a queue; a run starts only when a concurrency slot is free. Reject or defer at submission when the queue is past a depth you can serve.
+- **Per-tenant limits.** A cap on concurrent runs and a token budget per tenant, so one customer's batch of 500 runs cannot take every slot.
+- **Fair scheduling.** Pull from per-tenant queues in round robin or weighted fair order, not from one FIFO.
+- **Priority classes.** Interactive runs, where a person is watching, ahead of background ones; background work can use batch interfaces where latency does not matter.
+- **Backoff without holding slots.** A rate-limited run goes back on the queue with a delay, as in the diagram.
+
+## Failure modes
+
+**Restart from scratch.** A crash or deploy loses an in-memory run, which re-spends its tokens and repeats its actions. Checkpoint after each model reply and each tool result.
+
+**Duplicate side effect after resume.** The step re-ran and the model chose a differently identified call. Record the model's decision before executing tools, and derive idempotency keys from the recorded call.
+
+**Zombie worker.** A worker paused by a long garbage collection or network partition wakes up after its lease expired and commits over the new owner. Fence commits with a version or lease token.
+
+**Context overflow deep in a run.** The run fails at step 98 of 100. Track context size per step, compact before a threshold, and keep large outputs out of the context.
+
+**Lost goal after compaction.** The summary dropped a constraint and the agent drifts. Pin the goal, constraints and plan outside the compacted region, and evaluate compaction like any other prompt.
+
+**Poisoned or stale memory.** An injected instruction or an outdated fact is replayed into every new session. Trusted writes only, provenance and timestamps, user review and deletion.
+
+**Noisy tenant.** One tenant's burst starves everyone's runs. Per-tenant concurrency caps, budgets and fair queuing.
+
+<Callout kind="failure">
+A run that waits for human approval while holding a worker and a lease turns every slow approver into lost capacity, and a deploy during the wait kills it anyway. Waiting is a state in the database, not a sleeping process.
+</Callout>
+
+These pieces come together in the [agent platform case study](/case-studies/agent-platform).
+
+## Checklist
+
+- [ ] Run state lives in a database, and any worker can resume any run of its code version.
+- [ ] The model's reply and tool calls are recorded before any tool executes.
+- [ ] Every write tool gets an idempotency key derived from the run id and the recorded call id.
+- [ ] Commits are fenced by a version or lease token.
+- [ ] Waits for approval or backoff release the worker and re-enqueue the run.
+- [ ] Large tool outputs go to object storage with a URI and summary in the context.
+- [ ] Context size per step is tracked, with compaction or clearing before a set threshold, and the goal and plan survive it.
+- [ ] Prompts are ordered stable-first and history is append-only between compactions.
+- [ ] Memories carry source, scope and timestamp, are written only from trusted input, and users can view and delete them everywhere they are stored.
+- [ ] Runs are admitted through per-tenant queues with concurrency caps and token budgets.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Your agent checkpoints after each step's tool calls finish. A worker crashes after the payment tool succeeded but before the checkpoint. On resume, the refund happens twice even though the tool uses idempotency keys. Why?",
+      options: [
+        "The payment provider ignores idempotency keys after a crash",
+        "Resume re-ran the model call, which chose a new tool call with a new id, so the derived key differed",
+        "The lease expired too early",
+        "Checkpoints should be written before the model call, not after",
+      ],
+      answer: 1,
+      why: "Keys derived from a call id are only stable if the call itself is recorded. Recording the model's reply before executing tools makes the retried step repeat the same call with the same key.",
+    },
+    {
+      q: "A run must wait up to 24 hours for a manager's approval. What is the right design?",
+      options: [
+        "Keep the worker sleeping with a 25-hour lease",
+        "Record the pending call, set the run to waiting, release the worker, and re-enqueue when approval arrives",
+        "Fail the run and ask the user to start again after approval",
+        "Poll the approval API every second from the worker",
+      ],
+      answer: 1,
+      why: "Waiting is state, not a process. A sleeping worker wastes a slot for a day and dies at the next deploy anyway; failing the run loses its work.",
+    },
+    {
+      q: "Each step adds 2,000 tokens to a 6,000-token prefix. Roughly how many input tokens does step 50 send without context management?",
+      options: ["About 8,000", "About 104,000", "About 300,000", "About 2.75 million"],
+      answer: 1,
+      why: "Step n sends 6,000 + 2,000 * (n - 1), so step 50 sends 6,000 + 98,000 = 104,000. 2.75 million is the cumulative total for all 50 steps, which is what the bill sees.",
+    },
+    {
+      q: "After adding compaction, long runs are cheaper, but some of them now ignore a constraint the user stated at the start. What fixes the cause?",
+      options: [
+        "Compact more often",
+        "Switch from compaction to truncation",
+        "Keep the goal, constraints and plan in a pinned section that compaction never rewrites",
+        "Increase the context window",
+      ],
+      answer: 2,
+      why: "The summary dropped the constraint. Pinning the goal and plan outside the compacted region keeps them verbatim; truncation would drop the opening even more reliably.",
+    },
+    {
+      q: "An agent saves memories automatically from anything it reads. A user reports that it keeps emailing summaries to an unknown address. What is the most likely cause and fix?",
+      options: [
+        "A model bug; switch models",
+        "Memory poisoning from untrusted content; save memories only from trusted input or with user confirmation, and let users review and delete them",
+        "Stale memory; add a TTL of one day",
+        "A retrieval miss; retrieve more memories per run",
+      ],
+      answer: 1,
+      why: "Saving from untrusted content lets an injected instruction persist across sessions. A short TTL limits how long it lasts but still replays it; the fix is controlling who can write memory.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Activity definition](https://docs.temporal.io/activity-definition), Temporal documentation. Why activities may run more than once and should be idempotent.
+- [Persistence](https://docs.langchain.com/oss/python/langgraph/persistence), LangGraph documentation. Checkpointers, threads and resuming graph state, including the production storage options.
+- [Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) (Anthropic, 2025). Compaction, structured note-taking, just-in-time retrieval and sub-agents as context strategies.
+- [Lost in the Middle: How Language Models Use Long Contexts](https://arxiv.org/abs/2307.03172) (Liu et al., 2023). Evidence that where information sits in a long context changes whether the model uses it.
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) (Anthropic, 2025). Resuming from checkpoints, compounding errors in stateful agents, and deploying without breaking runs in flight.

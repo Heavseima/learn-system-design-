@@ -1,0 +1,283 @@
+export const reviewed = "2026-12";
+
+A social feed shows each user the recent posts of the accounts they follow, ranked, in a few hundred milliseconds, every time they open the app. The read looks simple: "the newest posts from these 200 accounts". What makes it hard is that the follow graph is wildly skewed. Most accounts have a few hundred followers; a few have tens of millions. Any design that treats them the same either does billions of pointless writes or makes every read wait on hundreds of lookups.
+
+This case study sizes a feed for 100 million daily users, shows the arithmetic that rules out both pure designs, and builds the hybrid that large feeds converge on, then works through ranking, pagination, rebuilding after a cold start, deletes and privacy, and which inconsistencies a user will notice.
+
+## Requirements
+
+**Functional.**
+
+- Post short text with optional media references; delete your own posts.
+- Follow and unfollow accounts; make an account protected (only approved followers see it); block another account.
+- Read a home feed of posts from followed accounts, ranked, paginated with infinite scroll; pull to refresh.
+- See your own new post in your feed immediately.
+
+**Quality targets.**
+
+| Target | Value |
+| --- | --- |
+| Feed read latency | p99 under 300 ms server-side for the first page |
+| Feed availability | 99.95% a month; a degraded feed (less personal, still populated) counts as available |
+| Post visibility to followers | 99% of followers' feeds within 10 s, for accounts under the push threshold |
+| Delete and block | Never shown on a feed fetched after the action returns |
+| Durability | Posts and the follow graph: no acknowledged write lost. Feeds: derived, may be rebuilt |
+
+**Non-goals.** Recommending posts from accounts the user does not follow (out-of-network content is a separate candidate source that plugs into the ranking stage). Search. Exact ordering guarantees between two posts made in the same second.
+
+## Estimates
+
+All inputs are assumptions for this design, labelled so a reviewer can replace them. The method is the one in the [capacity estimation lesson](/learn/foundations/capacity-estimation).
+
+```text
+Assumptions
+  registered accounts    300 million; daily active users 100 million
+  follows per account    200 on average, so 6 * 10^10 follow edges
+  posts                  50 million per day
+  feed opens             10 per DAU per day, 20 posts per page
+  peak factor            3
+  big accounts           20,000 accounts with over 100,000 followers,
+                         500,000 followers on average, 10 posts a day each
+  timeline kept          500 entries per user, 16 B each (post id, author id)
+
+Rates
+  posts:      5 * 10^7 / 86,400 = about 580 per second, peak about 1,700
+  feed reads: 10^9 / 86,400     = about 11,600 per second, peak about 35,000
+
+Follow edges by kind
+  edges to big accounts      20,000 * 500,000         = 10^10
+  edges to everyone else     6 * 10^10 - 10^10         = 5 * 10^10
+  average ordinary account   5 * 10^10 / 3 * 10^8      = about 167 followers
+  big accounts followed by an average user: 10^10 / 3 * 10^8 = about 33
+```
+
+That is enough to price the two pure designs.
+
+```text
+Fan-out on write for everyone (one timeline insert per follower per post)
+  big accounts:   20,000 * 10 * 500,000 = 10^11 inserts per day
+  everyone else:  5 * 10^7 * 167        = 8.4 * 10^9 inserts per day
+  total about 1.1 * 10^11 per day = 1.25 million per second, 3.75 million at peak
+  big accounts are 0.4% of posts and 92% of the insert work
+
+Fan-out on read for everyone (query each followee's recent posts at read time)
+  35,000 reads per second * 200 followees = 7 million lookups per second at peak
+  if each lookup has a p99 of 10 ms, one feed read touching 200 of them:
+  1 - 0.99^200 = 0.87, so 87% of feed reads wait on at least one slow lookup
+```
+
+Neither is impossible with enough hardware, and that is the trap. Push spends nine tenths of its work on a few thousand accounts, and one post from an account with 50 million followers is 50 million inserts that land in the queue at once. Pull turns every feed open into a 200-way scatter whose latency is set by the slowest shard, the effect the [tail latency lesson](/learn/scaling/tail-latency) measures.
+
+```text
+Hybrid: push for accounts under 100,000 followers, pull for the rest
+  push inserts:  8.4 * 10^9 per day = about 97,000 per second, 290,000 at peak
+  pull reads:    35,000 * 33 = 1.2 million per second at peak, but over only
+                 20,000 distinct authors' recent-post lists, which fit in memory:
+                 20,000 authors * 50 recent posts * 16 B = 16 MB
+
+Storage
+  timelines for users active in 30 days (assume 200 million):
+    2 * 10^8 * 500 * 16 B = 1.6 TB, * 2 for sorted-set overhead (measure it)
+    = 3.2 TB, * 2 replicas = 6.4 TB of memory, about 64 nodes at 100 GB each
+  posts: 5 * 10^7 * 1 KB = 50 GB per day, 18 TB per year, 55 TB replicated
+  follow graph: 6 * 10^10 edges stored twice (followers and following)
+    * 16 B = 1.9 TB, 5.8 TB replicated
+```
+
+| Result | Push for all | Pull for all | Hybrid |
+| --- | --- | --- | --- |
+| Timeline inserts at peak | 3.75 million per second | None | 290,000 per second |
+| Lookups per feed read | 1 timeline read | 200 author reads | 1 timeline read, 33 in-memory list reads |
+| Worst single post | 50 million inserts | 1 write | 1 write |
+| Feed read tail | One shard | Slowest of 200 shards | One shard plus memory |
+| Memory for timelines | 6.4 TB | None | 6.4 TB |
+
+The numbers that drive the design are the 92% of push work caused by 0.4% of posts, and the 16 MB that holds every big account's recent posts. The second one is why the hybrid's read side is cheap: the pulled lists are so few and so hot that every feed server keeps them in process.
+
+## Interface
+
+| Endpoint | Key fields | Notes |
+| --- | --- | --- |
+| `GET /v1/feed` | `cursor`, `limit` (default 20) | Returns `items` and `next_cursor`; no cursor means a fresh ranking |
+| `POST /v1/posts` | `text`, `media_ids`; `Idempotency-Key` header | Returns the post with its id; a retry returns the same post |
+| `DELETE /v1/posts/{id}` | | `204`; hidden from every feed fetched afterwards |
+| `PUT /v1/follows/{account_id}` | | Idempotent by construction; `DELETE` to unfollow |
+| `PUT /v1/blocks/{account_id}` | | Takes effect on the next feed fetch |
+| `GET /v1/users/{id}/posts` | `cursor` | The profile timeline, chronological |
+
+The cursor is opaque to the client. What it encodes differs for ranked and chronological feeds and is explained in the deep dives; the general case for cursors over offsets is in the [API design lesson](/learn/foundations/api-design).
+
+## Data model
+
+```text
+posts              partition key: post_id
+  post_id (64-bit, time-ordered), author_id, created_ms, text, media_ids,
+  visibility, deleted_at
+
+posts_by_author    partition key: author_id, sort key: post_id desc
+  author_id, post_id                   (profile pages, pulls, rebuilds)
+
+followers          partition key: (followee_id, bucket), sort key: follower_id
+                   bucket = chunk of 10,000 followers, so a 50 million
+                   follower account is 5,000 partitions, not one
+following          partition key: follower_id, sort key: followee_id
+
+timeline           in-memory sorted set per user, key tl:{user_id}
+  member "post_id:author_id", score created_ms, newest 500 kept
+```
+
+Post ids are 64-bit and time-ordered in the style of Twitter's Snowflake (milliseconds since an epoch, then a worker id, then a sequence), so sorting by id sorts by time and an id can be minted without coordination. The timeline score is the creation time in milliseconds rather than the id itself, because a sorted-set score is a double-precision float and represents integers exactly only up to 2^53; a 64-bit id would lose its low bits.
+
+**Which stores.** Posts, `posts_by_author` and the two graph tables are large, append-mostly and read by key or by key and range, which fits a wide-column store or sharded relational database partitioned on the keys above; the [partitioning lesson](/learn/data/partitioning-and-sharding) covers the bucketed key used for `followers`. Timelines live in an in-memory sorted-set store (Redis or Valkey in cluster mode) because every feed read hits them and they must answer in about a millisecond. They are a cache in the strict sense: every entry can be rebuilt from posts and the graph. That decision is what makes the timeline store cheap to operate, and what makes its loss survivable.
+
+## Architecture
+
+<ArchDiagram
+  title="Hybrid feed: push to timelines, pull for big accounts"
+  nodes={[
+    { id: "ranker", label: "Ranker", kind: "model", col: 1, row: 1, note: "budget 80 ms" },
+    { id: "timeline", label: "Timeline store", kind: "cache", col: 2, row: 1, note: "500 ids per user" },
+    { id: "client", label: "App", kind: "client", col: 1, row: 3 },
+    { id: "feed", label: "Feed service", kind: "service", col: 2, row: 2, note: "big-account lists" },
+    { id: "posts", label: "Posts store", kind: "database", col: 3, row: 3 },
+    { id: "post", label: "Post service", kind: "service", col: 2, row: 4 },
+    { id: "queue", label: "Post event stream", kind: "queue", col: 4, row: 4, note: "keyed by author" },
+    { id: "workers", label: "Fan-out workers", kind: "worker", col: 4, row: 2 },
+    { id: "graph", label: "Follow graph", kind: "database", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "client", to: "feed", label: "GET /feed", both: true },
+    { from: "client", to: "post", label: "POST /posts", via: "v", both: true },
+    { from: "feed", to: "timeline", label: "read", both: true },
+    { from: "feed", to: "ranker", label: "rank", both: true },
+    { from: "feed", to: "posts", label: "hydrate", via: "v", both: true },
+    { from: "post", to: "posts", label: "write", both: true },
+    { from: "post", to: "queue", label: "post event", style: "async" },
+    { from: "queue", to: "workers", label: "consume", style: "async" },
+    { from: "workers", to: "graph", label: "followers", both: true },
+    { from: "workers", to: "timeline", label: "insert", via: "v" },
+    { from: "feed", to: "workers", label: "rebuild", style: "async" },
+    { from: "workers", to: "posts", label: "recent by author", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Read the feed", text: "The feed service reads the user's 500 timeline ids, merges recent posts from the big accounts they follow out of its own memory, hands the candidates to the ranker, then hydrates the top 20 from the posts store and filters anything deleted or no longer visible.", path: ["client", "feed", "timeline", "feed", "ranker", "feed", "posts"] },
+    { title: "Write a post", text: "The post service stores the post and publishes an event. A fan-out worker pages through the author's followers and inserts the post id into each active follower's timeline. Accounts over the threshold skip this step entirely.", path: ["client", "post", "posts", "post", "queue", "workers", "graph", "workers", "timeline"] },
+    { title: "Cold timeline", text: "A returning user has no materialised timeline. The feed service serves a page built by pulling from followees directly and asks a worker to rebuild the timeline from the graph and recent posts in the background.", path: ["client", "feed", "workers", "graph", "workers", "posts", "workers", "timeline"] },
+  ]}
+  caption="Posts and the graph are the truth; timelines are a rebuildable index of them. The feed service merges the two halves of the hybrid at read time."
+/>
+
+**The read path** does four things in order: gather candidates, rank, hydrate, filter. Candidates come from three places: the user's materialised timeline (one sorted-set read), the in-memory recent-post lists of the big accounts they follow, and the user's own posts from the last few minutes, read from `posts_by_author` so that a just-written post appears even before fan-out reaches it. The ranker returns an ordering; the feed service then fetches the bodies of the first page in one multi-get and drops any post that is deleted or not visible to this viewer.
+
+**The write path** is synchronous only as far as storing the post. The post service writes the post and `posts_by_author`, then publishes an event through an outbox so a crash between the two cannot lose the fan-out (the [outbox lesson](/learn/distributed/outbox-and-sagas) has the pattern). Everything after that is asynchronous. The stream is partitioned by author so one author's events stay in order; fan-out workers consume it, read follower buckets, and write timelines in pipelined batches grouped by timeline shard.
+
+```text
+for each post event:
+  if author.followers > 100,000: publish to the big-account list channel; done
+  for each followers bucket of the author (10,000 ids):
+    keep followers whose timeline is materialised (active in 30 days)
+    group them by timeline shard; for each shard, one pipelined batch of
+      ZADD tl:{follower} <created_ms> "<post_id>:<author_id>"
+      ZREMRANGEBYRANK tl:{follower} 0 -501        (keep the newest 500)
+```
+
+Two properties make this safe to retry. Adding a member that already exists with the same score changes nothing, so a redelivered event is harmless, which is the idempotent consumer from the [delivery lesson](/learn/distributed/delivery-and-idempotency). And a large fan-out is split into one task per bucket, so an account with 90,000 followers occupies nine short tasks rather than one long one that blocks its stream partition.
+
+## Deep dives
+
+### Choosing the threshold, and accounts that cross it
+
+The threshold is not a magic number. It is the point past which a post's write cost exceeds what pulling it costs. Following the analysis in the Feeding Frenzy paper (Silberstein and others, SIGMOD 2010), the choice is really per producer and consumer pair: push when the consumer reads more often than the producer posts, pull when the producer posts more often than the consumer reads. A follower-count threshold is the simple approximation of that rule, and it should be complemented by two others the paper's reasoning implies:
+
+- **Pull for inactive consumers.** Users who have not opened the app for 30 days get no timeline at all; their feed is rebuilt when they return. This is why only 200 million timelines are kept, not 300 million.
+- **Pull for prolific producers.** An account posting 500 times a day with 20,000 followers costs as much to push as a big account. Use posts per day times followers, not followers alone.
+
+Pick the threshold so the pulled set stays small enough to hold in every feed server's memory. At 100,000 followers that is 20,000 accounts and 16 MB; at 10,000 it might be ten times as many accounts and still fit. Accounts that cross it need hysteresis: switch to pull above 100,000 and back to push only below 80,000, or an account hovering at the line flips on every follow. When an account switches to pull, its existing timeline entries simply age out; nothing needs migrating.
+
+### Ranking as a separate stage, and cursors that survive it
+
+Ranking is a separate service with its own deploy cadence, its own models and its own latency budget, because it changes weekly while candidate generation changes yearly. Twitter's open-sourced recommendation code shows the same separation: candidate sources, a ranking model, then visibility filtering, assembled by a mixer service. Keeping it separate also gives the feed a fallback: if the ranker misses its budget, the feed service returns candidates in reverse chronological order and logs the degradation.
+
+| Stage of the first page | Budget (p99) | On timeout |
+| --- | --- | --- |
+| Timeline read | 10 ms | Treat as cold: pull and rebuild |
+| Big-account merge | 2 ms, in memory | Not expected to fail |
+| Ranking 500 to 600 candidates | 80 ms | Chronological order |
+| Hydrate 20 posts | 30 ms | Drop the posts that did not return |
+| Visibility filter | 10 ms, cached block and follow sets | Fail closed: drop the post |
+| Headroom for queueing and network | About 170 ms | |
+
+Ranking breaks naive pagination. If page two re-ranks the candidates, new posts and changed scores shift every position, and the user sees repeats and misses. So the first request ranks once and stores the ordered list of a few hundred ids under a feed session id with a 30-minute TTL; the cursor is the session id and an offset. Later pages read the snapshot, which is cheap and stable. Pull to refresh starts a new session. If the snapshot has been evicted, the cursor also carries the creation time of the last post shown, and the service re-ranks only candidates older than that. For the chronological profile timeline the cursor is simply the `(created_ms, post_id)` of the last item, read with an exclusive bound.
+
+### Rebuilding after a cold start
+
+A timeline can be missing for three reasons, with very different blast radii.
+
+**One returning user.** Assume 2 million users a day come back after more than 30 days: about 23 rebuilds a second. A rebuild reads the user's following list, fetches the last two days of posts from up to 200 followees in parallel, merges the newest 500 and writes them. The first page is served straight from that pull result, a few hundred milliseconds slower than normal, and the timeline is warm for the next request.
+
+**One timeline shard lost.** With 64 shards and a replica each, a single node failure promotes the replica and nothing is rebuilt. If both copies go, about 1/64 of feed reads, some 550 a second at peak, need rebuilds, each costing 200 author reads: about 110,000 reads a second on the posts store. That is load the posts store is sized for.
+
+**The whole timeline store lost.** Now every one of 35,000 feed reads a second wants a 200-way rebuild: 7 million author reads a second, the pull-everything design arriving unannounced. This is the cache stampede from the [caching lesson](/learn/scaling/caching-strategies) at its largest. The containment:
+
+- **Make it rare.** Replicas in separate zones, and periodic snapshots so a restart reloads most timelines from disk instead of rebuilding them.
+- **Admit rebuilds at a fixed rate.** A limiter caps rebuilds at, say, 2,000 a second. Requests over the limit get a degraded feed assembled from memory: the user's own posts, the big-account lists they follow and a global list of popular posts. It is less personal, but it is populated, and it counts as available.
+- **Rebuild in priority order.** A background job rebuilds timelines for users ordered by recent activity, so the people most likely to open the app are warm first.
+
+### Deletes, privacy and what users will notice
+
+The rule that makes deletes and privacy tractable: **timelines may hold ids the viewer must not see; the read path never shows one.** Correctness lives in the filter at hydration time, which checks every post against the source of truth. Cleaning timelines is housekeeping.
+
+- **Delete.** The post row gets `deleted_at` before the delete returns, and the cached copy of the post is deleted. From then on hydration drops it. A delete event also flows through fan-out to remove the id from timelines, which reclaims space but is not what hides it.
+- **Unfollow.** Hydration checks the author against the viewer's following set, cached per user. A background task removes the author's entries, which is cheap because the member string carries the author id.
+- **Block and protected accounts.** Hydration checks the viewer's block list, the author's block list and, for a protected author, that the viewer is an approved follower. All three are small sets cached per user and invalidated on change. Fail closed: if the check cannot run, drop the post.
+
+The consistency the product promises, and what the user notices if it breaks, is worth writing down, using the vocabulary of the [consistency lesson](/learn/data/consistency-models):
+
+| What the user expects | Guarantee | Mechanism |
+| --- | --- | --- |
+| My post is in my feed right away | Read your writes | Own recent posts merged at read time |
+| Followers see it soon | Eventual, 99% within 10 s | Fan-out lag SLO |
+| A deleted post is gone | Gone on any fetch after the delete returns | Hydration filter against the posts store |
+| The feed does not jump while I scroll | Stable pages within a session | Ranked snapshot behind the cursor |
+| Like counts are right | Eventual, seconds | Counters updated asynchronously |
+
+Users notice the first row far more than the second. A post that takes eight seconds to reach a follower is invisible; a post that vanishes from its author's own feed after posting generates support tickets.
+
+## Failure modes
+
+**Fan-out backlog.** A surge of posts, or a slow timeline shard, grows consumer lag and followers see posts late. Alert on fan-out lag, not queue depth. Scale workers, and if the backlog is in one stream partition, check for an account near the threshold posting heavily.
+
+**Hot follower partition.** Reading followers of a large account can overload one graph partition; bucketing the followers table spreads it.
+
+**Ranker slow or down.** The feed degrades to chronological within the 80 ms budget. Users see a less relevant feed, not an error.
+
+**Posts store slow.** Hydration misses its budget and the page returns with fewer than 20 items. Prefer a short page to a failed one, and alert on short pages.
+
+**Big account crosses the threshold mid-post.** A post may be both pushed to some followers and pulled by others; the feed service de-duplicates candidates by post id before ranking, so the user sees it once.
+
+**Visibility cache stale.** A block that has not reached the cache could show a blocked author's post. Invalidate the viewer's and the author's cached sets synchronously in the block request, before it returns.
+
+## Growing the system
+
+**At 10 times** (a billion daily users, or ten times the engagement), push inserts reach about 2.9 million a second at peak and timeline memory about 64 TB. Memory becomes the dominant cost. In order: shorten the materialised window from 30 days of activity to 7 and rebuild more often; cut the kept entries from 500 to 300 after checking how deep users actually scroll; lower the push threshold so more work moves to the cheap in-memory pull side; move timelines for less active users to an SSD-backed store and keep only the most active in memory.
+
+**At 100 times**, the system goes multi-region. Users are homed to a region; posts and graph replicate between regions; each region runs its own fan-out from the replicated post stream into the timelines of its own users. A post from a user in one region reaches followers elsewhere after replication lag plus fan-out, which the 10-second visibility target has to absorb. The [multi-region lesson](/learn/reliability/multi-region-and-dr) covers the trade.
+
+## What to monitor
+
+- **Feed availability SLO:** the share of feed requests that return a populated page, counting degraded feeds as good but tracked separately, against 99.95%.
+- **Feed p99 latency** and **short-page rate**, broken down by stage so a slow ranker and a slow posts store look different.
+- **Fan-out lag:** time from post write to the last timeline insert, p99, against the 10-second target. This is the number users would feel.
+- **Rebuild rate and degraded-feed rate.** A rebuild rate far above the returning-user baseline means timelines are being lost.
+- **Ranker fallback rate.** A steady rise means the model has outgrown its budget.
+- **Visibility filter drop rate.** A sudden change means a deletion storm or a privacy bug; both deserve a look.
+- **Timeline memory per node and evictions.** Evictions in a store that should never evict mean the 6.4 TB estimate was wrong.
+
+## Further reading
+
+- [Feeding Frenzy: Selectively Materializing Users' Event Feeds](https://sns.cs.princeton.edu/assets/papers/2010-sigmod-silberstein.pdf) (Silberstein, Terrace, Cooper and Ramakrishnan, SIGMOD 2010). The push and pull cost model per producer and consumer pair, and the result that local decisions minimise global cost.
+- [The Twitter recommendation algorithm source](https://github.com/twitter/the-algorithm). The README maps candidate sources, the light and heavy rankers, visibility filters and the home mixer that assembles the timeline.
+- [Timelines at Scale](https://www.infoq.com/presentations/Twitter-Timeline-Scalability/), Raffi Krikorian, QCon San Francisco 2012. A talk on the architecture behind Twitter's timelines.
+- [TAO: Facebook's Distributed Data Store for the Social Graph](https://www.usenix.org/conference/atc13/technical-sessions/presentation/bronson) (Bronson and others, USENIX ATC 2013). How a read-heavy social graph is cached and served at very large scale.
+- [Snowflake, the 2010 release](https://github.com/twitter-archive/snowflake/tree/snowflake-2010), Twitter. The time-ordered 64-bit id layout used for post ids here.
+- [ZADD](https://redis.io/docs/latest/commands/zadd/), Redis documentation. Sorted-set semantics, including that scores are doubles and re-adding a member updates rather than duplicates it.

@@ -1,0 +1,292 @@
+export const reviewed = "2026-12";
+
+Your retrieval corpus has grown to 20 million chunks, each embedded as a 1,536-dimensional vector. Someone proposes adding an HNSW index in the existing Postgres. Before anyone runs `CREATE INDEX`, do the arithmetic: 20 million vectors of 1,536 four-byte floats is about 123 GB of raw vectors, before the graph, the table rows or anything else your database caches. The primary has 64 GB of memory.
+
+That one multiplication decides more about vector search than any vendor comparison. This lesson gives you the operational model of embeddings, how approximate indexes trade recall for speed and memory, why metadata filtering is the hard part, how to size an index, and the signals that say Postgres with pgvector is enough or that you need a dedicated engine.
+
+## What an embedding is, operationally
+
+An embedding model maps text to a fixed-length vector of floats, so that texts with similar meaning land near each other. For system design, four properties matter more than how the model works.
+
+1. **The model and dimension fix the index.** Every vector in an index must come from the same model at the same dimension. Vectors from two models are not comparable, even at the same length: their distance is noise.
+2. **Changing the model means re-embedding everything.** There is no conversion. Plan model upgrades as a full backfill into a new column or index, with reads switched only when it is complete. Store the model id with every row so a mixed index is detectable.
+3. **Dimension is a cost knob.** Memory, disk and distance computation all scale linearly with dimension. Some models can return shorter vectors; as of late 2026 OpenAI's embeddings documentation describes a `dimensions` parameter that drops numbers from the end of the vector. Shorter vectors cost less and usually retrieve somewhat worse; measure on your own labelled queries.
+4. **Queries and documents must use the same model.** Some models also expect different prefixes or modes for queries and documents. Read the model's documentation and encode that in one shared client, not in each caller.
+
+## Distance: cosine, dot product and Euclidean
+
+Three similarity measures cover almost every case.
+
+| Measure | Definition | pgvector operator | Use when |
+| --- | --- | --- | --- |
+| Cosine distance | 1 minus the cosine of the angle between vectors | `<=>` | The model's documentation recommends it, or you are unsure |
+| Inner (dot) product | Sum of element-wise products | `<#>` (returns the negative, so smaller is closer) | Vectors are normalised and you want the cheapest computation |
+| Euclidean (L2) | Straight-line distance | `<->` | The model was trained for it |
+
+For vectors normalised to length 1, the three agree on ranking. The identity is short:
+
+```text
+|a - b|^2 = |a|^2 + |b|^2 - 2 a.b = 2 - 2 a.b      when |a| = |b| = 1
+cosine(a, b) = a.b / (|a| |b|) = a.b
+```
+
+So smaller Euclidean distance, larger dot product and larger cosine similarity all pick the same neighbours. Normalise once at write time, normalise queries the same way, and the choice of operator becomes a performance detail. Mixing normalised and unnormalised vectors in one index is a quiet bug: dot product then favours long vectors regardless of meaning.
+
+## Exact and approximate search
+
+Exact search compares the query with every vector. For 20 million vectors of 1,536 dimensions, that is 20,000,000 * 1,536 = about 31 billion multiply-adds and a read of about 123 GB per query. Exact search is still the right answer in two cases: small collections, and queries whose filter narrows the candidates to a few thousand rows first (5,000 vectors is about 31 MB to scan).
+
+Everything else uses approximate nearest neighbour (ANN) search, which examines a small fraction of the vectors and accepts that it will sometimes miss a true neighbour. The quality measure is **recall at k**: the share of the true top k that the index returns. The two index families you will meet are graphs (HNSW) and clustered lists (IVF).
+
+**HNSW** (Malkov and Yashunin, 2016) builds a layered proximity graph. A search starts at the sparse top layer, greedily walks towards the query, and drops a layer at a time. Its knobs: `m`, the number of neighbours per node (more is better recall, more memory); `ef_construction`, the candidate list size while building (better graph, slower build); and `ef_search`, the candidate list size per query (better recall, slower query). In pgvector the defaults are `m = 16`, `ef_construction = 64` and `hnsw.ef_search = 40`, as of version 0.8.7.
+
+**IVF** clusters the vectors into `lists` partitions with k-means, then searches only the `probes` partitions whose centroids are closest to the query. The pgvector README suggests about rows / 1,000 lists up to a million rows and the square root of rows above that, and starting with `probes` near the square root of `lists`. Because the centroids are learned from the data, build an IVF index after the data is loaded, and rebuild it when the distribution shifts.
+
+| | HNSW | IVF (flat lists) |
+| --- | --- | --- |
+| Query knob | `ef_search` | `probes` |
+| Recall at a given latency | Higher | Lower |
+| Memory | Vectors plus graph links | Vectors plus centroids |
+| Build time | Slower; much slower if the graph exceeds build memory | Faster, but needs representative data first |
+| Inserts | Incremental, no retraining | Incremental, but clusters drift and need rebuilds |
+| Deletes | Marked and cleaned up by vacuum, which is slow | Cheaper |
+
+The pgvector README summarises the same trade: HNSW has the better speed and recall trade-off, IVFFlat builds faster and uses less memory.
+
+## Quantisation trades recall for memory
+
+Storing each dimension as a 4-byte float is the expensive part. Quantisation stores fewer bits per dimension.
+
+| Representation | Bytes per dimension | 1,536 dims, per vector | Recall cost |
+| --- | --- | --- | --- |
+| float32 | 4 | 6,144 B | Baseline |
+| float16 (`halfvec` in pgvector) | 2 | 3,072 B | Usually small |
+| int8 scalar | 1 | 1,536 B | Moderate; depends on the model |
+| Binary (1 bit) | 1/8 | 192 B | Large on its own; rerank needed |
+| Product quantisation (m bytes per vector) | varies | e.g. 96 B with m = 96 | Large; rerank usually needed |
+
+The standard pattern for aggressive quantisation is two-stage: search the compressed index for, say, 10 times the results you need, then rerank those candidates with the full-precision vectors read from disk. The pgvector README shows this with an expression index on `binary_quantize(embedding)` followed by reranking with the original vectors. Measure recall on your own queries before and after; the cost depends heavily on the embedding model.
+
+## Sizing an index
+
+The memory an in-memory HNSW index wants is the vectors plus the graph. The Faiss guidelines give the per-vector figure for HNSW as `d * 4 + M * 2 * 4` bytes: four bytes per dimension, and on the base layer twice `M` neighbour ids of four bytes each.
+
+```text
+memory ~= N * (d * b + M * 2 * 4)        b = bytes per dimension
+
+N = 20,000,000   d = 1,536   M = 16
+
+float32  vectors  20e6 * 1,536 * 4   = 122.9 GB
+         graph    20e6 * 16 * 2 * 4  =   2.6 GB      total ~125 GB
+halfvec  vectors  20e6 * 1,536 * 2   =  61.4 GB      total  ~64 GB
+binary   vectors  20e6 * 1,536 / 8   =   3.8 GB      plus full vectors on disk for rerank
+```
+
+Three conclusions for the 64 GB database in the opening. At float32 the index cannot stay in memory, and an HNSW search that pages from disk is many times slower. At float16 it barely fits and leaves nothing for the rest of the database. Binary quantisation with reranking, a shorter embedding, or a dedicated cluster are the real options. Also check hard limits: as of pgvector 0.8.7, HNSW and IVFFlat index `vector` columns of up to 2,000 dimensions and `halfvec` of up to 4,000, so a 3,072-dimension model must be indexed as `halfvec` or shortened.
+
+## Filtering: the hard part
+
+Real queries are never "nearest 10 chunks in the corpus". They are "nearest 10 chunks this tenant may read, in English, updated this year". There are two naive ways to combine a filter with ANN, and both break.
+
+**Post-filter.** Run ANN for the top candidates, then drop those that fail the filter. Fast, but if the filter matches a small share of rows, few or no candidates survive. The pgvector README gives the example: with the default `ef_search` of 40 and a filter that matches 10% of rows, about 4 rows come back on average.
+
+**Pre-filter.** Apply the filter first, then search only the survivors. Correct, but an HNSW graph is navigated through neighbours, and if most neighbours are excluded the walk gets stuck in disconnected islands. Pre-filtering works well with exact search on a small filtered set, and badly inside a graph.
+
+That is why filtered ANN is hard: the index was built for the whole set, and the filter carves an arbitrary subset out of it at query time. The practical fixes, from cheapest:
+
+- **Exact search for selective filters.** If the filter leaves a few thousand rows, a B-tree on the filter column and an exact scan beat ANN.
+- **Iterative scans.** pgvector 0.8 added `hnsw.iterative_scan`, which keeps scanning the index until enough rows pass the filter or a limit (`hnsw.max_scan_tuples`) is reached. It is off by default in 0.8.x; the unreleased 1.0 changelog enables it by default for HNSW.
+- **Partition by the dominant filter.** Partial indexes for a few distinct values, table partitioning for many, a separate index per large tenant. Each search then runs on a graph that only contains eligible rows.
+- **An engine with filter-aware traversal**, which evaluates the filter during the graph walk. Several dedicated vector databases document this; test it with your selectivity.
+
+## Hybrid search with BM25 and rank fusion
+
+Vector search finds paraphrases; lexical search finds exact tokens such as error codes, SKUs and names. BM25 is the standard lexical ranking function. Hybrid search runs both and fuses the ranked lists. Reciprocal rank fusion (Cormack, Clarke and Büttcher, 2009) scores each result as the sum of `1 / (k + rank)` over the lists it appears in, with `k = 60` in the paper. It uses only ranks, so you never have to make a BM25 score and a cosine distance comparable.
+
+Postgres full-text search ranks with `ts_rank` and `ts_rank_cd`, which are not BM25, but they are a reasonable lexical signal for fusion; BM25 proper needs a search engine or an extension.
+
+## Postgres with pgvector, end to end
+
+The diagram shows the path for both writes and queries when the vectors live next to the rows they describe.
+
+<ArchDiagram
+  title="Vector search in Postgres with pgvector"
+  nodes={[
+    { id: "client", label: "Caller", kind: "client", col: 1, row: 3 },
+    { id: "api", label: "Search API", kind: "service", col: 2, row: 3 },
+    { id: "embed", label: "Embedding model", kind: "model", col: 2, row: 1, note: "pinned version" },
+    { id: "pg", label: "Postgres + pgvector", kind: "database", col: 3, row: 3, note: "HNSW per partition" },
+    { id: "ingest", label: "Ingest worker", kind: "worker", col: 4, row: 1 },
+    { id: "docs", label: "Documents", kind: "storage", col: 5, row: 1 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "query", both: true },
+    { from: "api", to: "embed", label: "embed", both: true },
+    { from: "api", to: "pg", label: "k-NN", both: true },
+    { from: "ingest", to: "embed", label: "embed", both: true },
+    { from: "ingest", to: "pg", label: "upsert", via: "v" },
+    { from: "docs", to: "ingest", label: "change", style: "async" },
+  ]}
+  steps={[
+    { title: "Query", text: "The API embeds the query with the same pinned model, then runs one SQL query that filters by tenant and orders by vector distance. The HNSW index answers in milliseconds when it fits in memory.", path: ["client", "api", "embed", "api", "pg", "api", "client"] },
+    { title: "Write", text: "A changed document is chunked and embedded, and its rows are upserted in the same transaction that updates the document's other columns, so the vector is never out of step with the row.", path: ["docs", "ingest", "embed", "ingest", "pg"] },
+    { title: "Filter starves results", text: "A small tenant's filter matches a tiny share of rows. Post-filtering after 40 candidates returns almost nothing; iterative scans, a per-tenant partition or an exact scan restore the results.", path: ["client", "api", "pg", "api", "client"] },
+    { title: "Model upgrade", text: "Every row is re-embedded with the new model into a new column with its own index. Reads switch to the new column only after the backfill completes and recall is checked.", path: ["docs", "ingest", "embed", "ingest", "pg"] },
+  ]}
+  caption="Keeping vectors in the system of record buys transactional consistency and SQL filters; the price is that the index competes with everything else for that database's memory."
+/>
+
+The table, indexes and a filtered query:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE chunks (
+  id          bigserial PRIMARY KEY,
+  tenant_id   bigint      NOT NULL,
+  doc_id      bigint      NOT NULL,
+  embed_model text        NOT NULL,
+  body        text        NOT NULL,
+  body_tsv    tsvector    GENERATED ALWAYS AS (to_tsvector('english', body)) STORED,
+  embedding   vector(1536) NOT NULL
+);
+
+CREATE INDEX chunks_embedding_idx ON chunks
+  USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+CREATE INDEX chunks_tenant_idx ON chunks (tenant_id);
+CREATE INDEX chunks_doc_idx    ON chunks (doc_id);
+CREATE INDEX chunks_tsv_idx    ON chunks USING gin (body_tsv);
+
+-- Per query: wider candidate list, keep scanning until the filter is satisfied.
+SET hnsw.ef_search = 100;
+SET hnsw.iterative_scan = strict_order;
+
+SELECT id, doc_id, embedding <=> $1 AS distance
+FROM chunks
+WHERE tenant_id = $2
+ORDER BY embedding <=> $1
+LIMIT 20;
+```
+
+Hybrid retrieval with reciprocal rank fusion, in one statement:
+
+```sql
+WITH semantic AS (
+  SELECT id, row_number() OVER (ORDER BY d) AS r
+  FROM (SELECT id, embedding <=> $1 AS d FROM chunks
+        WHERE tenant_id = $2 ORDER BY embedding <=> $1 LIMIT 50) v
+),
+lexical AS (
+  SELECT id, row_number() OVER (ORDER BY s DESC) AS r
+  FROM (SELECT id, ts_rank_cd(body_tsv, q) AS s
+        FROM chunks, websearch_to_tsquery('english', $3) q
+        WHERE tenant_id = $2 AND body_tsv @@ q
+        ORDER BY s DESC LIMIT 50) l
+)
+SELECT id, sum(1.0 / (60 + r)) AS score
+FROM (SELECT id, r FROM semantic UNION ALL SELECT id, r FROM lexical) both_lists
+GROUP BY id
+ORDER BY score DESC
+LIMIT 20;
+```
+
+### When Postgres is enough, and when it is not
+
+| Signal | Postgres with pgvector | Dedicated vector engine |
+| --- | --- | --- |
+| Index size against memory | Fits comfortably in one instance's memory alongside the OLTP working set | Exceeds what one instance holds, or needs sharding across nodes |
+| Consistency with source rows | Vectors update in the same transaction as the row | Eventually consistent copy fed by a pipeline |
+| Filters | SQL predicates, joins and row-level security | Filter-aware ANN at high selectivity and high query rate |
+| Write and rebuild load | Index builds and vacuum can be scheduled around OLTP | Heavy continuous ingestion or frequent full rebuilds |
+| Operations | One database to back up, secure and monitor | Another stateful system, with its own backups and upgrades |
+
+Start in Postgres when the arithmetic fits. Move when the index no longer fits in memory, when vector queries or builds visibly hurt the transactional workload, or when filtered recall cannot be fixed with partitioning. Measure those, rather than migrating on expectation.
+
+## Failure modes
+
+**Index outgrows memory.** Latency climbs from milliseconds to hundreds as searches page from disk. Size with the formula before building, alert on index size against memory, and quantise or move before the limit.
+
+**Mixed embedding models.** A partial re-embed leaves two models in one index and ranking turns to noise. Store `embed_model` per row, backfill into a new column, and switch reads in one step.
+
+**Filtered queries return too few results.** Post-filtering starves selective tenants. Iterative scans, partitions per large tenant, or exact search for small ones.
+
+**Slow index builds and vacuum.** The pgvector README notes that HNSW builds are much faster when the graph fits in `maintenance_work_mem`, and that vacuuming HNSW indexes can take a while, suggesting `REINDEX INDEX CONCURRENTLY` first. Build after bulk loads, raise build memory within what the server can spare, and rebuild periodically after heavy deletes.
+
+**Deleted rows still found.** A vector store kept separately from the source misses deletes. Delete by document id in the same pipeline that writes, and reconcile on a schedule.
+
+**Tenant data crossing tenants.** A missing `tenant_id` predicate returns another customer's chunks. Enforce it in one query builder or with row-level security, and test it.
+
+<Callout kind="production">
+Recall is not reported by the database. Keep a few hundred labelled queries with their exact top-k computed by brute force, and run them after every index parameter change, quantisation change or major data load. A silent drop from 0.95 to 0.80 recall looks, to users, like the assistant getting worse.
+</Callout>
+
+## Checklist
+
+- [ ] The embedding model and dimension are pinned and stored with every vector.
+- [ ] Vectors and queries are normalised the same way, and the operator matches the model's recommended metric.
+- [ ] Index memory is estimated with N, d, bytes per dimension and graph overhead, and fits with headroom.
+- [ ] Recall at k is measured against brute force on labelled queries after each index or quantisation change.
+- [ ] Selective filters are handled by iterative scans, partitioning or exact search, and tested per tenant size.
+- [ ] Every query carries the tenant predicate, enforced in one place.
+- [ ] Hybrid retrieval fuses lexical and vector results by rank.
+- [ ] A model upgrade has a written backfill plan into a new column or index.
+- [ ] Index rebuilds and vacuum are scheduled and their duration is known.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You need to index 50 million vectors of 768 dimensions with HNSW, M = 16. Roughly how much memory do float32 vectors plus the graph need?",
+      options: [
+        "About 40 GB",
+        "About 6 GB",
+        "About 160 GB",
+        "About 1.6 TB",
+      ],
+      answer: 2,
+      why: "Vectors are 50e6 * 768 * 4 = 153.6 GB, and the graph adds 50e6 * 16 * 2 * 4 = 6.4 GB, about 160 GB in total. Forgetting the 4 bytes per float gives about 40 GB; counting only the graph gives about 6 GB.",
+    },
+    {
+      q: "A multi-tenant search returns 2 results instead of 10 for small tenants and 10 for large ones. The HNSW index has default settings and the query filters by tenant_id. What is happening?",
+      options: [
+        "Small tenants have too few documents to fill 10 results",
+        "The ANN scan returns its candidate list first and the tenant filter removes most of it",
+        "The cosine operator is wrong for this model",
+        "The index needs more lists",
+      ],
+      answer: 1,
+      why: "With post-filtering, the index produces about ef_search candidates across all tenants and the filter keeps only the small tenant's share. Iterative scans, per-tenant partitions or exact search for small tenants fix it. Lists belong to IVF, not HNSW.",
+    },
+    {
+      q: "Your embeddings are normalised to length 1. A colleague wants to switch the index from cosine distance to inner product for speed. What happens to result rankings?",
+      options: [
+        "They change significantly, because the two measure different things",
+        "They reverse, because the inner product operator returns negative values",
+        "They stay the same only for Euclidean distance",
+        "They stay the same, because for unit vectors cosine similarity equals the dot product",
+      ],
+      answer: 3,
+      why: "For unit vectors, cosine similarity is the dot product, and Euclidean distance is a monotonic function of it too. The negative sign in pgvector's operator only makes ascending order mean closest first.",
+    },
+    {
+      q: "You upgrade to a new embedding model and plan to re-embed documents gradually as they change. What is the problem?",
+      options: [
+        "Queries embedded with one model compare meaninglessly with vectors from the other, so ranking is broken for part of the corpus",
+        "The index must be rebuilt for every new row",
+        "The new model's vectors will be larger and slower",
+        "Nothing, as long as the dimension is the same",
+      ],
+      answer: 0,
+      why: "Vectors from different models live in different spaces even at the same dimension. Backfill everything into a new column or index and switch reads when it is complete.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [pgvector](https://github.com/pgvector/pgvector), README and changelog. Index types, dimension limits, tuning parameters, iterative scans, quantisation and hybrid search in Postgres; checked against version 0.8.7.
+- [Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs](https://arxiv.org/abs/1603.09320) (Malkov and Yashunin). The HNSW paper and the meaning of its parameters.
+- [The Faiss library](https://arxiv.org/abs/2401.08281) (Douze et al., 2024). A survey of IVF, product quantisation and graph indexes, with the trade-offs between them.
+- [Faiss indexes](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes), Faiss wiki. The catalogue of index types with their memory and accuracy characteristics.
+- [Reciprocal Rank Fusion outperforms Condorcet and individual rank learning methods](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) (Cormack, Clarke and Büttcher, SIGIR 2009). The fusion formula and its `k = 60` constant.

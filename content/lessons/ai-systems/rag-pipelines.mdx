@@ -1,0 +1,273 @@
+export const reviewed = "2026-12";
+
+Your support assistant answers questions from 40,000 help-centre articles, runbooks and resolved tickets. In the demo it was impressive. Three weeks after launch, a customer is told a refund window is 30 days when the policy changed to 14 last week, an agent sees a snippet from an internal escalation note they should not have access to, and the team's single quality score has dropped from 4.1 to 3.6 out of 5 with nobody able to say whether the search, the prompt or the model is to blame.
+
+Retrieval-augmented generation (RAG) is the pattern behind that assistant: find the passages that answer the question, put them in the prompt, and have the model answer from them with citations. The idea fits in one sentence. The production system is two pipelines, one offline and one per query, and each stage can fail on its own. This lesson builds both pipelines stage by stage and shows how to measure each stage, so when quality drops you know which box to open.
+
+## When retrieval is the right tool
+
+Retrieval solves one problem: the model needs facts it does not have, from a corpus too large or too changeable to put in every prompt. It is the wrong tool for several problems it often gets applied to.
+
+| Situation | Retrieval? | Better tool |
+| --- | --- | --- |
+| Large private corpus that changes weekly, answers need citations | Yes | |
+| Small, stable reference text that fits comfortably in the prompt | Often no | Put it in the prompt and use prompt caching |
+| Questions over structured records ("orders over 500 euros last month") | No | A tool call that runs a parameterised SQL query |
+| Live state (an order's status right now) | No | A tool call to the system that owns it |
+| Changing tone, format or task behaviour | No | Prompting first, then fine-tuning; see [feedback loops](/learn/ai-systems/feedback-and-adaptation) |
+| Answers that need reasoning across the whole corpus ("summarise every incident this year") | Poorly | A batch job that processes every document |
+
+Retrieval finds a handful of relevant passages. It cannot count, aggregate or see everything at once, and a top-k search will return k results whether or not any of them is relevant.
+
+## Offline: ingestion turns documents into indexes
+
+Ingestion runs whenever a source changes. Its output is two indexes, one lexical and one vector, whose entries carry enough metadata to filter by permission and to cite the source.
+
+<ArchDiagram
+  title="Ingestion pipeline"
+  nodes={[
+    { id: "src", label: "Source systems", kind: "storage", col: 1, row: 2, note: "wiki, tickets, PDFs" },
+    { id: "events", label: "Change events", kind: "queue", col: 2, row: 2 },
+    { id: "parse", label: "Parse and clean", kind: "worker", col: 3, row: 2 },
+    { id: "chunk", label: "Chunk and enrich", kind: "worker", col: 4, row: 2 },
+    { id: "embed", label: "Embedding model", kind: "model", col: 4, row: 1 },
+    { id: "vec", label: "Vector index", kind: "database", col: 5, row: 2 },
+    { id: "lex", label: "Lexical index", kind: "database", col: 5, row: 4 },
+    { id: "bad", label: "Quarantine", kind: "storage", col: 3, row: 4 },
+  ]}
+  edges={[
+    { from: "src", to: "events", label: "change", style: "async" },
+    { from: "events", to: "parse", label: "consume", style: "async" },
+    { from: "parse", to: "chunk", label: "text" },
+    { from: "chunk", to: "embed", label: "embed", both: true },
+    { from: "chunk", to: "vec", label: "upsert" },
+    { from: "chunk", to: "lex", label: "upsert", via: "v" },
+    { from: "parse", to: "bad", label: "unparseable" },
+  ]}
+  steps={[
+    { title: "New document", text: "A change event triggers parsing to clean text, chunking with metadata (document id, ACL, section, updated time), embedding, and upserts into both indexes under stable chunk ids.", path: ["src", "events", "parse", "chunk", "embed", "chunk", "vec", "chunk", "lex"] },
+    { title: "Document deleted", text: "A delete event carries only the document id. The pipeline removes every chunk with that id from both indexes; skipping this is how deleted policies keep being quoted.", path: ["src", "events", "parse", "chunk", "vec", "chunk", "lex"] },
+    { title: "Parse failure", text: "A scanned PDF yields no text. Instead of indexing an empty document, the parser sends it to quarantine and raises a metric, so a silent gap in coverage becomes a visible queue.", path: ["src", "events", "parse", "bad"] },
+  ]}
+  caption="Ingestion is an ordinary event-driven pipeline; its correctness is measured by what the indexes contain, not by whether the jobs succeeded."
+/>
+
+**Parse and clean.** Extract text with structure: headings, lists, tables, code blocks. Strip navigation, cookie banners and repeated footers, which otherwise match every query. Parsing quality caps everything downstream: a table flattened into one line of numbers cannot be retrieved or read.
+
+**Chunk.** Split documents into passages small enough to retrieve precisely and large enough to answer from.
+
+| Strategy | Works for | Cost | Fails when |
+| --- | --- | --- | --- |
+| Fixed size with overlap (say 400 tokens, 50 overlap) | Uniform prose, a first baseline | Cheapest, predictable | Splits a table or a procedure mid-step |
+| Structure-aware (by heading, section, paragraph) | Docs with real headings: help centres, runbooks | Needs per-format parsing | Sections are very long or very short |
+| Parent-child (retrieve small, return the parent section) | Precise matching with enough surrounding context | Two levels to store and keep in sync | Parents are so large they crowd the prompt |
+| Contextual (prepend a model-written line placing the chunk in its document) | Chunks that make no sense alone ("it increased 3%") | One model call per chunk at ingestion | Corpus churns fast, so the cost repeats |
+| Whole document | Short documents such as FAQ entries | None | Documents grow past a few hundred tokens |
+
+**Enrich.** Every chunk carries metadata: source document id, a stable chunk id (document id plus position plus content hash), title and section path, updated time, language, and the access-control list copied from the source. Prepend the title and section path to the text you embed; a chunk that says "set it to 14 days" is unfindable without them.
+
+**Embed and index.** Embed with one pinned model, write to the vector index and the lexical index under the same chunk id. The index mechanics are in [Embeddings and vector search](/learn/ai-systems/vector-search).
+
+## Online: the query pipeline
+
+At query time, the pipeline turns a question into a small, permitted, ranked set of passages and an answer that cites them.
+
+<ArchDiagram
+  title="Query pipeline"
+  nodes={[
+    { id: "user", label: "User", kind: "client", col: 1, row: 3 },
+    { id: "api", label: "RAG service", kind: "service", col: 2, row: 3 },
+    { id: "rewrite", label: "Rewrite model", kind: "model", col: 2, row: 1 },
+    { id: "ret", label: "Hybrid retrieval", kind: "service", col: 3, row: 3, note: "ACL filter in query" },
+    { id: "lex", label: "Lexical index", kind: "database", col: 3, row: 1 },
+    { id: "vec", label: "Vector index", kind: "database", col: 3, row: 5 },
+    { id: "rerank", label: "Reranker", kind: "model", col: 4, row: 3, note: "50 in, 8 out" },
+    { id: "answer", label: "Answer and verify", kind: "service", col: 2, row: 4 },
+    { id: "gen", label: "Generator model", kind: "model", col: 2, row: 5 },
+  ]}
+  edges={[
+    { from: "user", to: "api", label: "ask", both: true },
+    { from: "api", to: "rewrite", label: "rewrite", both: true },
+    { from: "api", to: "ret", label: "query", both: true },
+    { from: "ret", to: "lex", label: "BM25", both: true },
+    { from: "ret", to: "vec", label: "k-NN", both: true },
+    { from: "ret", to: "rerank", label: "top 50", both: true },
+    { from: "api", to: "answer", label: "context", both: true },
+    { from: "answer", to: "gen", label: "prompt", both: true },
+  ]}
+  steps={[
+    { title: "Answer with citations", text: "The question is rewritten to stand alone, searched lexically and by vector with the user's permissions in both queries, fused, reranked to eight passages, and answered with each claim citing a passage id that the verifier checks.", path: ["user", "api", "rewrite", "api", "ret", "lex", "ret", "vec", "ret", "rerank", "ret", "api", "answer", "gen", "answer", "api", "user"] },
+    { title: "Nothing relevant found", text: "Every reranked passage scores below the relevance threshold. The service answers that it has no source for this, without calling the generator, and logs the question as a content gap.", path: ["user", "api", "ret", "lex", "ret", "vec", "ret", "rerank", "ret", "api", "user"] },
+    { title: "Unsupported claim", text: "The draft cites a passage that does not contain the claimed figure. The verifier rejects it; the service regenerates once with stricter instructions, then drops the unsupported sentence.", path: ["api", "answer", "gen", "answer", "gen", "answer", "api", "user"] },
+  ]}
+  caption="The generator only ever sees passages that survived the permission filter and the reranker; a weak retrieval result should end the request, not reach the model."
+/>
+
+**Rewrite.** "What about for annual plans?" means nothing without the previous turn. A small model rewrites follow-ups into standalone queries, and can expand acronyms or split a two-part question.
+
+**Hybrid retrieval.** Run a lexical (BM25) search and a vector search, then fuse the two ranked lists. Vector search matches meaning ("cancel my subscription" finds "ending your plan"). Lexical search matches exact tokens that embeddings blur: error codes, product SKUs, version numbers, names. Support questions are full of both. Reciprocal rank fusion, from Cormack, Clarke and Büttcher (SIGIR 2009), combines lists using only ranks, so you do not need to make BM25 scores and cosine similarities comparable.
+
+**Rerank.** Retrieval is tuned for recall over millions of chunks, so it has to be cheap per chunk. A reranker (typically a cross-encoder that reads query and passage together) is too slow for the whole corpus but affordable for 50 candidates, and it is much better at precision. Retrieve wide, then rerank to the few passages you will pay to put in the prompt. Anthropic's September 2024 contextual retrieval write-up reports that combining contextual embeddings, BM25 and reranking cut its top-20 retrieval failure rate by 67% on its test sets; measure your own gain, but expect the combination to matter more than any single choice.
+
+**Assemble, generate, validate.** Put passages in the prompt with ids and titles, instruct the model to answer only from them and cite ids, and check the citations before returning: every cited id must be one you provided, and a cheap check (string match for figures, or a small model) confirms the cited passage supports the sentence. The [support assistant case study](/case-studies/rag-support-assistant) puts this whole pipeline into a full design.
+
+## Permission-aware retrieval is not optional
+
+If a passage reaches the prompt, assume the user can read it. Instructions such as "do not reveal internal notes" are not access control: the model can be talked out of them, and they leak in summaries and paraphrase. The only safe place to enforce permissions is the retrieval query.
+
+- Copy each source's access-control list into chunk metadata at ingestion: tenant, groups, explicit users, visibility.
+- Resolve the user's identity and groups at query time, from your identity provider, not from anything in the prompt.
+- Apply the filter inside both the lexical and vector queries, so non-permitted chunks are never candidates. Filtering after retrieval also works for safety, but it can leave you with too few results; why that happens in vector indexes, and how to fix it, is in the [vector search lesson](/learn/ai-systems/vector-search).
+- Treat permission changes as index updates. A user removed from a group yesterday must lose access in minutes, so ACL changes flow through the same change events as content.
+
+For multi-tenant products, the tenant id filter is the line between a bug and a breach. Test it the way you test authorization: a suite of queries per tenant that must never return another tenant's chunk.
+
+## Freshness, re-indexing and deletes
+
+The refund-window answer in the opening was a freshness bug: the policy page changed and the index did not. Plan for three kinds of change.
+
+**Updates.** Drive ingestion from change events (webhooks or change data capture from the source), not a nightly full crawl. Compare content hashes per chunk and re-embed only chunks whose text changed. Track index lag (source updated time to indexed time) as a metric with an alert.
+
+**Deletes.** A deleted or unpublished document must disappear from both indexes. Delete by document id, which requires every chunk to carry it. Run a periodic reconciliation that lists source ids and index ids and removes orphans, because some delete event will be lost.
+
+**Model changes.** Embeddings from different models are not comparable, so a new embedding model means re-embedding the whole corpus into a new index, then switching reads. The cost is easy to estimate. With illustrative assumptions:
+
+```text
+corpus             2,000,000 documents * 4 chunks * 400 tokens = 3.2 billion tokens
+assumed price      $0.02 per million tokens  ->  3,200 * 0.02 = $64
+assumed rate limit 1,000,000 tokens per minute ->  3,200 minutes = about 53 hours
+```
+
+The money is small; the time is not. Build the new index alongside the old, dual-write changes to both during the backfill, compare retrieval metrics on your labelled set, then switch an alias.
+
+## Measure each stage, not just the answer
+
+A single end-to-end score tells you something got worse. It cannot tell you where. In the opening, a drop from 4.1 to 3.6 could be parsing that broke on a new PDF template, a chunking change, a missing permission group, the reranker, or the generator ignoring the passages. Each needs a different fix, and the end-to-end score looks the same for all of them.
+
+Build a small labelled set: start with 100 to 200 real questions, each with the ids of the chunks or documents that answer it, and the expected answer. Then measure stages separately.
+
+| Stage | Metric | What a drop points to |
+| --- | --- | --- |
+| Retrieval | Recall at k: share of relevant chunks found in the top k | Parsing, chunking, embeddings, the lexical index, filters |
+| Reranking | Precision at k and rank of first relevant chunk after rerank | Reranker, candidate count, threshold |
+| Generation | Faithfulness: share of answer claims supported by the cited passages | Prompt, model, context too long or badly ordered |
+| End to end | Answer correctness against the expected answer | Anything; use it to confirm, not to diagnose |
+
+The arithmetic for one question: two relevant chunks exist, and the top 5 contains one of them. Recall at 5 is 1 / 2 = 0.5; precision at 5 is 1 / 5 = 0.2. Averaged over the labelled set, recall at 50 before reranking tells you whether the answer was ever reachable. If recall is high and faithfulness is low, the retriever did its job and the generator did not. The [evals lesson](/learn/ai-systems/evals-and-llm-observability) covers building and running the set, and RAGAS (Es et al., 2023) describes reference-free measures of faithfulness.
+
+<Callout kind="rule">
+Never change two stages in one release. A new chunker and a new prompt shipped together give you one number for two changes, and if quality falls you will revert both.
+</Callout>
+
+## Long context or retrieval
+
+Context windows are now large enough to hold a small corpus, so "skip retrieval, send everything" is a real option. It trades engineering for tokens. With illustrative assumptions:
+
+```text
+whole corpus in prompt   150,000 tokens per request
+retrieved context          4,000 tokens per request
+assumed input price      $3 per million tokens; cached reads assumed at 10% of that
+
+long context, uncached   150,000 * 3 / 1,000,000 = $0.45 per request
+long context, cached     150,000 * 0.3 / 1,000,000 = $0.045 per request
+retrieval                  4,000 * 3 / 1,000,000 = $0.012 per request
+```
+
+At 100,000 requests a day those are $45,000, $4,500 and $1,200 a day. Long prompts also add time to first token, and models do not use every position equally: Liu et al. ("Lost in the Middle", 2023) found accuracy dropped when the relevant passage sat in the middle of a long context. Anthropic's contextual retrieval post suggests that a knowledge base under about 200,000 tokens can go straight into the prompt with caching. Use long context for small, stable corpora where per-request cost is acceptable; use retrieval when the corpus is large, changes often, or needs per-user permissions, which a single cached prompt cannot express.
+
+## Failure modes
+
+**Stale answers.** The source changed, the index did not. Event-driven ingestion, index-lag alerts, and the updated date shown with each citation.
+
+**Ghost documents.** Deleted content still retrievable. Delete by document id and reconcile source against index on a schedule.
+
+**Permission leak.** A chunk the user may not read reaches the prompt. Filter in the retrieval query, propagate ACL changes as events, and test tenant isolation with a fixed suite.
+
+**Confident answers from nothing.** Retrieval returns its top k regardless of relevance and the model improvises. Apply a reranker score threshold and answer "no source" below it.
+
+**Silent coverage gaps.** Parsing fails on a format and the documents are indexed empty. Quarantine failures, and alert on documents with no chunks.
+
+**Unattributable quality drops.** Only an end-to-end score exists. Label retrieval targets and measure each stage.
+
+## Checklist
+
+- [ ] The use case needs retrieval, not a tool call, a SQL query or the whole corpus in a cached prompt.
+- [ ] Every chunk carries document id, stable chunk id, title path, updated time and ACL.
+- [ ] Ingestion is driven by change events, and index lag is a metric with an alert.
+- [ ] Deletes remove chunks by document id, and a reconciliation job catches missed deletes.
+- [ ] Retrieval is hybrid (lexical and vector) with rank fusion, followed by a reranker.
+- [ ] Permission filters run inside both retrieval queries, with a cross-tenant test suite.
+- [ ] Below a relevance threshold the system says it has no source instead of generating.
+- [ ] Citations are checked against the passages actually provided.
+- [ ] A labelled set measures recall at k, precision at k and faithfulness separately.
+- [ ] An embedding model change has a written plan: new index, backfill, dual write, compare, switch.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "After a release that changed both the chunker and the prompt, answer quality falls. On the labelled set, recall at 50 dropped from 0.92 to 0.71 and faithfulness is unchanged. Where do you look first?",
+      options: [
+        "The prompt, because the model is ignoring passages",
+        "The chunker, because relevant chunks are no longer being retrieved",
+        "The generator model, which may have been updated",
+        "The reranker threshold",
+      ],
+      answer: 1,
+      why: "Recall at 50 measures whether relevant chunks are retrieved at all, before reranking or generation. It fell while faithfulness held, so the generator is still using what it gets; it just gets the wrong things.",
+    },
+    {
+      q: "Users ask about error code E-4012. Vector search returns passages about other error codes. What change helps most?",
+      options: [
+        "Increase top k from 10 to 50",
+        "Switch to a larger embedding model",
+        "Add lexical (BM25) retrieval and fuse it with the vector results",
+        "Increase chunk overlap",
+      ],
+      answer: 2,
+      why: "Embeddings place similar-looking codes close together, while exact tokens like E-4012 are what lexical search matches best. A larger k or bigger model may still rank the near-misses above the exact match.",
+    },
+    {
+      q: "An internal note leaked into a customer-facing answer. The prompt says not to reveal internal notes. What is the correct fix?",
+      options: [
+        "Strengthen the prompt instruction and add examples",
+        "Add an output filter that removes the word 'internal'",
+        "Filter by the user's permissions inside the retrieval queries so internal chunks are never candidates",
+        "Lower the number of retrieved passages",
+      ],
+      answer: 2,
+      why: "Anything in the prompt can appear in the answer, paraphrased or summarised. Access control has to happen before the model sees the text, in retrieval, with the user's identity resolved outside the prompt.",
+    },
+    {
+      q: "For a given question, two chunks are relevant and the top 5 results contain both. What are recall at 5 and precision at 5?",
+      options: [
+        "Recall 1.0, precision 0.4",
+        "Recall 0.4, precision 1.0",
+        "Recall 0.4, precision 0.4",
+        "Recall 1.0, precision 1.0",
+      ],
+      answer: 0,
+      why: "Recall is relevant found over relevant existing: 2 / 2 = 1.0. Precision is relevant found over results returned: 2 / 5 = 0.4. High recall with low precision is what a reranker is for.",
+    },
+    {
+      q: "A team proposes switching to a new embedding model by re-embedding documents as they are next edited. What goes wrong?",
+      options: [
+        "Nothing; it spreads the cost over time",
+        "Old and new vectors are not comparable, so queries embedded with either model rank half the corpus wrongly",
+        "The index will run out of memory",
+        "Lexical search stops working",
+      ],
+      answer: 1,
+      why: "Similarity between vectors from different models is meaningless. Re-embed everything into a new index, compare on the labelled set, and switch reads in one step.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks](https://arxiv.org/abs/2005.11401) (Lewis et al., 2020). The paper that named the pattern.
+- [Contextual Retrieval](https://www.anthropic.com/engineering/contextual-retrieval), Anthropic (September 2024). Contextual chunk enrichment, hybrid BM25 and vector search, reranking, and measured retrieval failure rates.
+- [Lost in the Middle: How Language Models Use Long Contexts](https://arxiv.org/abs/2307.03172) (Liu et al., 2023). Why position in a long prompt affects whether the model uses a passage.
+- [Reciprocal Rank Fusion outperforms Condorcet and individual rank learning methods](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) (Cormack, Clarke and Büttcher, SIGIR 2009). The fusion formula used by most hybrid search systems.
+- [Ragas: Automated Evaluation of Retrieval Augmented Generation](https://arxiv.org/abs/2309.15217) (Es et al., 2023). Reference-free metrics for faithfulness and context relevance.

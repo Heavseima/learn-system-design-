@@ -224,10 +224,10 @@ The first three rows cover most of what teams reach for a distributed lock to do
       options: [
         "Nothing; the fencing token makes it safe",
         "A longer lease so the holder never pauses past it",
-        "An idempotency key the email provider honours, or a record in your own database checked with the token",
         "Running the consensus store on five nodes",
+        "An idempotency key the email provider honours, or a record in your own database checked with the token",
       ],
-      answer: 2,
+      answer: 3,
       why: "A fencing token only protects a resource that checks it. For a side effect at a third party, use its idempotency key, or gate the send on a conditional write in a store you control.",
     },
   ]}

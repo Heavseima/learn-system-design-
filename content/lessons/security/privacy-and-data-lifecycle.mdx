@@ -1,0 +1,230 @@
+export const reviewed = "2026-12";
+
+A user asks you to delete their account. The `DELETE FROM users` runs in 4 ms. Their email address is still in the search index, the analytics warehouse, 35 nightly backups, two years of application logs, a Redis cache entry with no TTL and the email provider's contact list. Three weeks later a support engineer restores a backup to debug something, and the account reappears.
+
+Privacy work in production is mostly this: knowing every place personal data goes, and building the machinery so that deleting, exporting, expiring or keeping it in one region is something the system does, not something a policy document promises. This lesson covers classification, the data map, deletion that actually deletes, retention, residency and audit logs, and ends with an orientation to the regulations you will hear named. It is engineering guidance, not legal advice; your legal or privacy team decides what applies to you.
+
+## Classify first, because classification drives everything else
+
+Every later decision (which store, who can read it, whether it is encrypted per field, how long it lives, whether it can leave a region, whether it may appear in a log) is cheaper to make once per class than once per column.
+
+| Class | Examples | Default handling |
+| --- | --- | --- |
+| Public | Published prices, marketing pages | No restrictions |
+| Internal | Service configs, internal metrics, runbooks | Staff only; not exposed to customers |
+| Confidential | Contracts, unreleased financials, customer business data | Need-to-know access; encrypted; access logged |
+| Personal | Name, email, IP address, device IDs, order history | Purpose recorded; retention set; in the data map; out of logs |
+| Sensitive personal | Health, biometrics, government IDs, precise location, financial account numbers | Everything above, plus field-level encryption, tighter access and region pinning |
+
+GDPR's definition of personal data (Article 4(1)) covers anything relating to an identifiable person, which includes IP addresses and account IDs, not just names. Its "special categories" (Article 9) roughly match the sensitive row. Tag classes in the schema itself, as column comments or annotations your tooling reads, so a new column cannot ship without one.
+
+**Minimisation and purpose are design inputs.** GDPR Article 5 sets out purpose limitation, data minimisation and storage limitation as principles, and Article 25 requires data protection by design and by default. In practice: for each personal field, write down why you collect it and how long you need it. A field nobody can justify is a field you never have to protect, export or delete. A birth year instead of a birth date, or a country instead of an address, removes work in every section that follows.
+
+## Map where personal data flows and rests
+
+You cannot delete, export or keep in-region what you cannot find. The data map lists every store that holds personal data, how data gets there, and how a deletion reaches it.
+
+<ArchDiagram
+  title="Where one user's personal data ends up"
+  nodes={[
+    { id: "user", label: "User", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Account service", kind: "service", col: 2, row: 2 },
+    { id: "cache", label: "Redis cache", kind: "cache", col: 2, row: 1 },
+    { id: "db", label: "Primary Postgres", kind: "database", col: 3, row: 2 },
+    { id: "replica", label: "Read replica", kind: "database", col: 3, row: 1 },
+    { id: "backups", label: "Nightly backups", kind: "storage", col: 4, row: 2, note: "kept 35 days" },
+    { id: "logs", label: "Log pipeline", kind: "storage", col: 1, row: 3 },
+    { id: "bus", label: "Change events", kind: "queue", col: 3, row: 3 },
+    { id: "search", label: "Search index", kind: "database", col: 2, row: 4 },
+    { id: "dw", label: "Analytics warehouse", kind: "database", col: 3, row: 4 },
+    { id: "vendor", label: "Email provider", kind: "external", col: 4, row: 4 },
+  ]}
+  edges={[
+    { from: "user", to: "api", label: "HTTPS", both: true },
+    { from: "api", to: "cache", label: "get, del", both: true },
+    { from: "api", to: "db", label: "SQL", both: true },
+    { from: "db", to: "replica", label: "replicate", style: "async" },
+    { from: "db", to: "backups", label: "snapshot", style: "async" },
+    { from: "api", to: "logs", label: "log events", via: "v", style: "async" },
+    { from: "db", to: "bus", label: "CDC", style: "async" },
+    { from: "bus", to: "search", label: "index", style: "async" },
+    { from: "bus", to: "dw", label: "load", style: "async" },
+    { from: "bus", to: "vendor", label: "sync contact", style: "async" },
+  ]}
+  groups={[
+    { label: "Third party", col: 4, row: 4, cols: 1, rows: 1 },
+  ]}
+  steps={[
+    { title: "Sign-up write", text: "One write to the primary fans out to a replica, a snapshot, a change stream and, from there, the search index, the warehouse and an email vendor. At least seven places now hold the email address.", path: ["user", "api", "db", "bus", "dw"] },
+    { title: "Deletion request", text: "The service deletes the cache key, hard-deletes the row and writes a deletion event in the same transaction (an outbox). The replica follows through replication; the index consumes the event and removes the document.", path: ["user", "api", "cache", "api", "db", "bus", "search"] },
+    { title: "Derived stores", text: "The same event drives a delete in the warehouse and a call to the vendor's deletion API. Each consumer reports completion so the request can be closed and verified.", path: ["db", "bus", "dw", "bus", "vendor"] },
+    { title: "What events miss", text: "Backups are immutable, so the row survives until the snapshot ages out. Logs should never have held the email; if they did, only their retention will remove it.", path: ["api", "db", "backups"] },
+  ]}
+  caption="The primary database is only one of at least seven homes for this data; deletion is only as complete as the slowest of them."
+/>
+
+Build the map from the system, not from memory: list every database, bucket, topic, index and vendor, then for each one record the classes it holds, its retention and how deletion reaches it. GDPR Article 30 requires most controllers to keep records of processing; the data map is the engineering version of that record.
+
+## Deletion that actually deletes
+
+**Soft delete is not deletion.** A `deleted_at` column is right for an undo window of days, after which a job must hard-delete. Without that job, "deleted" users stay in every query that forgets the filter and in every export.
+
+**Propagate through events, not through a list of API calls.** Write the deletion and a `user.deleted` event in one transaction, so a derived store cannot miss it if the service crashes halfway. Every consumer that holds personal data handles that event, and adding a new consumer means adding its handler before it ships. The pattern is the outbox from [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas).
+
+**Backups age out; restores re-apply.** Rewriting immutable backups to remove one user is impractical. A common, defensible approach is to keep backups within a short, documented retention window (35 days in the example) and to keep a deletion ledger of user IDs, not their data, that a restore procedure replays before the restored database serves traffic. Without the replay step, the restore in the opening brings the account back.
+
+**Crypto-shredding for stores you cannot edit.** Encrypt each user's personal fields with a per-user key, and keep those keys in a small key table wrapped by a KMS key. To delete the user, delete their key. Every copy of the ciphertext, in the event log with infinite retention, the data lake's Parquet files and every backup, becomes unreadable at once. Two conditions make it real: the key table itself must not be kept in long-lived backups (otherwise the key survives too), and no plaintext copy may exist outside the encrypted fields. Envelope encryption is covered in [secrets, keys and encryption](/learn/security/secrets-and-encryption).
+
+**Verify.** Close a deletion request only when every store in the map has confirmed it. Then run a periodic sweep that searches each store for a sample of recently deleted IDs and alerts on any hit. A deletion pipeline nobody checks fails silently when a new consumer forgets its handler.
+
+<Callout kind="failure">
+Caches and search indexes are the usual leak. A cached profile with no TTL, or a search document keyed by something other than the user ID, keeps serving a deleted user's name for months. Give every cache entry holding personal data a TTL, and key every derived document so the deletion event can find it.
+</Callout>
+
+## Retention enforced by the system
+
+A retention policy that says "logs are kept for 30 days" is a claim. A log bucket with a 30-day lifecycle rule is a fact. Make every retention period a setting in the store itself.
+
+| Data | Retention (example) | Enforced by |
+| --- | --- | --- |
+| Sessions and one-time codes | Hours to 30 days | TTL on the key or row (Redis `EXPIRE`, DynamoDB TTL) |
+| Raw application logs | 30 days | Log store retention setting or object lifecycle rule |
+| Event and clickstream tables | 13 months | Time partitions, dropped by a scheduled job |
+| Backups | 35 days | Backup policy retention |
+| Closed accounts | 30 days after closure | Scheduled hard-delete job, with the deletion ledger |
+| Audit log | As long as legal or contractual duties require | Write-once storage with a retention lock |
+
+For relational tables, time partitioning turns retention into dropping a partition, which is a metadata change, instead of a `DELETE` that scans and bloats a billion-row table.
+
+```sql
+CREATE TABLE page_view (
+  user_ref   bytea       NOT NULL,  -- keyed HMAC of the user id, not the id itself
+  path       text        NOT NULL,
+  viewed_at  timestamptz NOT NULL
+) PARTITION BY RANGE (viewed_at);
+
+CREATE TABLE page_view_2026_12 PARTITION OF page_view
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+
+-- Scheduled monthly: 13-month retention.
+DROP TABLE IF EXISTS page_view_2025_11;
+```
+
+## Access requests, pseudonymisation and residency
+
+**Access and export.** GDPR gives people the right to a copy of their data (Article 15) and, in some cases, a portable machine-readable export (Article 20), with a response due within one month that can be extended by two further months for complex or numerous requests (Article 12(3)). California's regulations set 45 calendar days for requests to know, delete or correct, extendable once by up to 45 more with notice. The data map makes this tractable: each store that holds personal data exposes an exporter keyed by user ID, and an asynchronous job assembles them into one archive after the requester's identity is verified. Check that it contains nothing about other people.
+
+**Pseudonymisation versus anonymisation.** Pseudonymised data (GDPR Article 4(5)) has identifiers replaced, for example by a keyed HMAC, so it cannot be tied to a person without separately held extra information. It is still personal data, because whoever holds the key can reverse the link, but it limits who can. Anonymised data cannot be tied to a person by any reasonably likely means, and Recital 26 places it outside GDPR. True anonymisation is hard because combinations of ordinary fields identify people: Latanya Sweeney's 2000 study found that ZIP code, birth date and sex alone uniquely identified about 87% of the US population. Treat "anonymised" as a claim that needs a specialist's sign-off, and default to treating derived datasets as pseudonymised personal data.
+
+**Residency is an architecture constraint.** If customers in a region require their data to stay there, or GDPR's Chapter V rules on transfers outside the EU apply, region becomes a partition key for the whole system. Pin each tenant to a home region and route its requests there. Then check the global pieces that quietly move data across borders: centralised logging, analytics, support tooling, error trackers, LLM providers, and the disaster-recovery replica, which must live in a permitted region. The topology choices are in [multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) and the per-tenant placement in [multi-tenant isolation](/learn/security/multi-tenancy).
+
+<Callout kind="decision">
+Decide residency before the first enterprise customer asks, because it changes the partition key. Retrofitting region pinning onto a single global database means a migration of every tenant; designing for it means one more column and a routing rule.
+</Callout>
+
+## Audit logs that hold up
+
+An audit log answers "who did what to whose data, and when", for an investigation, a customer or an auditor. It is different from application logs: it is a product feature with its own schema, retention and integrity guarantees.
+
+- **Record** access to personal records by staff, administrative and privileged actions, exports, permission changes, deletions and their completion, and access-request fulfilment. Each entry has actor, action, target (by ID), time, source and outcome.
+- **Make it tamper-evident.** Store it append-only on write-once storage with a retention lock (such as S3 Object Lock in compliance mode), chain each entry to the hash of the previous one, and periodically sign or externally publish the latest hash so that silent edits or truncation are detectable.
+- **Keep personal data out.** Refer to people by stable internal ID, never by email or name, and never log request bodies. Then erasure does not require rewriting the audit trail, and the audit log does not become the least-protected copy of your user table. Note that GDPR's erasure right has exceptions, including data kept to comply with a legal obligation (Article 17(3)(b)); whether that covers your audit log is a question for your legal team.
+
+The full design, including customer-facing queries and verification, is the [tamper-evident audit log exercise](/practice/audit-log).
+
+## The regimes you will hear named
+
+This table orients you; it is not a compliance checklist and not legal advice. Which of these apply depends on your users, your sector and your contracts.
+
+| Name | What kind of thing it is | Applies to | Engineering consequence |
+| --- | --- | --- | --- |
+| GDPR | EU regulation (2016/679), law | Processing personal data of people in the EU, including by non-EU companies offering them services | Data map, lawful purpose per field, access, export and erasure within deadlines, transfer rules, 72-hour breach notification to the regulator where feasible (Article 33) |
+| CCPA as amended by CPRA | California state law with regulations from the California Privacy Protection Agency | For-profit businesses meeting size or data-volume thresholds, for California residents | Rights to know, delete and correct, opt out of sale or sharing, limit use of sensitive data; 45-day response clock |
+| HIPAA | US federal law; Privacy, Security and Breach Notification Rules | Covered entities (health plans, clearinghouses, most providers) and their business associates handling protected health information | Business associate agreements with every vendor touching PHI; access controls and audit; encryption is "addressable" today, and a 2025 proposed update to make it required was not final as of late 2026 |
+| PCI DSS | Industry security standard from the PCI Security Standards Council, enforced by contract through card brands and acquirers; v4.0.1 is current as of late 2026 | Anyone storing, processing or transmitting cardholder data | Card verification codes never stored after authorisation; stored card numbers unreadable; minimise scope by tokenising through the payment processor |
+| SOC 2 | An attestation report by an independent CPA firm against the AICPA's Trust Services Criteria; not a law | Service organisations whose customers ask for it | Evidence that controls run: access reviews, change management, logging, incident response. Type 1 assesses design at a point in time, Type 2 operation over a period |
+
+## Failure modes
+
+**Restored backup resurrects deleted users.** A restore puts back every account deleted since the snapshot. Keep a deletion ledger and make replaying it a mandatory step of the restore runbook.
+
+**New consumer, no deletion handler.** A team adds a recommendations service that reads the change stream and stores profiles, but ignores `user.deleted`. Make "handles deletion and export" part of the checklist for any new consumer of personal data, and let the verification sweep catch the ones that slip.
+
+**Personal data in logs.** Request bodies and exception messages put emails and addresses into a log store with broad access and long retention. Log IDs not values, redact at the logging library, and scan log samples for patterns such as email addresses.
+
+**Retention on paper only.** The policy says 13 months; the table has seven years of rows because the cleanup job was never scheduled. Put retention in TTLs, partition drops and lifecycle rules, and alert on the oldest row's age.
+
+**"Anonymised" data that is not.** A dataset with user IDs removed but ZIP code, birth date and timestamps intact is shared with a partner as anonymous. Treat it as personal data unless a specialist has signed off on the method.
+
+## Checklist
+
+- [ ] Every column and store carries a data class, and new personal fields need a stated purpose and retention.
+- [ ] A data map lists every store, cache, index, log, backup and vendor holding personal data, with how deletion reaches each.
+- [ ] Deletion writes an event in the same transaction, and every consumer of personal data handles it.
+- [ ] A verification sweep checks that recently deleted IDs are absent from every store.
+- [ ] Backups have a short documented retention, and restores replay the deletion ledger.
+- [ ] Immutable stores holding personal data use per-user keys so deletion can crypto-shred.
+- [ ] Every retention period is enforced by a TTL, partition drop or lifecycle rule, with an alert on the oldest record.
+- [ ] Access and export requests are served by a per-store exporter within the applicable deadline.
+- [ ] Each tenant has a home region, and every global tool has been checked against residency commitments.
+- [ ] The audit log is append-only, tamper-evident and refers to people only by ID.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Your event log in Kafka has infinite retention and holds user profile events. A user requests erasure. What is the most workable design?",
+      options: [
+        "Encrypt personal fields in each event with a per-user key and delete that key on erasure",
+        "Rewrite the topic without the user's events whenever a deletion arrives",
+        "Set the topic to 30-day retention, which satisfies erasure for this store",
+        "Publish a tombstone event and rely on consumers to ignore earlier events",
+      ],
+      answer: 0,
+      why: "Crypto-shredding makes every stored copy unreadable without touching the immutable log. Rewriting a topic per request is impractical, and a tombstone leaves the data readable by anyone replaying the log.",
+    },
+    {
+      q: "Analytics replaces user IDs with HMAC-SHA-256 of the ID under a key the data team holds, and calls the dataset anonymous. Is it?",
+      options: [
+        "Yes, HMAC is one-way so the IDs cannot be recovered",
+        "Yes, as long as the key is rotated yearly",
+        "No, it is pseudonymised: whoever holds the key can recompute the mapping, so it remains personal data",
+        "No, because HMAC output can be decrypted with the key",
+      ],
+      answer: 2,
+      why: "With the key, anyone can compute the HMAC of a known ID and find that user's rows. That is pseudonymisation, which reduces risk but stays personal data. HMAC is not decrypted; the link is made by recomputing it.",
+    },
+    {
+      q: "A database is restored from a 20-day-old backup after a bad migration. What must happen before it serves traffic?",
+      options: [
+        "Nothing; deletions in backups are expected to reappear and age out",
+        "Replay the deletion ledger so users deleted in the last 20 days are deleted again",
+        "Rebuild the search index from the restored database",
+        "Notify the regulator that deleted data was restored",
+      ],
+      answer: 1,
+      why: "The backup holds users deleted after the snapshot. Replaying a ledger of deleted IDs restores the promise those users were given. Rebuilding the index from an un-replayed restore would spread the resurrected data further.",
+    },
+    {
+      q: "EU tenants are pinned to Frankfurt for residency. Which component is the most likely to break that commitment unnoticed?",
+      options: [
+        "The Frankfurt primary database",
+        "Read replicas in a second Frankfurt availability zone",
+        "The CDN serving static JavaScript",
+        "The centralised error tracker that receives request payloads with stack traces",
+      ],
+      answer: 3,
+      why: "Global observability and support tools receive personal data as a side effect and are easily left out of the data map. Static assets carry no personal data, and same-region replicas are within the commitment.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Regulation (EU) 2016/679 (GDPR)](https://eur-lex.europa.eu/eli/reg/2016/679/oj), EUR-Lex. The primary text: Articles 5, 12, 15, 17, 20, 25, 30, 33 and Chapter V cited in this lesson.
+- [California Consumer Privacy Act regulations](https://cppa.ca.gov/regulations/), California Privacy Protection Agency. The current regulations and statute, including request deadlines.
+- [The HIPAA Security Rule](https://www.hhs.gov/hipaa/for-professionals/security/index.html), US Department of Health and Human Services. Who is covered and what the safeguards require.
+- [PCI DSS document library](https://www.pcisecuritystandards.org/document_library/), PCI Security Standards Council. The current standard and its guidance on stored account data.
+- [NIST Privacy Framework](https://www.nist.gov/privacy-framework). A structure for identifying and managing privacy risk in engineering terms.
+- [Simple Demographics Often Identify People Uniquely](https://dataprivacylab.org/projects/identifiability/paper1.pdf) (Latanya Sweeney, 2000). Why removing names does not anonymise a dataset.

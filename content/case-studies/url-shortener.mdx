@@ -1,0 +1,284 @@
+export const reviewed = "2026-12";
+
+A URL shortener turns `https://shop.example.com/campaigns/2026/winter?utm_source=newsletter&utm_medium=email` into `https://sho.rt/Xk3p9Qa` and sends anyone who opens the short link to the long one. It is the smallest useful system that still forces every decision in this curriculum: how to size it, how to generate a key nobody else holds, where to cache, which store to use and what happens when a link goes viral.
+
+The hard part is not the write. At the scale below, links are created about 120 times a second at peak. The hard part is that the redirect is on someone else's critical path, read a hundred times for every write, with a latency budget of milliseconds and no tolerance for a wrong answer: a redirect to the wrong destination is worse than an error. And because the system will host links to anything, it will be used for phishing within a week of launch.
+
+## Requirements
+
+**Functional.**
+
+- Create a short link for a long URL, optionally with a custom alias (`sho.rt/winter-sale`) and an expiry date.
+- Redirect a short link to its destination.
+- Let the owner see click counts over time, by hour, country and referrer.
+- Let the owner, or the trust and safety team, disable a link.
+
+**Quality targets.**
+
+| Target | Value | Why this number |
+| --- | --- | --- |
+| New links | 100 million a month | Assumed product forecast for year one |
+| Redirects | 10 billion a month (100 per link) | Assumed read-to-write ratio of 100 to 1 |
+| Redirect latency | p99 under 20 ms at the origin, measured at the load balancer | The redirect adds to every click; users feel the total |
+| Redirect availability | 99.99% a month (about 4.3 minutes of failure) | A dead short link breaks a printed poster that cannot be reprinted |
+| Create availability | 99.9% a month | A failed create can be retried by the user |
+| Link lifetime | 5 years by default, owner-set expiry allowed | Printed and emailed links outlive campaigns |
+| Analytics freshness | Counts visible within 5 minutes | Owners watch a campaign launch, not a stock ticker |
+
+The availability arithmetic is in the [availability lesson](/learn/foundations/availability-math): 0.01% of a 30-day month is 0.0001 * 43,200 minutes, about 4.3 minutes.
+
+**Non-goals.** Private or secret links (a short link is not a credential, and the design will say why). Editing a link's destination after creation. Exactly accurate click counts: bots and retries make "exact" meaningless, so counts are approximate and say so.
+
+## Estimates
+
+Every input here is an assumption for this design; the method is the one in the [capacity estimation lesson](/learn/foundations/capacity-estimation).
+
+```text
+Assumptions
+  new links             100 million per month
+  redirects             10 billion per month
+  peak factor           3 * monthly average
+  stored size per link  500 B (key, URL averaging 150 B, owner, timestamps,
+                        flags, plus index and storage overhead)
+  retention             5 years, replication factor 3
+  redirect response     about 500 B of headers
+  one redirect instance 5,000 redirects per second at the p99 target
+                        (to be confirmed by a load test)
+
+Rates (a 30-day month is 2.59 * 10^6 s)
+  writes:    10^8 / 2.59 * 10^6     = about 39 per second, peak about 120
+  redirects: 10^10 / 2.59 * 10^6    = about 3,900 per second, peak about 12,000
+
+Storage
+  links after 5 years = 10^8 * 60 months = 6 * 10^9
+  raw = 6 * 10^9 * 500 B = 3 TB; replicated = 9 TB
+
+Key space in base 62 (a-z, A-Z, 0-9)
+  62^6 = 5.7 * 10^10    62^7 = 3.5 * 10^12
+  share of 7-character space used after 5 years = 6 * 10^9 / 3.5 * 10^12 = 0.17%
+
+Cache: assume 80% of redirects go to 10 million recent or popular links
+  entry = key + URL + status = about 250 B, * 1.5 for overhead = 375 B
+  10^7 * 375 B = about 4 GB
+
+Redirect fleet, ignoring the CDN, 3 zones, 60% target utilisation
+  12,000 / (5,000 * 0.6) = 4, rounded up to 6 (2 per zone)
+  lose a zone: 12,000 / 4 = 3,000 per instance, under 5,000
+```
+
+| Result | Value | What it decides |
+| --- | --- | --- |
+| Peak writes | About 120 per second | Any store handles this; writes do not shape the design |
+| Peak redirects | About 12,000 per second, plus viral spikes | Cache and CDN in front of the store |
+| Storage at 5 years | 3 TB raw, 9 TB replicated | Past a comfortable single node; plan to partition |
+| Key length | 7 characters | Room for 580 times the 5-year volume |
+| Hot cache | About 4 GB | Fits in memory on one node; run three for availability |
+| Egress | 12,000 * 500 B = 6 MB/s | Not a cost driver |
+| Redirect instances | 6 across 3 zones | Survives a zone loss at peak without the CDN |
+
+The numbers that drive the design are the read-to-write ratio and the skew. A hundred reads per write, concentrated on a few million links, says the store's job is to be correct and durable while caches answer nearly every redirect. The storage figure says the store must grow without a migration in year three.
+
+## Interface
+
+| Endpoint | Request | Response | Notes |
+| --- | --- | --- | --- |
+| `POST /v1/links` | `long_url`, optional `alias`, `expires_at`; `Idempotency-Key` header | `201` with `short_url`, `key` | A retried create with the same key returns the same link |
+| `GET /{key}` | none | `302` with `Location`; `404` unknown; `410` disabled or expired | The redirect; no authentication |
+| `GET /v1/links/{key}` | owner token | Metadata and status | |
+| `DELETE /v1/links/{key}` | owner token | `204` | Disables; the key is never reused |
+| `GET /v1/links/{key}/stats` | `from`, `to`, `granularity` | Click counts per bucket | Served from the analytics store |
+| `GET /v1/links?cursor=` | owner token | A page of the owner's links and a cursor | Cursor pagination, as in the [API design lesson](/learn/foundations/api-design) |
+
+The `Idempotency-Key` matters more than it looks. A mobile client that times out and retries a create without one makes two links for one campaign, and the owner's analytics are split between them.
+
+## Data model
+
+Two tables in the link store and one in the analytics store.
+
+```text
+links            partition key: key (string, up to 30 characters)
+  key, long_url, owner_id, created_at, expires_at,
+  status (active | disabled | flagged), kind (random | alias)
+
+links_by_owner   partition key: owner_id, sort key: created_at desc
+  owner_id, created_at, key            (for "my links", written with the link)
+
+clicks_hourly    in the analytics store, keyed by (key, hour)
+  key, hour, clicks, by_country, by_referrer
+```
+
+The partition key is the short key because the redirect is the only hot query and it is a point lookup by key. Random keys spread evenly across partitions; the one exception, a viral link, is a hot key that the cache and CDN absorb.
+
+**Which store.** The access pattern is a single-key get, a conditional put ("insert only if absent") and nothing else on the hot path: no joins, no range scans, no multi-row transactions. The data grows to 3 TB and keeps growing. That is the shape a managed key-value or wide-column store is built for (DynamoDB, Cassandra, Bigtable and similar): partitioning is the store's problem, and a conditional put gives uniqueness without a transaction.
+
+The rejected alternative is Postgres, and it is a close call. The [datastore lesson](/learn/data/choosing-a-datastore) says to start with Postgres until proven otherwise, and Postgres would serve this design comfortably for two or three years. It loses here only because the growth is certain and the access pattern will never need what Postgres adds, so the team would be scheduling a sharding project they can see coming. A team that already runs Postgres well and has no key-value store should start on Postgres with the key as primary key and plan the move. `links_by_owner` is a second table written alongside the link rather than a secondary index, so it stays partitioned by owner.
+
+## Architecture
+
+<ArchDiagram
+  title="Short link service: redirect, create and analytics"
+  nodes={[
+    { id: "client", label: "Browser or app", kind: "client", col: 1, row: 3 },
+    { id: "cdn", label: "CDN edge", kind: "balancer", col: 2, row: 3, note: "redirects cached 60 s" },
+    { id: "redirect", label: "Redirect service", kind: "service", col: 3, row: 2, note: "p99 under 20 ms" },
+    { id: "api", label: "Link API", kind: "service", col: 3, row: 4 },
+    { id: "cache", label: "Link cache", kind: "cache", col: 4, row: 1, note: "about 4 GB hot" },
+    { id: "store", label: "Link store", kind: "database", col: 4, row: 3, note: "partition key: key" },
+    { id: "scanner", label: "URL scanner", kind: "worker", col: 5, row: 4 },
+    { id: "risk", label: "URL reputation API", kind: "external", col: 5, row: 5 },
+    { id: "logs", label: "Edge log stream", kind: "queue", col: 2, row: 5 },
+    { id: "agg", label: "Click aggregator", kind: "worker", col: 3, row: 5 },
+  ]}
+  edges={[
+    { from: "client", to: "cdn", label: "HTTPS", both: true },
+    { from: "cdn", to: "redirect", label: "GET /key", via: "v", both: true },
+    { from: "cdn", to: "api", label: "POST /links", via: "v", both: true },
+    { from: "redirect", to: "cache", label: "get", both: true },
+    { from: "redirect", to: "store", label: "get on miss", via: "v", both: true },
+    { from: "api", to: "store", label: "put if absent", both: true },
+    { from: "api", to: "scanner", label: "scan", style: "async" },
+    { from: "scanner", to: "risk", label: "check", both: true },
+    { from: "scanner", to: "store", label: "flag", via: "v" },
+    { from: "cdn", to: "logs", label: "access logs", style: "async" },
+    { from: "logs", to: "agg", label: "consume", style: "async" },
+  ]}
+  steps={[
+    { title: "Edge hit", text: "A popular link was redirected from this edge in the last 60 seconds, so the CDN answers with the cached 302. The origin never sees the request, but the edge still logs it.", path: ["client", "cdn"] },
+    { title: "Origin redirect", text: "The edge misses and forwards to the redirect service, which reads the key from the cache. On a cache miss it reads the link store and fills the cache. Either way it returns a 302 the edge may cache.", path: ["client", "cdn", "redirect", "cache", "redirect", "store"] },
+    { title: "Create a link", text: "The API generates a random key and writes it with a conditional put, retrying with a new key on the rare collision. It returns at once and queues the destination for a reputation check.", path: ["client", "cdn", "api", "store", "api", "scanner", "risk"] },
+    { title: "Cache cluster lost", text: "With the cache down, every origin redirect reads the store. Peak load on the store rises from about 2,400 to 12,000 reads a second, which it is provisioned to absorb.", path: ["client", "cdn", "redirect", "store"] },
+  ]}
+  caption="The store is the only place a link is true. Everything between it and the browser is a copy that may be up to a minute stale."
+/>
+
+The redirect path has three layers that can answer, each with a different freshness. The CDN holds a redirect for up to 60 seconds. The link cache holds an entry until it is evicted or deleted on disable. The store is the record. A link disabled for phishing therefore keeps redirecting for up to a minute at some edges unless the takedown also purges the CDN, which it does.
+
+The create path is deliberately short: generate a key, conditional put, return. The reputation check runs after the response because a check against an external service sits on the user's request otherwise, and the external service's outage becomes yours.
+
+Analytics never touch the redirect path. Every request reaches the CDN, so the CDN's access logs are a complete record of clicks whether or not the origin served them. Those logs stream into a queue and an aggregator counts them.
+
+## Deep dives
+
+### Generating the key
+
+Three families, each with a different failure.
+
+| Approach | Collisions | Guessable | Coordination | What it costs |
+| --- | --- | --- | --- | --- |
+| Counter, base-62 encoded | None | Completely: the next key is the last one plus one | A shared counter or allocated ranges | Anyone can walk every link in creation order |
+| Random 7 characters | Rare; retry on conflict | As guessable as the key space is full | None | Needs a conditional put in the store |
+| Hash of the long URL, truncated | Certain at scale; must be handled | Anyone can compute the key for a known URL | None | Two users shortening the same URL share a link and its analytics |
+
+The hash option is the one that looks clever and fails worst. Truncated to 7 characters, the birthday bound predicts collisions long before the space fills: with 6 billion links in 3.5 * 10^12 slots, the expected number of colliding pairs is n^2 / 2N, about 3.6 * 10^19 / 7 * 10^12, roughly 5 million. You need the same conditional put and retry as the random approach, and you have also made keys predictable and merged unrelated users' links.
+
+**Decision: random keys with a conditional put.** At 5 years the space is 0.17% full, so a new key collides with probability 0.0017 and needs a second attempt about once in 600 creates. No coordination, no single point to fail, and no ordering for anyone to walk. Generate the key from a cryptographic source and avoid modulo bias:
+
+```ts
+import { randomBytes } from "node:crypto";
+
+const ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+export function randomKey(length = 7): string {
+  let key = "";
+  while (key.length < length) {
+    for (const byte of randomBytes(length * 2)) {
+      // 248 = 62 * 4: discard 248..255 so every character is equally likely.
+      if (byte < 248 && key.length < length) key += ALPHABET[byte % 62];
+    }
+  }
+  return key;
+}
+```
+
+**If you choose a counter, allocate ranges.** A counter keeps keys shorter (6 characters cover the first 57 billion links) and needs no conditional write, which matters if your store lacks one. A single counter row incremented on every create is a bottleneck and a single point of failure, so each API instance instead claims a block of ids and hands them out from memory:
+
+```sql
+UPDATE key_ranges
+SET next_start = next_start + 10000
+WHERE name = 'links'
+RETURNING next_start - 10000 AS range_start;
+```
+
+At 120 creates a second across 6 instances, each instance uses its 10,000 ids in about 500 seconds, so the allocator row sees one update every 80 seconds or so. An instance that crashes loses the rest of its range; that wastes ids, not correctness, and the space is large. Flickr's ticket servers, described in their 2010 engineering post, are this idea with two MySQL servers handing out odd and even ids. To stop a counter being walked, pass it through a keyed permutation of the 62^7 space before encoding, so consecutive ids produce unrelated keys. Ranges reappear in the growth plan, where they let regions create links without talking to each other.
+
+**Custom aliases** share the key namespace and use the same conditional put, so an alias and a random key can never collide silently. Restrict them to 4 to 30 characters from the same alphabet plus hyphen, reserve paths the service needs (`api`, `admin`, `login`, `static`), and run new aliases against a blocklist of brand names and phishing bait (`paypal-verify`), since a trusted domain plus a convincing alias is exactly what a phishing campaign wants.
+
+### The redirect path: 301 or 302, and what the CDN may cache
+
+The status code decides who caches the redirect, and therefore whether you see the click and whether you can ever take the link back.
+
+| Code | Cacheable by default | Analytics | Taking a link down |
+| --- | --- | --- | --- |
+| `301 Moved Permanently` | Yes, heuristically, by browsers and shared caches | A repeat visitor's browser skips you, so later clicks are lost | Browsers that cached it keep redirecting; you cannot reach them |
+| `302 Found` | No, unless headers say so | Every click reaches your edge | Effective within your own cache lifetimes |
+| `307` and `308` | Like 302 and 301 | Same as 302 and 301 | Same; they also forbid changing POST to GET, which does not matter for a link click |
+
+RFC 9110 lists 301 and 308 among the status codes that are heuristically cacheable: with no explicit freshness information a cache may choose its own lifetime. A 302 is cached only when the response says so. That is the whole argument. A 301 saves you some traffic and costs you analytics and the ability to disable a malicious link for anyone who already clicked it.
+
+**Decision: 302, cached at the CDN only.** The response carries two headers:
+
+```text
+HTTP/1.1 302 Found
+Location: https://shop.example.com/campaigns/2026/winter?utm_source=newsletter
+Cache-Control: private, max-age=0
+CDN-Cache-Control: max-age=60
+```
+
+`Cache-Control: private` keeps browsers and intermediate shared caches from storing it. `CDN-Cache-Control`, defined in RFC 9213, is read by CDNs that implement it and takes precedence over `Cache-Control` for them, so the edge keeps the redirect for 60 seconds. A viral link reaching 50,000 requests a second then costs the origin on the order of one request a minute per edge location, more if the CDN does not collapse concurrent misses into one origin fetch. The [CDN lesson](/learn/scaling/cdn-and-edge) covers cache keys and purging; here the cache key is the path alone, with query strings and cookies stripped.
+
+Behind the edge, the redirect service runs cache-aside against the link cache with the defaults from the [caching lesson](/learn/scaling/caching-strategies): a TTL with jitter on every entry, negative caching of unknown keys for a short time (which also blunts enumeration), and request coalescing so a viral link's first miss produces one store read per instance, not thousands.
+
+### Abuse: malicious links and enumeration
+
+A shortener hides the destination, which is precisely what phishing and malware distribution need. If your domain becomes a known source of bad links, mail filters and browsers start blocking it, and every legitimate link breaks with it. Abuse handling protects the product, not just other people. The [threat modelling lesson](/learn/security/threat-modeling-and-abuse) has the general method; this is how it lands here.
+
+- **Check destinations against a reputation service** at creation and again on a schedule, because a clean destination can turn malicious after the link is made. Google's Safe Browsing API is documented as non-commercial only; Google points commercial users to its Web Risk API. A flagged link moves to `flagged`, its cache entry is deleted, the CDN path is purged, and redirects return an interstitial warning page instead of a 302.
+- **Limit creation per account and per IP**, with anonymous creation tighter than authenticated. The [rate limiting lesson](/learn/distributed/rate-limiting-and-backpressure) has the algorithms.
+- **Treat enumeration as expected.** At 0.17% full, a random 7-character guess finds a real link about once in 580 tries. That is why private links are a non-goal: anyone who wants to scrape links will find some, so never accept a design where a short link protects private data. Rate-limit 404s per client at the edge, which costs real users nothing because real users rarely mistype a short key.
+
+### Analytics as an asynchronous pipeline
+
+Counting clicks inside the redirect would put a write on the hottest read path and still miss every click the CDN served. So the edge access logs are the source. They stream to a queue (a log such as Kafka or a managed equivalent, partitioned by key) and a set of aggregators consume them: drop obvious bots by user agent and known crawler ranges, then add to per-key, per-hour counters and flush them to the analytics store every minute. Raw logs land in object storage for 90 days so a bug in the aggregator can be fixed by replaying them. The [queues lesson](/learn/distributed/queues-and-streams) covers consumer lag and redelivery, and the [analytics lesson](/learn/data/search-analytics-cdc) the choice of columnar store for the stats endpoint.
+
+The cost of this design is freshness and precision. CDN log delivery adds a delay that depends on the provider, so the 5-minute freshness target has to be checked against your CDN's documented log latency. Redelivered log batches can double-count unless the aggregator records which batch offsets it has applied. Both are acceptable for a marketing dashboard and both are written in the requirements as such.
+
+## Failure modes
+
+**Cache cluster lost.** Every origin redirect falls to the store. The store is provisioned for the full 12,000 reads a second, not the 2,400 it sees on a normal day, and that capacity is tested. Users see slightly slower redirects; nobody sees errors.
+
+**Store partition unavailable.** Redirects for keys in that partition miss the cache and fail. The CDN is configured to serve its stale copy on origin error (the `stale-if-error` behaviour), and the cache keeps serving what it holds, so popular links keep working and the failures concentrate on rarely clicked ones. Creates retry against a fresh key, which usually lands on another partition.
+
+**Viral link.** A single key at tens of thousands of requests a second is a hot partition in the cache and the store. The 60-second edge cache and per-instance request coalescing reduce it to a handful of origin reads a minute.
+
+**A deploy that returns 301.** This is the failure with no rollback. Browsers that cached a 301 heuristically keep redirecting without asking you, so a bad destination served for an hour with a 301 cannot be corrected for those users. Pin the status code in an integration test that runs against the deployed redirect service.
+
+**Reputation service outage.** New links go live unchecked and are scanned when it returns. For anonymous creators, hold the link in `pending` with an interstitial until the check passes; the cost is a worse first click for them during the outage.
+
+**Analytics pipeline lag.** Dashboards go stale; redirects are unaffected because nothing on the redirect path waits for analytics. Alert on consumer lag, not on the dashboard.
+
+## Growing the system
+
+**At 10 times** (1 billion links a month, 120,000 redirects a second at peak), the store holds 30 TB at 5 years and the cache's hot set is about 40 GB. Nothing changes shape. In order: raise the CDN's share by lengthening the edge TTL on links that have not changed in a day; grow the cache cluster to several shards; add redirect instances; let the managed store add partitions. Re-run the load test to confirm per-instance throughput, because 5,000 a second was an assumption.
+
+**At 100 times**, two things change. Redirect latency for users far from the single region dominates, so the link store replicates to every region and redirects are served locally; a brand-new link may not have reached a remote region yet, so a regional miss falls back to the home region before answering 404. And creates from every region would cross an ocean for the conditional put. This is where the range allocator earns its place: give each region its own ranges of a counter (or a region prefix on random keys) so regions mint keys without coordinating, and keep the conditional put for aliases only. The [multi-region lesson](/learn/reliability/multi-region-and-dr) covers the failover side.
+
+The order matters: edge caching first because it is a configuration change, regional read replicas second, regional key minting last because it changes the key format and every client that parses one.
+
+## What to monitor
+
+- **Redirect success rate**, the SLO: the share of `GET /{key}` that return 302 or a correct 404 or 410, measured at the edge, against 99.99% a month. Alert on budget burn rate as in the [SLO lesson](/learn/reliability/slos-and-error-budgets).
+- **Redirect p99 latency** at the edge and at the origin load balancer, separately, so a CDN problem and an origin problem look different.
+- **CDN hit ratio and link cache hit ratio.** A drop in either predicts load on the store before the store complains.
+- **Conditional put conflict rate.** It should track the share of the key space used (about 0.17% at 5 years). A sudden rise means the random source is broken.
+- **Flagged links per hour and time from flag to purge.** The second number is how long a phishing link kept working.
+- **Analytics consumer lag** against the 5-minute freshness target.
+- **404 rate per client**, the enumeration signal.
+
+## Further reading
+
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110), section 15.4. The definitions of 301, 302, 307 and 308 and which are heuristically cacheable.
+- [RFC 9213: Targeted HTTP Cache Control](https://www.rfc-editor.org/rfc/rfc9213). The `CDN-Cache-Control` header and how it overrides `Cache-Control` for CDNs.
+- [Ticket Servers: Distributed Unique Primary Keys on the Cheap](https://code.flickr.net/2010/02/08/ticket-servers-distributed-unique-primary-keys-on-the-cheap/), Flickr engineering, 2010. Two MySQL servers handing out odd and even ids.
+- [Snowflake, the 2010 release](https://github.com/twitter-archive/snowflake/tree/snowflake-2010), Twitter. The README sets out the requirements and the 41-bit time, 10-bit machine, 12-bit sequence layout of a coordination-free id generator.
+- [Condition expressions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ConditionExpressions.html), Amazon DynamoDB documentation. How a put-if-absent is written in one key-value store.
+- [Web Risk API overview](https://cloud.google.com/web-risk/docs/overview), Google Cloud. Checking URLs against Google's lists of unsafe resources for commercial use.

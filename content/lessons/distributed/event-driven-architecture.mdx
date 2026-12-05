@@ -1,0 +1,244 @@
+export const reviewed = "2026-12";
+
+Checkout calls five services in sequence: payments, inventory, email, loyalty points and analytics. Checkout latency is the sum of all five, and when the loyalty service has a bad deploy, nobody can buy anything. So the team changes the design: after payment succeeds, checkout publishes an `OrderPlaced` event and returns. Loyalty, email and analytics consume it in their own time. Checkout gets faster and stops failing when loyalty does.
+
+Six months later the costs arrive. A developer renames a field in `OrderPlaced` and the warehouse integration, which nobody knew consumed it, stops shipping. A customer pays and sees "You have no orders" for four seconds because the order history page reads a projection that has not caught up. An incident takes a day to explain because the failing step is three asynchronous hops away from the request that caused it.
+
+Both halves of that story are the normal experience of event-driven design. This lesson covers how to tell events from commands, which of three quite different patterns you are actually building, how to design an event and its schema so it can change, what read models do to the consistency your users see, and when a plain synchronous call is the better tool.
+
+## Events, commands and queries
+
+The three kinds of message look alike on the wire and mean different things.
+
+| Kind | Says | Example name | Receivers | Can it be refused |
+| --- | --- | --- | --- | --- |
+| Event | Something happened | `OrderPlaced`, `PaymentCaptured` | Zero or many, unknown to the sender | No, it is a fact |
+| Command | Please do something | `ReserveStock`, `SendReceipt` | Exactly one handler | Yes |
+| Query | Tell me something | `GetOrder` | Exactly one handler | It can fail, but changes nothing |
+
+An event is named in the past tense and describes the producer's own domain. The producer does not know or care who listens, which is where the decoupling comes from. A command has an owner who is expected to act and who may say no.
+
+The most common design mistake is a command dressed as an event. `SendWelcomeEmail` published to a topic still has exactly one intended receiver and a sender who expects it to happen, but now nobody notices when it does not. Name the fact (`AccountCreated`) and let the email service decide to send, or make it an explicit command with an owner and a failure path.
+
+## Three different things called event-driven
+
+Martin Fowler's 2017 article "What do you mean by Event-Driven?" separates patterns that teams often blur together. They have different costs, so know which one you are building.
+
+| Pattern | What the event carries | What you gain | What you pay |
+| --- | --- | --- | --- |
+| Event notification | An id and the fact: order 42 was placed | Producer does not know consumers; tiny events | Consumers call back for details, adding load and a race with later changes; the overall flow is not visible in any one codebase |
+| Event-carried state transfer | The state consumers need: items, totals, address | Consumers keep a local copy and work when the producer is down | Duplicated data, eventual consistency, larger events that are harder to change |
+| Event sourcing | Every state change, kept forever as the system of record | Full history, rebuild any past state, new projections from old events | Every schema version lives forever; replays must not repeat external side effects |
+
+Fowler also notes that CQRS (separate models for writes and reads) is a separate idea that does not require events, though it is often built from them.
+
+Most service-to-service integration is event-carried state transfer, and most teams do not need event sourcing. Event sourcing is a decision about how one service stores its own data, not about how services talk.
+
+<Callout kind="decision">
+Default to event-carried state transfer for integration between services: include the fields consumers need so they do not call back. Use thin notifications when the data is large or sensitive and consumers should fetch it with their own authorisation. Adopt event sourcing only for a domain where history is the product, such as a ledger or an audit trail.
+</Callout>
+
+## Designing an event that can evolve
+
+An event is a public API with consumers you cannot list. Design it with the same care, starting from a standard envelope. The CloudEvents specification requires `id`, `source`, `specversion` and `type`, and defines optional `time`, `subject`, `datacontenttype` and `dataschema`. Using it, or the same field names, saves an argument per team.
+
+```json
+{
+  "specversion": "1.0",
+  "type": "com.shop.order.placed.v1",
+  "source": "/checkout",
+  "id": "01JEX4Q3Z8R7D6M2K9VQ1T5B3N",
+  "time": "2026-12-05T09:14:03.218Z",
+  "subject": "order/42",
+  "dataschema": "https://schemas.shop.example/order-placed/1",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "data": {
+    "orderId": "42",
+    "orderVersion": 3,
+    "customerId": "c-981",
+    "totalMinor": 4599,
+    "currency": "EUR",
+    "lines": [{ "sku": "A-17", "qty": 2 }]
+  }
+}
+```
+
+Each field earns its place:
+
+- **`type`** names the fact and its major version. A breaking change becomes a new type, not a surprise.
+- **`id`** is unique per event. CloudEvents says `source` plus `id` must be unique, and consumers may treat a repeat as a duplicate, which is how they deduplicate redelivery (see [delivery and idempotency](/learn/distributed/delivery-and-idempotency)).
+- **`time`** is when it happened, for humans and reports. It comes from the producer's clock, so never use it to order events (see [time and ordering](/learn/distributed/time-and-ordering)).
+- **`subject`** and the partition key are the aggregate id. Events for one order land in one partition, in order.
+- **`orderVersion`** is a per-aggregate sequence number. A consumer that has applied version 3 ignores a late version 2.
+- **`traceparent`**, the W3C trace context, lets a trace follow the event across hops.
+
+**Schema evolution.** Put the schema in a registry and let it refuse incompatible changes before they ship. Confluent Schema Registry, for example, checks each new schema version against the old ones under a compatibility mode. Its documentation, as of late 2026, describes these:
+
+| Mode | A new schema must let | Allowed changes, broadly | Upgrade first |
+| --- | --- | --- | --- |
+| `BACKWARD` (the default) | New consumers read old events | Add optional fields, delete fields | Consumers |
+| `FORWARD` | Old consumers read new events | Add fields, delete optional fields | Producers |
+| `FULL` | Both | Add or delete optional fields only | Either, independently |
+| `*_TRANSITIVE` | The same, against every earlier version, not just the last | As above | As above |
+
+Pick `FULL_TRANSITIVE` for events with many unknown consumers and long retention, because a consumer replaying a year of history meets every version ever written. The rules that follow from it are simple: add fields as optional with defaults, never rename a field or change its type, never reuse a removed field's name. For a genuinely breaking change, publish `order.placed.v2` alongside v1, migrate consumers, then retire v1.
+
+## Read models, CQRS and the lag your users see
+
+A read model is a table shaped for one query and built by consuming events: an order history per customer, a search index, a dashboard. Because it is derived, you can delete it and rebuild it from the log, which is the most useful property in this whole lesson.
+
+<ArchDiagram
+  title="One order event, three consumers and a rebuildable read model"
+  nodes={[
+    { id: "checkout", label: "Checkout", kind: "service", col: 1, row: 2 },
+    { id: "topic", label: "orders topic", kind: "queue", col: 2, row: 2, note: "key = order id" },
+    { id: "inventory", label: "Inventory", kind: "worker", col: 4, row: 1 },
+    { id: "email", label: "Email", kind: "worker", col: 4, row: 2 },
+    { id: "projector", label: "History projector", kind: "worker", col: 4, row: 3 },
+    { id: "readdb", label: "Order history", kind: "database", col: 5, row: 3, note: "read model" },
+  ]}
+  edges={[
+    { from: "checkout", to: "topic", label: "publish" },
+    { from: "topic", to: "inventory", label: "consume", via: "v", style: "async" },
+    { from: "topic", to: "email", label: "consume", style: "async" },
+    { from: "topic", to: "projector", label: "consume", via: "v", style: "async" },
+    { from: "projector", to: "readdb", label: "upsert" },
+  ]}
+  steps={[
+    { title: "Fan-out", text: "Checkout publishes OrderPlaced once, through an outbox so it cannot be lost after the commit. Three consumer groups read it independently, each tracking its own offset.", path: ["checkout", "topic", "inventory", "topic", "email", "topic", "projector", "readdb"] },
+    { title: "Slow consumer", text: "The email service is down for ten minutes. Its events wait in the log and it catches up afterwards. Inventory and history are unaffected, which a chain of synchronous calls could not offer.", path: ["topic", "email"] },
+    { title: "Replay to rebuild", text: "A bug corrupted order history. Deploy a fixed projector under a new consumer group starting from the earliest offset, write into a new table, and switch reads once it has caught up. Email is not replayed, or every customer gets every receipt again.", path: ["topic", "projector", "readdb"] },
+  ]}
+  caption="The log is the shared record; each consumer keeps its own position in it and its own copy of what it needs."
+/>
+
+Replay only works if the log still holds the history. A topic deleting events after seven days cannot rebuild a read model that needs two years, so plan retention, compaction or an archive to object storage before you need them. Publishing reliably after a database commit is the subject of [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas).
+
+**The consistency users see.** A read model is behind the write model by the consumer lag. Usually that is milliseconds; during a deploy, a rebalance or a backlog it can be minutes. The visible symptom is the customer who pays and then sees no order. Three fixes, in order of preference:
+
+1. **Return the result from the command.** Checkout returns the created order, and the confirmation page renders it without reading the projection.
+2. **Read your own writes.** For a short period after a user writes, serve that user's reads from the write model, or wait until the projection has applied the version the command returned.
+3. **Show the state honestly.** "Your order is being processed" is correct; "You have no orders" is a bug.
+
+## The costs you sign up for
+
+Event-driven designs move complexity from the request path into operations. Budget for these before adopting it.
+
+- **Debugging across hops.** A failure appears in a consumer minutes after, and services away from, its cause. Propagate trace context in every event and record the consumer's processing as a span linked to the producer's, so one trace shows the whole flow (see [observability](/learn/reliability/observability)).
+- **Ordering.** Order holds only within a partition, and only if each consumer processes one partition sequentially. Scaling a consumer by processing a partition's messages in parallel silently gives that up. Keep per-aggregate versions so a consumer can detect and reject stale events.
+- **Duplicates.** A producer retry or a consumer crash before committing its offset delivers the same event again. Every consumer must be idempotent.
+- **Replays and reprocessing.** Rebuilding is powerful and dangerous. Separate pure projections, which are safe to replay, from consumers with external side effects, which must remember what they already did.
+- **Hidden coupling.** Decoupled in deployment does not mean decoupled in meaning. Every consumer depends on the event's fields and semantics, and the producer cannot see who they are. Keep a registry of schemas and consuming services, run compatibility checks in CI, and treat a field's meaning as part of the contract.
+
+## When a synchronous call is the better tool
+
+Events are the wrong tool more often than architecture diagrams suggest.
+
+| Situation | Better tool | Why |
+| --- | --- | --- |
+| The caller cannot continue without the answer (authorise a payment, check stock before confirming) | Synchronous call with a timeout | The work is on the critical path whatever the transport; an event adds latency and a correlation problem |
+| The user must see the result now | Synchronous call | A read model adds lag the user will notice |
+| Exactly one receiver must do something and the sender must know if it failed | Command: a call, or a queue with an explicit reply | An event hides the failure from the sender |
+| A failure must stop the whole operation | Call, or a saga with compensation | Fire-and-forget cannot roll anything back |
+| Several independent reactions to a fact, none of which the producer waits for | Event | This is what events are for |
+| One small team, one deployable | In-process function call | A broker is operational cost with no consumer to decouple |
+
+<Callout kind="rule">
+Ask one question of each interaction: does the sender need to know the outcome before it can finish its own job? If yes, call. If no, and the fact matters to anyone else, publish an event. Most systems end up with both, and that is the design working.
+</Callout>
+
+## Failure modes
+
+**Breaking change to a shared event.** A field is renamed or its meaning changes and an unknown consumer breaks silently. It looks like a downstream backlog of failures or, worse, wrong data. Enforce compatibility in a registry, version event types, and keep a list of consumers.
+
+**Read-after-write confusion.** Users see stale projections immediately after acting. It looks like support tickets about vanished orders that reappear seconds later. Return results from the command and read your own writes.
+
+**Replay side effects.** Rebuilding a consumer re-sends emails, re-charges cards or double-counts revenue. Replay only pure projections, and give side-effecting consumers durable deduplication keyed by event id.
+
+**Out-of-order processing.** A consumer applies `OrderCancelled` before `OrderPlaced` because they were keyed differently or processed in parallel. Key all events for an aggregate by its id, and check per-aggregate versions.
+
+**Retention shorter than rebuild needs.** The log no longer holds the history a new projection requires. It looks like a new feature that cannot be backfilled. Decide retention per topic from rebuild needs, and archive older events.
+
+**Lost events at publish.** The database commit succeeds and the publish fails, or the reverse. It looks like orders that never reach the warehouse. Publish through an outbox or change data capture.
+
+## Checklist
+
+- [ ] Each message is classified as an event, command or query, and named accordingly.
+- [ ] Integration events carry the state consumers need, or the team has decided deliberately to send notifications.
+- [ ] Every event has a unique id, a type with a major version, an aggregate key, a per-aggregate version and trace context.
+- [ ] Schemas live in a registry with a compatibility mode, checked in CI before deploy.
+- [ ] Events for one aggregate share a partition key, and consumers preserve per-partition order.
+- [ ] Every consumer is idempotent, and side-effecting consumers record what they have done.
+- [ ] Topic retention or archives cover the longest read model rebuild you will need.
+- [ ] User-facing flows do not read a projection immediately after the user's own write.
+- [ ] Each interaction where the sender needs the outcome is a call, not an event.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The user service publishes SendWelcomeEmail to a topic after sign-up. One day emails stop and nobody notices for a week. What is the design problem?",
+      options: [
+        "It is a command disguised as an event: one intended receiver, but no owner who reports failure",
+        "The topic needs more partitions",
+        "Emails should be sent synchronously inside the sign-up transaction",
+        "The event is missing a timestamp",
+      ],
+      answer: 0,
+      why: "A command needs an owner and a failure path. Publish the fact (AccountCreated) and let the email service own sending and alert on its own failures, or make it an explicit command whose failure the sender sees.",
+    },
+    {
+      q: "A team wants to add a required field, warehouseId, to OrderPlaced, consumed by about a dozen teams and retained for a year. The registry uses FULL_TRANSITIVE. What happens and what should they do?",
+      options: [
+        "The registry accepts it; consumers will see null for old events",
+        "The registry rejects it; add it as optional with a default, or publish a new v2 event type alongside v1",
+        "The registry accepts it if producers deploy first",
+        "The registry rejects it; switch the subject to NONE for this change",
+      ],
+      answer: 1,
+      why: "A required field without a default breaks readers of old events, so full compatibility rejects it. Adding it as optional keeps every version readable; a breaking change gets a new type. Turning checks off is how unknown consumers break.",
+    },
+    {
+      q: "Users report their new order is missing from the order history page for a few seconds after paying. The history page reads a projection built from events. What is the best first fix?",
+      options: [
+        "Increase the number of projector instances",
+        "Make the projection write synchronously inside the checkout transaction",
+        "Lower the broker's batch size",
+        "Have checkout return the created order and render the confirmation from that, not from the projection",
+      ],
+      answer: 3,
+      why: "Lag is inherent to read models; scaling the projector shrinks it but never removes it. Returning the command's result gives read-your-writes for the one read that matters without coupling checkout to the projection.",
+    },
+    {
+      q: "A projector bug corrupted the search index. The team resets the search consumer group to the earliest offset. The topic retains 7 days, and the index needs 3 years of products. What happens?",
+      options: [
+        "The index is rebuilt correctly from the topic",
+        "The broker fetches older events from consumers that still have them",
+        "The index is rebuilt with only the last 7 days of changes, losing everything older",
+        "The rebuild fails safely and leaves the old index",
+      ],
+      answer: 2,
+      why: "A replay can only reproduce what the log still holds. Rebuilding from a truncated log produces a confidently incomplete index. Plan retention, compaction or an archive from rebuild needs, or rebuild from a snapshot of the source.",
+    },
+    {
+      q: "Checkout must confirm stock is available before telling the customer their order is accepted. A colleague proposes publishing StockCheckRequested and waiting for a StockChecked event. What is the better choice?",
+      options: [
+        "A synchronous call to inventory with a timeout, because checkout cannot finish without the answer",
+        "The event pair, because it decouples checkout from inventory",
+        "Skip the check and cancel orders later if stock is short",
+        "Poll the inventory read model",
+      ],
+      answer: 0,
+      why: "When the caller needs the answer to proceed, an event pair is a slower call with a correlation problem and no extra decoupling: checkout still fails if inventory is down. Events suit reactions the sender does not wait for.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [What do you mean by "Event-Driven"?](https://martinfowler.com/articles/201701-event-driven.html) (Martin Fowler, 2017). The distinction between event notification, event-carried state transfer, event sourcing and CQRS, with the costs of each.
+- [Event Sourcing](https://martinfowler.com/eaaDev/EventSourcing.html) (Martin Fowler). The pattern in depth: rebuilding state, temporal queries and the trouble with external systems on replay.
+- [CQRS](https://martinfowler.com/bliki/CQRS.html) (Martin Fowler). Separate read and write models, and a clear warning about when not to use them.
+- [CloudEvents specification](https://github.com/cloudevents/spec/blob/main/cloudevents/spec.md), CNCF. A standard event envelope and the meaning of each attribute.
+- [Schema Evolution and Compatibility](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html), Confluent documentation. Every compatibility mode, what it permits, and which side to upgrade first.

@@ -93,7 +93,7 @@ export const tracks: Track[] = [
       { slug: "delivery-and-idempotency", title: "Delivery semantics and idempotency", summary: "Design every consumer and every write endpoint to be safe when the same message arrives twice.", minutes: 16, level: "core" },
       { slug: "outbox-and-sagas", title: "The outbox pattern and sagas", summary: "Keep a database and a message broker consistent, and coordinate multi-service work without two-phase commit.", minutes: 18, level: "advanced" },
       { slug: "durable-workflows", title: "Durable execution and workflow engines", summary: "Model long-running business processes as code that survives crashes, deploys and week-long waits.", minutes: 16, level: "advanced" },
-      { slug: "time-and-ordering", title: "Time, clocks and ordering", summary: "Stop trusting wall clocks for ordering and use the right logical or hybrid clock for the job.", minutes: 15, level: "advanced" },
+      { slug: "time-and-ordering", title: "Time, clocks and ordering", summary: "Stop trusting wall clocks for ordering and use the right logical or hybrid clock for the job.", minutes: 18, level: "advanced" },
       { slug: "consensus-and-coordination", title: "Consensus, leader election and locks", summary: "Use leases, fencing tokens and a consensus store correctly, and know when you do not need them.", minutes: 18, level: "advanced" },
       { slug: "rate-limiting-and-backpressure", title: "Rate limiting, load shedding and backpressure", summary: "Protect a service from its callers with the right limiter, and fail early instead of failing slow.", minutes: 17, level: "core", labs: ["rate-limiter", "queue"] },
       { slug: "event-driven-architecture", title: "Event-driven architecture, and when not to", summary: "Design events, schemas and read models that evolve, and recognise when a plain call is the better tool.", minutes: 17, level: "advanced" },
@@ -107,14 +107,14 @@ export const tracks: Track[] = [
     summary:
       "Running the system is part of the design: targets, failure handling, deploys, migrations and cost.",
     lessons: [
-      { slug: "slos-and-error-budgets", title: "SLOs and error budgets", summary: "Define a service level objective users would recognise and use its budget to decide what ships.", minutes: 15, level: "core", labs: ["availability"] },
+      { slug: "slos-and-error-budgets", title: "SLOs and error budgets", summary: "Define a service level objective users would recognise and use its budget to decide what ships.", minutes: 17, level: "core", labs: ["availability"] },
       { slug: "timeouts-retries-breakers", title: "Timeouts, retries and circuit breakers", summary: "Set deadlines and retry budgets so a slow dependency degrades one feature instead of the whole site.", minutes: 17, level: "core" },
       { slug: "observability", title: "Observability: metrics, logs and traces", summary: "Instrument a service so an unfamiliar failure can be explained from telemetry, using OpenTelemetry.", minutes: 17, level: "core" },
-      { slug: "safe-deploys", title: "Safe deploys and progressive delivery", summary: "Ship with canaries, feature flags and automatic rollback, and separate deploy from release.", minutes: 15, level: "core" },
+      { slug: "safe-deploys", title: "Safe deploys and progressive delivery", summary: "Ship with canaries, feature flags and automatic rollback, and separate deploy from release.", minutes: 17, level: "core" },
       { slug: "zero-downtime-migrations", title: "Zero-downtime schema and data migrations", summary: "Change a live schema with expand and contract, backfill safely, and keep every step reversible.", minutes: 17, level: "core" },
       { slug: "multi-region-and-dr", title: "Multi-region and disaster recovery", summary: "Choose a recovery point and recovery time you can afford, then pick the topology that meets them.", minutes: 18, level: "advanced" },
       { slug: "incident-response", title: "Incidents, on-call and postmortems", summary: "Run an incident with clear roles and write a postmortem that changes the system, not the people.", minutes: 13, level: "core" },
-      { slug: "cost-engineering", title: "Cost as a design constraint", summary: "Estimate unit cost per request and per tenant, and find the three line items that dominate a cloud bill.", minutes: 15, level: "core" },
+      { slug: "cost-engineering", title: "Cost as a design constraint", summary: "Estimate unit cost per request and per tenant, and find the line items that dominate a cloud bill.", minutes: 15, level: "core" },
     ],
   },
   {
