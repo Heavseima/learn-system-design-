@@ -126,7 +126,7 @@ Compute shows up on the estimate; these do not. No prices here, because they cha
 
 Docker bridge networks stand in for subnets: `edge` for the public side, and `backend` created with `--internal`, which has no route out, like a private subnet without a NAT gateway. A reverse proxy joins both, as a load balancer does. You need Docker and about 20 minutes.
 
-1. Build a stand-in order service with Actuator and the Postgres driver, so its health endpoint reports whether it reaches the database. If you have an order service image with a datasource from [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), tag it `orders:1.0` and skip to step 3.
+1. Build a stand-in order service with Actuator and the Postgres driver, so its health endpoint reports whether it reaches the database. If you have an order service image with a datasource from [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), tag it `orders:1.0.0` and skip to step 3.
 
 ```bash
 curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,actuator,jdbc,postgresql -o orders.zip
@@ -154,7 +154,7 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
 ```bash
-docker build -t orders:1.0 .
+docker build -t orders:1.0.0 .
 cd ..
 ```
 
@@ -164,7 +164,7 @@ cd ..
 docker network create edge
 docker network create --internal backend
 docker run -d --name orders-db --network backend -e POSTGRES_PASSWORD=dev-only -e POSTGRES_DB=orders postgres:19
-docker run -d --name orders-app --network backend -e SPRING_DATASOURCE_URL=jdbc:postgresql://orders-db:5432/orders -e SPRING_DATASOURCE_USERNAME=postgres -e SPRING_DATASOURCE_PASSWORD=dev-only orders:1.0
+docker run -d --name orders-app --network backend -e SPRING_DATASOURCE_URL=jdbc:postgresql://orders-db:5432/orders -e SPRING_DATASOURCE_USERNAME=postgres -e SPRING_DATASOURCE_PASSWORD=dev-only orders:1.0.0
 ```
 
 A password in an environment variable is acceptable only in a throwaway model; [environments and secrets](/learn/platform/environments-and-secrets) replaces it.

@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service calls inventory over plain HTTP inside the cluster, and inventory answers anyone who asks. A security review has flagged it: a compromised pod in any namespace can read stock levels, and nothing stops a token issued for the reporting job from being replayed against inventory. You are asked to make every internal call carry a verifiable identity, and to make each service accept only tokens meant for it.
 
-By the end you will have orders acting as an OAuth 2 resource server that validates the user's JWT, and as an OAuth 2 client that fetches its own token with the client credentials grant to call inventory; inventory accepts only tokens whose audience is `inventory`. You will run it against Keycloak in Docker and see real 401 and 201 responses. Written against Spring Boot 4.2 (Spring Security 7.2), Keycloak 26.8 and Java 25. It starts from [the order service](/learn/spring-core/rest-controllers); [JWT and OAuth 2 resource servers](/learn/spring-production/jwt-and-oauth2) covers single-service JWT validation in depth.
+By the end you will have orders acting as an OAuth 2 resource server that validates the user's JWT, and as an OAuth 2 client that fetches its own token with the client credentials grant to call inventory; inventory accepts only tokens whose audience is `inventory`. You will run it against Keycloak in Docker and see real 401 and 201 responses. Written against Spring Boot 4.2 (Spring Security 7.2), Keycloak 26.8 and Java 25. The hands-on starts fresh from the in-memory [order service](/learn/spring-core/rest-controllers) of the REST lesson, with a minimal inventory that serves only `GET /stock/{sku}`, the read endpoint inventory has had since [service-to-service communication](/learn/spring-microservices/service-communication); in that lesson's project the same OAuth 2 client configuration applies to the `inventory` client group. [JWT and OAuth 2 resource servers](/learn/spring-production/jwt-and-oauth2) covers single-service JWT validation in depth.
 
 ## Two identities on every internal call
 
@@ -21,7 +21,7 @@ When Alice places an order, inventory receives a request from orders on Alice's 
     { from: "Orders", to: "Keycloak", label: "client_credentials (orders)" },
     { from: "Keycloak", to: "Orders", label: "service JWT (aud inventory)", kind: "reply" },
     { from: "Orders", to: "Inventory", label: "GET /stock/BOOK-1, service JWT" },
-    { from: "Inventory", to: "Orders", label: "200 available 12", kind: "reply" },
+    { from: "Inventory", to: "Orders", label: "200 available 10", kind: "reply" },
     { from: "Orders", to: "Gateway", label: "201 Created", kind: "reply" },
     { note: "Later: the reporting job replays its own token at inventory." },
     { from: "Gateway", to: "Inventory", label: "GET /stock, JWT aud reports", kind: "fail" },
@@ -36,7 +36,7 @@ A gateway can validate the JWT and pass the request on. The question is what the
 
 **Trusting gateway-injected headers** (the gateway validates, then adds `X-User-Id: alice`) is cheaper per request, but it is only safe if nothing except the gateway can reach the service. That needs network policy that denies every other source, a gateway that strips any incoming `X-User-Id` before adding its own, and the discipline to keep both true forever. One misconfigured route or one pod with direct access, and anyone can be Alice.
 
-**Validating again at each service** (defence in depth) costs a signature check per request (the public keys are fetched once from the issuer's JWKS endpoint and cached) and removes that dependency. Spring Cloud Gateway's `TokenRelay` filter forwards the user's token downstream; [the gateway lesson](/learn/spring-microservices/gateway-discovery-and-config) shows the route. Orders is then a resource server. In `SecurityConfig.java`:
+**Validating again at each service** (defence in depth) costs a signature check per request (the public keys are fetched once from the issuer's JWKS endpoint and cached) and removes that dependency. Spring Cloud Gateway's `TokenRelay` filter forwards the user's token downstream (it needs the OAuth 2 client on the gateway, which [the gateway lesson](/learn/spring-microservices/gateway-discovery-and-config) does not set up). Orders is then a resource server. In `SecurityConfig.java`:
 
 ```java
 package com.example.orders;
@@ -101,7 +101,7 @@ class BearerTokenRelay implements ClientHttpRequestInterceptor {
 }
 ```
 
-Register it with `RestClient.builder().requestInterceptor(new BearerTokenRelay())` on a client for a service that should see the user. It reads the security context of the current thread, so it does nothing on `@Async` threads or Kafka listeners. Note what relaying implies: the downstream service must accept a token whose audience is orders, which is exactly what audience restriction forbids. That tension is why the next two sections exist.
+Register it on Boot's injected builder, `builder.clone().requestInterceptor(new BearerTokenRelay())`, only for a client whose target should see the user: every request through it carries the user's token, so never use it for a third-party host. It reads the security context of the current thread. Run against this lesson's services, a call from a request thread arrived at inventory with the user's token (client `shop-cli`, audience `orders`), and the same call from a `CompletableFuture.supplyAsync` task went out with no header and got 401: it does nothing on `@Async` threads or Kafka listeners. Note what relaying implies: the downstream service must accept a token whose audience is orders, which is exactly what audience restriction forbids. That tension is why the next two sections exist.
 
 ## Service identity with client credentials
 
@@ -176,7 +176,7 @@ spring.security.oauth2.resourceserver.jwt.audiences=inventory
 
 Keycloak adds an audience to a client's tokens through an audience protocol mapper on that client; the realm file in the hands-on gives `orders` tokens the audience `inventory`, `reports` tokens the audience `reports`, and user tokens from the CLI client the audience `orders`.
 
-**Token exchange** (RFC 8693) resolves the relay tension. Orders sends the user's token to the authorization server and asks for a new one for audience `inventory`; the result carries Alice as subject and orders as the actor, so inventory sees both identities in one token it is entitled to accept. It costs a call to the authorization server per new user and audience (cacheable until expiry) and support on both sides: Spring Security provides `TokenExchangeOAuth2AuthorizedClientProvider`, and the authorization server must permit the exchange per client.
+**Token exchange** (RFC 8693) resolves the relay tension. Orders sends the user's token to the authorization server and asks for a new one for audience `inventory`; the result carries Alice as subject and names orders as the client that asked (as `azp`, or as an `act` claim where the server supports delegation), so inventory sees both identities in one token it is entitled to accept. It costs a call to the authorization server per new user and audience (cacheable until expiry) and support on both sides: Spring Security provides `TokenExchangeOAuth2AuthorizedClientProvider`, and the authorization server must permit the exchange per client.
 
 ## Mutual TLS, and where authorisation happens
 
@@ -216,7 +216,47 @@ curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.
 unzip inventory.zip -d inventory
 ```
 
-2. In orders, add `SecurityConfig.java`, `InventoryClient.java` and the properties above. Add the stock check from [Testing microservices](/learn/spring-microservices/testing-microservices): its `OutOfStockException.java` and the `OrderService.java` change that calls `inventory.available(...)`.
+2. In orders, add `SecurityConfig.java`, `InventoryClient.java` and the properties above. Then make orders check stock before saving. In `OutOfStockException.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ResponseStatus;
+
+@ResponseStatus(HttpStatus.CONFLICT)
+public class OutOfStockException extends RuntimeException {
+
+    public OutOfStockException(String sku) {
+        super("Not enough stock for " + sku);
+    }
+}
+```
+
+And in `OrderService.java`, replace the field, the constructor and `place` with:
+
+```java
+    private final OrderRepository orders;
+    private final InventoryClient inventory;
+
+    public OrderService(OrderRepository orders, InventoryClient inventory) {
+        this.orders = orders;
+        this.inventory = inventory;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        for (Order.LineItem line : lineItems) {
+            if (inventory.available(line.sku()) < line.quantity()) {
+                throw new OutOfStockException(line.sku());
+            }
+        }
+        Order order = new Order(orders.nextId(), customerId, lineItems,
+                Order.Status.NEW, Instant.now());
+        return orders.save(order);
+    }
+```
+
+Checking and then saving is not a reservation: two orders can both see the last unit. It is enough to exercise the security path; [service-to-service communication](/learn/spring-microservices/service-communication) reserves instead.
 
 3. In inventory, add a `SecurityConfig.java` with the same `api` filter chain as orders (package `com.example.inventory`, without the `serviceClients` bean and its four `oauth2.client` imports, which inventory does not have on its classpath), the properties above, and the endpoint, in `StockController.java`:
 
@@ -241,7 +281,7 @@ class StockController {
 
     private static final Logger log = LoggerFactory.getLogger(StockController.class);
 
-    private final Map<String, Integer> stock = Map.of("BOOK-1", 12, "MUG-3", 0);
+    private final Map<String, Integer> stock = Map.of("BOOK-1", 10, "MUG-3", 5);
 
     @GetMapping("/stock/{sku}")
     ResponseEntity<StockResponse> stock(@PathVariable String sku, @AuthenticationPrincipal Jwt caller) {
@@ -335,7 +375,7 @@ Inventory's log shows that the 201 used orders' own token, not Alice's:
 c.e.inventory.StockController : Stock query for BOOK-1 from client orders (aud [inventory, account])
 ```
 
-Keycloak adds `account` to service-account tokens by default; inventory only requires that `inventory` is among the audiences. Place an order for `MUG-3` with Alice's token to see 409 from the stock check. Clean up with `docker rm -f -v keycloak`.
+Keycloak adds `account` to service-account tokens by default; inventory only requires that `inventory` is among the audiences. Order nine `MUG-3` with Alice's token to see 409 from the stock check. Clean up with `docker rm -f -v keycloak`.
 
 If you cannot run Keycloak, Spring Security's test support exercises the same filter chain without an authorization server: `spring-boot-starter-security-oauth2-resource-server-test` brings `SecurityMockMvcRequestPostProcessors.jwt()`, which puts a JWT of your choosing in the security context for a MockMvc request. It bypasses the decoder, so it tests your authorisation rules, not audience validation.
 
