@@ -101,13 +101,13 @@ Because a hold is only released after the provider confirms there is no payment,
 <ArchDiagram
   title="Admission in front of an atomic hold"
   nodes={[
-    { id: "queue", label: "Queue service", kind: "service", col: 2, row: 1, note: "admitted up to N" },
+    { id: "queue", label: "Queue service", kind: "service", col: 2, row: 1 },
     { id: "pay", label: "Card provider", kind: "external", col: 4, row: 1 },
     { id: "browser", label: "Browser", kind: "client", col: 1, row: 2 },
     { id: "edge", label: "Waiting room (CDN)", kind: "gateway", col: 2, row: 2, note: "status cached 5 s" },
     { id: "api", label: "Purchase API", kind: "service", col: 3, row: 2, note: "token required" },
     { id: "db", label: "Inventory DB", kind: "database", col: 4, row: 2, note: "sections, holds" },
-    { id: "sweeper", label: "Hold sweeper", kind: "worker", col: 4, row: 3 },
+    { id: "sweeper", label: "Hold sweeper", kind: "worker", col: 5, row: 2 },
   ]}
   edges={[
     { from: "browser", to: "edge", label: "HTTPS", both: true },

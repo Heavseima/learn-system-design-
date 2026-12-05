@@ -208,7 +208,7 @@ docker tag localhost:5000/orders@sha256:6f12c0d74579fc30443043565416aa748384f22e
 docker push localhost:5000/orders:prod
 ```
 
-Every layer reports `Layer already exists`, and each push ends with `prod: digest:` and the digest you tagged from. Clean up with `docker rm -f registry`.
+Every layer reports `Layer already exists`, and each push ends with `prod: digest:` and the digest you tagged from. Clean up with `docker rm -f -v registry` (`-v` also removes the volume holding the pushed images).
 
 ## Common mistakes
 

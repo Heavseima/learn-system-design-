@@ -151,7 +151,7 @@ With an assumed 200,000-token window, the unmanaged run fails outright around st
 | Sub-agents | A subtask runs in a fresh context and returns a short summary | The sub-agent's working detail; more total tokens | Each sub-agent has its own prefix to cache |
 | Cache-friendly ordering | Stable content first (instructions, tools), append-only history after | Nothing; it is a discipline | Maximises reuse; any edit early in the prompt costs the rest |
 
-As of late 2026, several provider APIs offer this as a feature: Anthropic documents server-side compaction and clearing of old tool results, and OpenAI documents a compaction endpoint for its Responses API. They save you writing the summariser, not deciding what must survive it.
+As of late 2026, several provider APIs offer this as a feature: Anthropic documents server-side compaction (in beta) and context editing that clears old tool results, and OpenAI documents a compaction endpoint and threshold-triggered compaction for its Responses API. They save you writing the summariser, not deciding what must survive it.
 
 <Callout kind="decision">
 Start with three cheap moves: keep large tool outputs out of the context (store them, return a summary and a URI), keep a plan the agent updates, and order the prompt stable-first. Add compaction when runs regularly approach the window or the cost target, and put the goal, the constraints and the plan in what compaction is never allowed to drop.

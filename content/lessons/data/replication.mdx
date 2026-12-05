@@ -44,7 +44,7 @@ Lag produces specific anomalies, each with a standard fix.
 **Read-your-writes.** A user writes, then reads from a replica that has not received the write, and their change seems to vanish. This is the address bug. Fixes, from simplest:
 
 - Read anything the user can edit from the primary for a short window after they write, for example 10 seconds, tracked in their session.
-- Track a log position. After the commit, record `pg_current_wal_lsn()` from the primary in the session. Before reading from a replica, compare with `pg_last_wal_replay_lsn()` there, and fall back to the primary if the replica is behind.
+- Track a log position. After the commit, record `pg_current_wal_lsn()` from the primary in the session. Before reading from a replica, compare with `pg_last_wal_replay_lsn()` there, and fall back to the primary if the replica is behind. Postgres 19 adds a `WAIT` command that lets a session on the standby wait until that position has been replayed, instead of falling back.
 - Use `synchronous_commit = remote_apply` for that write, which waits until the synchronous standby can show it.
 
 **Monotonic reads.** A user refreshes a comment thread twice. The first request hits a replica 100 ms behind and shows a new comment; the second hits a replica 5 seconds behind, and the comment disappears. Time appears to go backwards. Fix it by pinning each user to one replica, for example by hashing the user id, so their reads only move forward.
@@ -71,7 +71,7 @@ When the primary fails, a replica must be promoted, the others repointed to it, 
   ]}
   edges={[
     { from: "app", to: "router", label: "query", both: true },
-    { from: "router", to: "primary", label: "writes" },
+    { from: "router", to: "primary", label: "writes", via: "v" },
     { from: "router", to: "rb", label: "reads", via: "v" },
     { from: "router", to: "ra", label: "after promotion" },
     { from: "primary", to: "ra", label: "WAL" },
@@ -244,4 +244,4 @@ Logical decoding is also the basis of change data capture, which feeds search an
 - [Semisynchronous replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html), MySQL reference manual. What the source waits for and what happens on timeout.
 - [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Quorums, sloppy quorums, hinted handoff and anti-entropy in production.
 - [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html), Martin Kleppmann. Why leases need fencing tokens, with the failure timeline.
-- [DCS failsafe mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html), Patroni documentation. How the leader lock in a consensus store decides who may be primary, and why the old primary demotes before the lock expires.
+- [DCS failsafe mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html), Patroni documentation. Why a Patroni primary demotes itself when it cannot renew its leader lock in the consensus store, and the failsafe mode that relaxes this when the store itself is down.

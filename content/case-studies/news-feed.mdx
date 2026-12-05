@@ -66,7 +66,7 @@ Fan-out on read for everyone (query each followee's recent posts at read time)
   1 - 0.99^200 = 0.87, so 87% of feed reads wait on at least one slow lookup
 ```
 
-Neither is impossible with enough hardware, and that is the trap. Push spends nine tenths of its work on a few thousand accounts, and one post from an account with 50 million followers is 50 million inserts that land in the queue at once. Pull turns every feed open into a 200-way scatter whose latency is set by the slowest shard, the effect the [tail latency lesson](/learn/scaling/tail-latency) measures.
+Neither is impossible with enough hardware, and that is the trap. Push spends nine tenths of its work on 20,000 accounts, and one post from an account with 50 million followers is 50 million inserts that land in the queue at once. Pull turns every feed open into a 200-way scatter whose latency is set by the slowest shard, the effect the [tail latency lesson](/learn/scaling/tail-latency) measures.
 
 ```text
 Hybrid: push for accounts under 100,000 followers, pull for the rest
@@ -79,9 +79,9 @@ Storage
   timelines for users active in 30 days (assume 200 million):
     2 * 10^8 * 500 * 16 B = 1.6 TB, * 2 for sorted-set overhead (measure it)
     = 3.2 TB, * 2 replicas = 6.4 TB of memory, about 64 nodes at 100 GB each
-  posts: 5 * 10^7 * 1 KB = 50 GB per day, 18 TB per year, 55 TB replicated
+  posts: 5 * 10^7 * 1 KB = 50 GB per day, 18 TB per year, 55 TB with 3 replicas
   follow graph: 6 * 10^10 edges stored twice (followers and following)
-    * 16 B = 1.9 TB, 5.8 TB replicated
+    * 16 B = 1.9 TB, 5.8 TB with 3 replicas
 ```
 
 | Result | Push for all | Pull for all | Hybrid |
@@ -135,24 +135,24 @@ Post ids are 64-bit and time-ordered in the style of Twitter's Snowflake (millis
 <ArchDiagram
   title="Hybrid feed: push to timelines, pull for big accounts"
   nodes={[
-    { id: "ranker", label: "Ranker", kind: "model", col: 1, row: 1, note: "budget 80 ms" },
-    { id: "timeline", label: "Timeline store", kind: "cache", col: 2, row: 1, note: "500 ids per user" },
+    { id: "ranker", label: "Ranker", kind: "model", col: 2, row: 1 },
+    { id: "feed", label: "Feed service", kind: "service", col: 2, row: 2 },
+    { id: "timeline", label: "Timeline store", kind: "cache", col: 3, row: 2, note: "500 ids per user" },
     { id: "client", label: "App", kind: "client", col: 1, row: 3 },
-    { id: "feed", label: "Feed service", kind: "service", col: 2, row: 2, note: "big-account lists" },
     { id: "posts", label: "Posts store", kind: "database", col: 3, row: 3 },
+    { id: "workers", label: "Fan-out workers", kind: "worker", col: 4, row: 3 },
+    { id: "graph", label: "Follow graph", kind: "database", col: 5, row: 3 },
     { id: "post", label: "Post service", kind: "service", col: 2, row: 4 },
-    { id: "queue", label: "Post event stream", kind: "queue", col: 4, row: 4, note: "keyed by author" },
-    { id: "workers", label: "Fan-out workers", kind: "worker", col: 4, row: 2 },
-    { id: "graph", label: "Follow graph", kind: "database", col: 5, row: 2 },
+    { id: "queue", label: "Post event stream", kind: "queue", col: 3, row: 5, note: "keyed by author" },
   ]}
   edges={[
-    { from: "client", to: "feed", label: "GET /feed", both: true },
+    { from: "client", to: "feed", label: "GET /feed", via: "v", both: true },
     { from: "client", to: "post", label: "POST /posts", via: "v", both: true },
     { from: "feed", to: "timeline", label: "read", both: true },
     { from: "feed", to: "ranker", label: "rank", both: true },
-    { from: "feed", to: "posts", label: "hydrate", both: true },
-    { from: "post", to: "posts", label: "write", via: "v", both: true },
-    { from: "post", to: "queue", label: "post event", style: "async" },
+    { from: "feed", to: "posts", label: "hydrate", via: "v", both: true },
+    { from: "post", to: "posts", label: "write", both: true },
+    { from: "post", to: "queue", label: "post event", via: "v", style: "async" },
     { from: "queue", to: "workers", label: "consume", style: "async" },
     { from: "workers", to: "graph", label: "read", both: true },
     { from: "workers", to: "timeline", label: "insert", via: "v" },

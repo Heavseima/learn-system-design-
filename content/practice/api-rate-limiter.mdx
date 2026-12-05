@@ -111,7 +111,7 @@ Three choices in that script matter:
     { id: "client", label: "API client", kind: "client", col: 1, row: 2 },
     { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2 },
     { id: "gw", label: "Gateway (30 nodes)", kind: "gateway", col: 3, row: 2 },
-    { id: "redis", label: "Redis Cluster", kind: "cache", col: 3, row: 1, note: "3 primaries" },
+    { id: "redis", label: "Redis Cluster (3 primaries)", kind: "cache", col: 3, row: 1 },
     { id: "api", label: "API services", kind: "service", col: 4, row: 2 },
     { id: "plans", label: "Plan config", kind: "database", col: 3, row: 3, note: "cached 30 s" },
   ]}
@@ -132,7 +132,7 @@ Three choices in that script matter:
 
 ### What the client sees
 
-Every response carries the remaining allowance of the tighter of the two buckets, using the `RateLimit` and `RateLimit-Policy` fields from the IETF httpapi working group draft (many APIs still send `X-RateLimit-*` names; pick one and document it). A rejection is `429 Too Many Requests` (RFC 6585) with `Retry-After` in seconds, computed as `ceil((1 - tokens) / rate)` for the empty bucket. Clients that honour it stop hammering a limit they cannot pass.
+Every response carries the remaining allowance of the tighter of the two buckets, using the `RateLimit` and `RateLimit-Policy` fields from the IETF httpapi working group draft (many APIs still send `X-RateLimit-*` names; pick one and document it). A rejection is `429 Too Many Requests` (RFC 6585) with `Retry-After` in seconds, computed as `ceil((1 - tokens) / rate)` for the empty bucket, with the rate in tokens per second (the script works per millisecond, so multiply its rate by 1,000 first). Clients that honour it stop hammering a limit they cannot pass.
 
 ### Latency and failure
 

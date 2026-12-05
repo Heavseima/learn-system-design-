@@ -46,7 +46,7 @@ log shards:      420,000 / 10,000             = 42 shards at peak
 
 memory:          420,000 x 50 KB              = 21 GB of connection state
                  a 1 M character document x 20 B = 20 MB in memory
-largest room:    100 editors x 2 ops/s in, each sent to 99 others
+largest room:    100 editors all typing at an assumed 2 ops/s, each sent to 99 others
                  = 200 in, 19,800 out per s for one document on one server
 ```
 
@@ -133,8 +133,7 @@ Positions are the problem. Say the shared document is `abc`. Alice inserts `X` a
   actors={["Alice", "Server", "Bob"]}
   messages={[
     { note: "Both start from abc." },
-    { from: "Alice", to: "Alice", label: "insert X at 1: aXbc" },
-    { from: "Bob", to: "Bob", label: "delete at 2: ab" },
+    { note: "Alice inserts X at 1 locally: aXbc. Bob deletes at 2 locally: ab." },
     { from: "Alice", to: "Server", label: "insert(1, X)" },
     { from: "Bob", to: "Server", label: "delete(2)" },
     { from: "Server", to: "Alice", label: "delete(2)", kind: "reply" },

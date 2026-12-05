@@ -22,7 +22,7 @@ Using generated security password: 3a5ee77f-607f-4d08-99e7-d0d9f8022837
 This generated password is for development use only. Your security configuration must be updated before running your application in production.
 ```
 
-That default is a safe floor, not a design. It backs off as soon as you define your own `SecurityFilterChain` or `UserDetailsService` bean, which is what the rest of this lesson does.
+That default is a safe floor, not a design. The default chain backs off as soon as you define your own `SecurityFilterChain` bean, and the generated user disappears once you define a `UserDetailsService` (or your own `AuthenticationManager` or `AuthenticationProvider`). This lesson does both.
 
 ## Following a request through the filter chain
 
@@ -251,7 +251,7 @@ Start from the order service in [Building REST APIs with Spring MVC](/learn/spri
 </dependency>
 ```
 
-2. Start the service with no configuration and find the generated password in the log. Try a read: you get `401` with `WWW-Authenticate: Basic realm="Realm"`. Stop the service.
+2. Start the service with no configuration and find the generated password in the log. Try a read: you get `401` with `WWW-Authenticate: Basic realm="Realm", charset="UTF-8"`. Stop the service.
 
 ```bash
 ./mvnw spring-boot:run

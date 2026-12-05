@@ -30,7 +30,7 @@ Metrics are numbers aggregated in the process and scraped or pushed every few se
 
 ### Why percentiles need histograms
 
-You cannot average percentiles. Suppose instance A served 1,000 requests with a p99 of 100 ms and instance B served 10 requests with a p99 of 2,000 ms. The average of the two p99s is 1,050 ms, a number that describes no request at all; the real fleet-wide p99 is close to A's, because A served 99% of the traffic.
+You cannot average percentiles. Suppose instance A served 1,000 requests with a p99 of 100 ms and instance B served 10 requests with a p99 of 2,000 ms. The average of the two p99s is 1,050 ms, a number with no meaning. The fleet-wide p99 is the value that 99% of all 1,010 requests together fall below, and depending on how B's ten requests are spread it can land anywhere from about A's 100 ms to near 2,000 ms. Only the combined distribution can say which.
 
 The Prometheus documentation is blunt about it: averaging the precomputed quantiles from a summary yields statistically nonsensical values. A histogram exports bucket counts instead, which add up correctly across instances, and the percentile is computed after summing:
 
@@ -108,7 +108,7 @@ OpenTelemetry is the vendor-neutral standard for producing telemetry. It has thr
 - **OTLP**, the protocol between SDKs, collectors and backends, over gRPC (port 4317 by convention) or HTTP (4318).
 - **The Collector**, a separate process that receives, processes (batching, filtering, redacting, tail sampling) and exports to one or more backends.
 
-Stability differs by signal and language, so check before you commit. As of December 2026, the OpenTelemetry specification status page lists tracing as stable for API, SDK and protocol; logs as stable for the bridge API, SDK and protocol; metrics as stable for API and protocol with the SDK marked mixed; and profiles as in development. Per-language maturity varies: the same site lists traces, metrics and logs all stable for Java, Go and .NET, while JavaScript and Python logs are still in development. The Collector is listed as mixed, with stability documented per component.
+Stability differs by signal and language, so check before you commit. As of December 2026, the OpenTelemetry specification status page lists tracing as stable for API, SDK and protocol; logs as stable for the bridge API, SDK and protocol; metrics as stable for API and protocol with the SDK marked mixed; and profiles as in development. Per-language maturity varies: the same site lists traces, metrics and logs all stable for Java, Go and .NET, while JavaScript and Python logs are still in development. The Collector's own stability is documented per component, so check the receivers and processors you use.
 
 <ArchDiagram
   title="A telemetry pipeline with OpenTelemetry"
@@ -181,7 +181,7 @@ Two published methods give a dashboard its first rows.
 
 | Method | For | Signals | Source |
 | --- | --- | --- | --- |
-| RED | Request-driven services | Rate, Errors, Duration (as a histogram) | Tom Wilkie, Grafana Labs |
+| RED | Request-driven services | Rate, Errors, Duration (as a histogram) | Tom Wilkie, coined at Weaveworks |
 | USE | Resources: CPU, memory, disks, pools, queues | Utilisation, Saturation, Errors | Brendan Gregg |
 
 Put RED at the top of every service dashboard, per endpoint, with the SLO and remaining error budget beside it. Put USE for the resources the service depends on underneath: connection pool in use and waiters, queue depth, CPU throttling. The SRE book's "four golden signals" (latency, traffic, errors, saturation) cover the same ground.

@@ -109,7 +109,7 @@ sessions             in-memory registry, key user_id
   device_id -> gateway_id, connected_at         (TTL 90 s, refreshed)
 ```
 
-**Partition by conversation.** Every hot query reads one conversation: the latest page, a range of sequence numbers after a gap, the next page of history. Partitioning by conversation keeps each of those to one partition, and a group message is stored once, not once per member. Partitioning by user instead would make sync trivial but store every group message 20 times on average and turn each send into 4.6 writes.
+**Partition by conversation.** Every hot query reads one conversation: the latest page, a range of sequence numbers after a gap, the next page of history. Partitioning by conversation keeps each of those to one partition, and a group message is stored once, not once per member. Partitioning by user instead would make sync trivial but store every group message 20 times on average and turn each send into about 5.6 writes (0.8 * 2 + 0.2 * 20, one per member, sender included).
 
 **Bound the partition.** A busy group never stops growing, so the partition key includes a bucket. Discord's 2017 write-up describes the same layout with time buckets of about 10 days, sized from their largest channels to keep partitions under 100 MB. This design buckets by sequence number instead: 50,000 messages of 300 B is 15 MB per partition however busy the conversation, and the bucket for any `seq` is a division.
 
@@ -120,11 +120,11 @@ sessions             in-memory registry, key user_id
 <ArchDiagram
   title="Gateways, conversation owners and the sync path"
   nodes={[
-    { id: "registry", label: "Session registry", kind: "cache", col: 3, row: 1, note: "TTL 90 s" },
+    { id: "registry", label: "Session registry", kind: "cache", col: 3, row: 1 },
     { id: "sender", label: "Sender device", kind: "client", col: 1, row: 2 },
     { id: "gwa", label: "Gateway A", kind: "gateway", col: 2, row: 2, note: "100k sockets" },
-    { id: "owner", label: "Conversation owner", kind: "service", col: 3, row: 2, note: "assigns seq" },
-    { id: "store", label: "Message store", kind: "database", col: 4, row: 2, note: "by conversation" },
+    { id: "owner", label: "Conversation owner", kind: "service", col: 3, row: 2 },
+    { id: "store", label: "Message store", kind: "database", col: 4, row: 2 },
     { id: "push", label: "Push worker", kind: "worker", col: 4, row: 3 },
     { id: "apns", label: "APNs and FCM", kind: "external", col: 5, row: 3 },
     { id: "recipient", label: "Recipient device", kind: "client", col: 1, row: 4 },
@@ -142,8 +142,8 @@ sessions             in-memory registry, key user_id
     { from: "push", to: "apns", label: "notify" },
   ]}
   steps={[
-    { title: "Send to an online user", text: "Gateway A forwards the send to the conversation's owner, which assigns the next sequence number, writes the message and inbox pointers with a quorum, and replies SENT. It then looks up the recipient's devices in the registry and hands the message to Gateway B.", path: ["sender", "gwa", "owner", "store", "owner", "registry", "owner", "gwb", "recipient"] },
-    { title: "Recipient offline", text: "The registry has no session for the recipient, so nothing is pushed over a socket. The inbox pointer is already durable; the push worker sees it unacknowledged after 5 seconds and sends a notification.", path: ["sender", "gwa", "owner", "store", "push", "apns"] },
+    { title: "Send to an online user", text: "Gateway A forwards the send to the conversation's owner, which assigns the next sequence number, writes the message with a quorum, and replies SENT; inbox pointers follow through an outbox. It then looks up the recipient's devices in the registry and hands the message to Gateway B.", path: ["sender", "gwa", "owner", "store", "owner", "registry", "owner", "gwb", "recipient"] },
+    { title: "Recipient offline", text: "The registry has no session for the recipient, so nothing is pushed over a socket. The message is durable and its inbox pointer follows through the outbox; the push worker sees it unacknowledged after 5 seconds and sends a notification.", path: ["sender", "gwa", "owner", "store", "push", "apns"] },
     { title: "Reconnect and sync", text: "The recipient connects to any gateway and sends its inbox cursor. The owner path reads the inbox and the missed messages from the store and streams them down; the client drops any it already holds.", path: ["recipient", "gwb", "owner", "store"] },
     { title: "Gateway B crashes", text: "The delivery call to Gateway B fails. The owner does not retry forever: the message is durable and its pointer is in the inbox, so the push fires and the device syncs when it reconnects elsewhere.", path: ["owner", "gwb", "owner", "store", "push", "apns"] },
   ]}
@@ -215,7 +215,7 @@ Inbox writes for large groups are the slow part of a send, so the owner writes t
 Turning on end-to-end encryption leaves the envelope design intact (sequence numbers, receipts, inbox, routing) and changes nearly everything about the body.
 
 - **The server cannot read content.** No server-side search, no link previews generated by the server, no content-based abuse detection, and push payloads cannot contain the text unless the device decrypts them in a notification extension.
-- **Encryption is per device.** One-to-one messages are encrypted separately for each of the recipient's and the sender's other devices, so a send carries several ciphertexts. For groups, WhatsApp's encryption overview describes the Sender Keys approach: each sender distributes a sender key to every member device over pairwise sessions once, then encrypts each message once and the server fans out the single ciphertext. Every membership change forces new sender keys, another cost that grows with group size.
+- **Encryption is per device.** One-to-one messages are encrypted separately for each of the recipient's and the sender's other devices, so a send carries several ciphertexts. For groups, WhatsApp's encryption overview describes the Sender Keys approach: each sender distributes a sender key to every member device over pairwise sessions once, then encrypts each message once and the server fans out the single ciphertext. Whenever a member leaves, every remaining participant clears its sender key and distributes a new one, another cost that grows with group size.
 - **A key directory becomes critical.** Devices publish public identity keys and one-time prekeys that others fetch to start sessions. That directory is on the path of every first message and needs the availability of the message path.
 - **History changes meaning.** The server can no longer hand a new device its history in plaintext, so many end-to-end systems keep messages only until every device has them and move history by device-to-device transfer or encrypted backup. That can shrink the 220 TB a year dramatically.
 - **Metadata remains.** Who talks to whom, when and how much is still visible to the server and still needs the handling in the [privacy lesson](/learn/security/privacy-and-data-lifecycle).

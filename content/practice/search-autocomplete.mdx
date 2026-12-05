@@ -103,10 +103,10 @@ A stream job consumes search events and counts queries over sliding 15-minute wi
   title="Serving from memory, built offline and topped up by a stream"
   nodes={[
     { id: "browser", label: "Search box", kind: "client", col: 1, row: 2 },
-    { id: "cdn", label: "CDN edge", kind: "gateway", col: 2, row: 2, note: "TTL 10 min" },
-    { id: "svc", label: "Suggest service", kind: "service", col: 3, row: 2, note: "index in memory" },
-    { id: "trend", label: "Trending job", kind: "worker", col: 5, row: 2, note: "15 min windows" },
-    { id: "blob", label: "Index store", kind: "storage", col: 3, row: 3, note: "versioned files" },
+    { id: "cdn", label: "CDN edge", kind: "gateway", col: 2, row: 2, note: "TTL 5 min" },
+    { id: "svc", label: "Suggest service", kind: "service", col: 3, row: 2 },
+    { id: "trend", label: "Trending job", kind: "worker", col: 5, row: 2 },
+    { id: "blob", label: "Index store", kind: "storage", col: 3, row: 3 },
     { id: "events", label: "Search log stream", kind: "queue", col: 5, row: 3 },
     { id: "builder", label: "Daily build", kind: "worker", col: 3, row: 4 },
     { id: "logs", label: "Query log tables", kind: "database", col: 4, row: 4, note: "30 days" },
@@ -132,7 +132,7 @@ A stream job consumes search events and counts queries over sliding 15-minute wi
 
 ### Caching and the client
 
-The global response is identical for every user of a locale, so the edge caches it keyed by locale and normalised prefix with a 10-minute TTL. Short prefixes are few and hot, which is where most of the 80% hit ratio comes from. The TTL plus the one-minute overlay keeps trending inside the 10-minute target. The client waits 50 ms after the last keystroke, keeps recent responses in memory (backspace is free), and tags each request with a sequence number so a slow answer for "ip" never overwrites the answer for "iph". See [CDN and edge](/learn/scaling/cdn-and-edge).
+The global response is identical for every user of a locale, so the edge caches it keyed by locale and normalised prefix with a 5-minute TTL. Short prefixes are few and hot, which is where most of the 80% hit ratio comes from. A few minutes for the stream to see the spike, one for the overlay rebuild and up to five for the edge TTL keep trending inside the 10-minute target; a 10-minute TTL alone would spend the whole budget. The client waits 50 ms after the last keystroke, keeps recent responses in memory (backspace is free), and tags each request with a sequence number so a slow answer for "ip" never overwrites the answer for "iph". See [CDN and edge](/learn/scaling/cdn-and-edge).
 
 ### Personalisation as a separate layer
 

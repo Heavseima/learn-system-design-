@@ -31,10 +31,10 @@ Notice where the risk sits. Steps 1 to 5 are all trivially reversible because th
 <ArchDiagram
   title="Renaming a column across four code versions"
   nodes={[
-    { id: "v1", label: "App v1", kind: "service", col: 1, row: 1, note: "uses email" },
-    { id: "v2", label: "App v2", kind: "service", col: 2, row: 1, note: "writes both" },
-    { id: "v3", label: "App v3", kind: "service", col: 3, row: 1, note: "reads new" },
-    { id: "v4", label: "App v4", kind: "service", col: 4, row: 1, note: "new only" },
+    { id: "v1", label: "App v1: uses email", kind: "service", col: 1, row: 1 },
+    { id: "v2", label: "App v2: writes both", kind: "service", col: 2, row: 1 },
+    { id: "v3", label: "App v3: reads new", kind: "service", col: 3, row: 1 },
+    { id: "v4", label: "App v4: new only", kind: "service", col: 4, row: 1 },
     { id: "s1", label: "Schema A", kind: "database", col: 1, row: 3, note: "email" },
     { id: "s2", label: "Schema B", kind: "database", col: 2, row: 3, note: "both, new is sparse" },
     { id: "s3", label: "Schema B, backfilled", kind: "database", col: 3, row: 3, note: "both, complete" },
@@ -133,6 +133,8 @@ The brief `ACCESS EXCLUSIVE` locks above are where most migration outages actual
 A one-millisecond `ALTER TABLE` cannot get its lock while a 90-second analytics query holds a conflicting one. It waits, and while it waits in the queue, every new query on that table, plain `SELECT`s included, queues behind it because their locks conflict with the pending `ACCESS EXCLUSIVE`. The table is effectively down for 90 seconds, and the connection pool fills up long before that.
 </Callout>
 
+The PostgreSQL documentation for `pg_blocking_pids` names this a soft block: a session is blocked not only by one holding a conflicting lock, but also by one waiting for a conflicting lock ahead of it in the wait queue. Run `SELECT pid, pg_blocking_pids(pid), query FROM pg_stat_activity` during a stuck migration and you will see every waiting query pointing at the `ALTER`.
+
 The fix is to refuse to wait. `lock_timeout` aborts a statement that waits longer than the limit for any single lock; its default is zero, which means wait forever. Set it per migration, never globally (the documentation recommends against setting it in `postgresql.conf`):
 
 ```sql
@@ -199,7 +201,7 @@ Each step should be undone by a deploy, not by a data repair. If rolling back a 
 
 ### On MySQL: gh-ost and pt-online-schema-change
 
-MySQL teams usually avoid in-place DDL on large tables and use a copy-and-swap tool. Percona's pt-online-schema-change creates an altered copy of the table, fills it in chunks and keeps it current with triggers on the original, then swaps the two with an atomic `RENAME TABLE`; its documentation warns it will not work if the table already has triggers and that foreign keys need special handling. GitHub's gh-ost does the same copy without triggers, replaying changes from the binary log instead, which lets it throttle or pause the migration completely. Both still need the application to follow expand and contract: the tools make one DDL step non-blocking, they do not make a rename compatible with old code.
+MySQL teams usually avoid in-place DDL on large tables and use a copy-and-swap tool. Percona's pt-online-schema-change creates an altered copy of the table, fills it in chunks and keeps it current with triggers on the original, then swaps the two with an atomic `RENAME TABLE`; its documentation warns it will not work if the table already has triggers (unless you pass `--preserve-triggers`, which needs MySQL 5.7.2 or later) and that it refuses to alter a table other tables reference by foreign key unless you choose an `--alter-foreign-keys-method`. GitHub's gh-ost does the same copy without triggers, replaying changes from the binary log instead, which lets it throttle or pause the migration completely. Both still need the application to follow expand and contract: the tools make one DDL step non-blocking, they do not make a rename compatible with old code.
 
 ## Failure modes
 

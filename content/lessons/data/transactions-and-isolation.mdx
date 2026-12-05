@@ -71,8 +71,8 @@ The SQL standard defines levels by which anomalies they forbid, but databases im
 | Anomaly | Postgres read committed (default) | Postgres repeatable read | InnoDB read committed | InnoDB repeatable read (default) | Serializable (both) |
 | --- | --- | --- | --- | --- | --- |
 | Dirty read | Prevented | Prevented | Prevented | Prevented | Prevented |
-| Non-repeatable read | Possible | Prevented | Possible | Prevented for plain reads | Prevented |
-| Phantom | Possible | Prevented | Possible | Plain reads see a snapshot; locking reads take gap locks | Prevented |
+| Non-repeatable read | Possible | Prevented | Possible | Prevented only in read-only transactions | Prevented |
+| Phantom | Possible | Prevented | Possible | Prevented only in read-only transactions; locking reads take gap locks | Prevented |
 | Lost update | Possible | Prevented: the second writer aborts | Possible | Possible | Prevented |
 | Write skew | Possible | Possible | Possible | Possible | Prevented |
 
@@ -81,7 +81,7 @@ The sources: the Postgres transaction isolation chapter for Postgres (current as
 The differences that bite:
 
 - **Postgres repeatable read is snapshot isolation.** A transaction that tries to update a row changed by a concurrent transaction since its snapshot fails with `could not serialize access due to concurrent update` (SQLSTATE `40001`). Your code must retry it.
-- **InnoDB repeatable read does not detect lost updates.** Plain `SELECT`s read a snapshot taken at the first read, but `UPDATE`, `DELETE` and locking reads act on the latest committed row. A read-modify-write in application code silently loses an update unless the read was `SELECT ... FOR UPDATE`.
+- **InnoDB repeatable read does not detect lost updates.** Plain `SELECT`s read a snapshot taken at the first read, but `UPDATE`, `DELETE` and locking reads act on the latest committed row. A read-modify-write in application code silently loses an update unless the read was `SELECT ... FOR UPDATE`. And once a transaction updates rows another transaction has since committed, the MySQL manual notes that those changes become visible to it, so a transaction that writes can see read skew and phantoms. Hermitage classifies InnoDB repeatable read as monotonic atomic view, weaker than snapshot isolation.
 - **InnoDB serializable** converts plain `SELECT`s to `SELECT ... FOR SHARE` when autocommit is off, so readers block writers and deadlocks become more common.
 - **Postgres read uncommitted** behaves exactly like read committed.
 

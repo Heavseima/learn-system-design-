@@ -42,7 +42,7 @@ minimum RTT    = 2 * distance / 200,000 km/s = distance / 100,000 km/s
 | US east to west coast (New York to San Francisco) | 4,130 km | 41 ms | Great-circle distance, computed |
 | Across the Atlantic (New York to London) | 5,570 km | 56 ms | Great-circle distance, computed |
 | Across the Pacific (San Francisco to Tokyo) | 8,270 km | 83 ms | Great-circle distance, computed |
-| Virginia to Sydney | 15,680 km | 157 ms | Great-circle distance, computed |
+| Northern Virginia (Ashburn) to Sydney | 15,670 km | 157 ms | Great-circle distance, computed |
 
 Great-circle distances are computed with the haversine formula from city-centre coordinates and an Earth radius of 6,371 km. Real cable routes are longer than the great circle and add routers and queues, so measured RTTs are higher than this column; treat it as a floor no software change can beat. AWS describes the cross-zone figure as "single-digit millisecond latency" in its fault isolation whitepaper. The [network path lesson](/learn/foundations/network-path) counts how many of these round trips one cold HTTPS request costs.
 

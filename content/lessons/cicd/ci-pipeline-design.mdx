@@ -1,0 +1,329 @@
+export const reviewed = "2026-12";
+
+The order service's pipeline is a single job that someone wrote two years ago. It builds, runs every test, builds an image, and takes long enough that people push and go to lunch. When it fails, the first question in the team channel is "is that a real failure or the flaky one again?", and the answer is usually to press re-run.
+
+You are asked to redesign it so that a red build means something and arrives in minutes. By the end you will have a design you can apply in any CI system, and a script that runs the order service's pipeline locally stage by stage with real timings, before and after one improvement. Written against Spring Boot 4.2, Java 25, the Maven 3.10 wrapper that Spring Initializr generates, and Docker 29. The service is the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers); [GitHub Actions in practice](/learn/cicd/github-actions) turns this design into a workflow.
+
+## What CI is for
+
+Continuous integration means every change is merged to `main` often, and every change is built and tested the same way, automatically, before and after it merges. The pipeline exists to answer one question quickly and believably: is this commit safe to build on?
+
+Both words matter. A pipeline that takes 40 minutes gets bypassed or batched, and changes pile up. A pipeline that fails randomly gets ignored, and real failures are re-run until they pass. Speed and trust are the two properties to design for; everything below serves one or the other.
+
+Martin Fowler's article on continuous integration calls "the XP guideline of a ten minute build" reasonable for most projects, and describes the answer when the full suite takes longer: a fast commit stage on every change, followed by slower stages that run against the last good build.
+
+## Stages, ordered by cost and signal
+
+Put the cheap checks that catch common mistakes first, and the expensive ones that catch rare mistakes last. A missing import should fail in seconds, not after a ten-minute integration suite.
+
+| Stage | Catches | For the order service | Relative cost |
+| --- | --- | --- | --- |
+| Lint and static checks | Formatting, banned APIs, obvious bugs | Spotless, Checkstyle or Error Prone in the Maven build | Seconds |
+| Compile | Type errors, missing symbols | `./mvnw test-compile` | Seconds |
+| Unit tests | Logic errors in one class | `OrderTest`, no Spring context | Seconds to a minute |
+| Integration tests | Wiring, SQL, serialisation, real dependencies | `@SpringBootTest`, Testcontainers with a real Postgres | Minutes |
+| Build the artifact | Packaging problems | `./mvnw package`, then `docker build` | Tens of seconds |
+| Security scans | Vulnerable dependencies, secrets, image CVEs | Dependency and image scanners | Tens of seconds to minutes |
+
+Integration tests should use the real thing: a Postgres in a container rather than an in-memory substitute that accepts SQL production will reject. [Testing Spring applications](/learn/spring-core/testing-spring-applications) shows the Testcontainers setup. Security scanning gets its own lesson in [securing the pipeline](/learn/cicd/pipeline-security).
+
+<ArchDiagram
+  title="The order service pipeline"
+  nodes={[
+    { id: "push", label: "Push or PR", kind: "client", col: 1, row: 2 },
+    { id: "static", label: "Lint and compile", kind: "worker", col: 2, row: 2, note: "seconds" },
+    { id: "unit", label: "Unit tests", kind: "worker", col: 3, row: 2, note: "no Spring context" },
+    { id: "integ", label: "Integration tests", kind: "worker", col: 4, row: 1, note: "Testcontainers" },
+    { id: "scan", label: "Dependency scan", kind: "worker", col: 4, row: 3, note: "runs in parallel" },
+    { id: "image", label: "Build image", kind: "storage", col: 5, row: 2, note: "built once" },
+  ]}
+  edges={[
+    { from: "push", to: "static", label: "start" },
+    { from: "static", to: "unit", label: "pass" },
+    { from: "unit", to: "integ", label: "pass", via: "v" },
+    { from: "unit", to: "scan", label: "pass", via: "v" },
+    { from: "integ", to: "image", label: "pass" },
+    { from: "scan", to: "image", label: "pass" },
+  ]}
+  steps={[
+    { title: "Passing run", text: "Each stage passes and hands on to the next. Integration tests and the dependency scan run side by side, so the wall-clock time is the slower of the two, not the sum.", path: ["push", "static", "unit", "integ", "image"] },
+    { title: "Parallel branch", text: "The scan needs only the resolved dependencies, so it starts as soon as unit tests pass and finishes before the integration suite does.", path: ["unit", "scan", "image"] },
+    { title: "Fails fast", text: "A broken assertion fails the unit stage in seconds. The expensive stages never start, and the author hears about it while still in context.", path: ["push", "static", "unit"] },
+  ]}
+  caption="The order is the design: cheap, high-signal checks first, expensive ones in parallel, and one artifact at the end."
+/>
+
+**Fail fast** means stopping at the first red stage and reporting it immediately. **Parallelise** the stages that do not depend on each other. Both trade compute for time: a parallel run uses more machines for less wall-clock time, which is nearly always the right trade, since an engineer waiting costs more than a runner.
+
+## Hitting the speed budget
+
+Set a budget, for example ten minutes from push to result for a pull request, and treat exceeding it like a failing test. The levers, in the order they usually pay off:
+
+- **Cache dependencies.** A fresh runner downloads every Maven dependency and plugin on each run. Restoring `~/.m2/repository` from a cache keyed on a hash of `pom.xml` removes that. The hands-on measures it.
+- **Cache build layers.** Order the `Dockerfile` so that rarely changing layers come first, and export BuildKit's layer cache between runs.
+- **Split tests.** Run a large suite across several machines, divided by historical timing so the shards finish together. CI systems and Maven Surefire's parallel options both help.
+- **Run only what the change affects.** In a multi-module build, `./mvnw -pl orders-api -amd verify` builds a module and its dependants. Monorepo tools such as Gradle, Bazel and Nx compute the affected set from the change.
+- **Remote build cache.** Gradle and Bazel can store task outputs keyed by a hash of their inputs in a shared cache, so a task whose inputs have not changed is downloaded instead of executed, by every developer and every CI run.
+
+## Flaky tests are a trust problem
+
+A flaky test passes and fails on the same code. One is enough to teach a team that red means "re-run", after which real failures get re-run too. Treat it as an incident, not an annoyance.
+
+A quarantine policy that works:
+
+1. When a test fails and then passes on retry with no code change, it is flaky by definition. Open a ticket with the failing log.
+2. Move it to a quarantine group (a JUnit `@Tag("quarantine")` excluded from the required run) within a day, so `main` stays trustworthy.
+3. Keep running the quarantine group in a non-blocking job, so you can see whether a fix worked.
+4. Give each quarantined test an owner and a deadline. Fix it or delete it; a test that has been quarantined for months is not protecting anything.
+
+Common causes are shared state between tests, timing (`Thread.sleep` instead of waiting for a condition), test order, wall-clock time and time zones, and ports or containers that other tests also use.
+
+<Callout kind="rule">
+Automatic retries hide flakiness instead of fixing it. If you allow one retry, record every test that needed it and review the list weekly.
+</Callout>
+
+## Reproducible builds and pipeline as code
+
+The pipeline should get the same result as a developer's machine and as last week's run of the same commit. That means pinning everything that can drift:
+
+- **The build tool.** The Maven wrapper's `.mvn/wrapper/maven-wrapper.properties` names an exact Maven version (`apache-maven-3.10.2` in a project generated today), downloaded on first use. Nobody's installed Maven matters.
+- **The JDK.** `<java.version>25</java.version>` sets the language level; CI installs the same major version explicitly.
+- **Base images.** `FROM eclipse-temurin:25-jre-noble` floats to new patch releases; pin by digest (`@sha256:...`) where you need exact repeatability, with a bot proposing updates.
+- **Hermetic steps.** A step that fetches "latest" of anything from the network, or reads the clock, gives a different answer tomorrow. Maven 3.10 sets a fixed `project.build.outputTimestamp` by default, and two clean builds of the order service jar produced byte-identical files when this lesson was tested.
+
+The pipeline definition lives in the repository next to the code, is changed by pull request and is reviewed like code. A change that slows the build or removes a check is a code change, and gets the same scrutiny.
+
+## Where each check belongs
+
+| Check | Pre-commit hook | CI on every change | Nightly or scheduled |
+| --- | --- | --- | --- |
+| Formatting | Yes, fast and local | Yes, as the enforcer | No |
+| Secret detection | Yes | Yes | Full history scan |
+| Compile and unit tests | Optional, developer's choice | Yes, required | No |
+| Integration tests | No | Yes, required | No |
+| Full end-to-end and performance suites | No | Only if within the budget | Yes |
+| Dependency and image vulnerability scans | No | Yes, on changes | Yes, because new CVEs appear for old code |
+
+Hooks give quick feedback but can be skipped with `git commit --no-verify`, so anything that must hold is enforced in CI. Nightly jobs catch what changes without a commit: new vulnerabilities, expiring certificates, upstream breakage.
+
+## One artifact, and the numbers to watch
+
+The last stage produces the artifact (a jar, then an image), once, from the commit that passed. Later environments deploy that artifact and never rebuild it; [artifacts and versioning](/learn/cicd/artifacts-and-versioning) covers why and how. The Dockerfile in the hands-on follows this: it copies the jar the tests ran against instead of compiling again.
+
+Track a few pipeline metrics, per week:
+
+- **Duration**, median and 90th percentile, from push to result. The 90th percentile is what people experience as "CI is slow".
+- **Failure rate on `main`**, split into real failures and flaky ones.
+- **Time to fix a red `main`**, from first red to next green. If it is longer than an hour, revert first.
+- **Queue time**, waiting for a runner, which no amount of build tuning fixes.
+
+## Hands-on
+
+Start from the order service with the actuator starter (or an Initializr project with `dependencies=web,actuator`, Java 25, Maven wrapper). You need Docker. About 20 minutes, mostly waiting for the first run.
+
+1. Add a fast unit test, in `src/test/java/com/example/orders/OrderTest.java`:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+
+class OrderTest {
+
+    @Test
+    void totalSumsEveryLineItem() {
+        var order = new Order(1, "c-42",
+                List.of(new Order.LineItem("BOOK-1", 2, new BigDecimal("12.50")),
+                        new Order.LineItem("MUG-3", 1, new BigDecimal("8.00"))),
+                Order.Status.NEW, Instant.now());
+
+        assertThat(order.total()).isEqualByComparingTo("33.00");
+    }
+}
+```
+
+2. Add the `Dockerfile`, which packages the jar the pipeline already built and tested:
+
+```dockerfile
+FROM eclipse-temurin:25-jre-noble
+WORKDIR /app
+COPY target/*.jar app.jar
+USER ubuntu
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+And a `.dockerignore`, so the cache and logs are not sent to Docker as build context:
+
+```text
+.ci-cache/
+.ci-logs/
+.git/
+```
+
+3. Add the pipeline as a script, `ci.sh`, in the project root. It uses its own Maven repository directory, so you can start it empty like a fresh CI runner:
+
+```bash
+#!/usr/bin/env bash
+# Runs the pipeline's stages in CI order, times each, stops at the first failure.
+set -euo pipefail
+
+MVN=(./mvnw -B -q -Dmaven.repo.local="${MAVEN_REPO:-.ci-cache/m2}")
+rm -rf target .ci-logs
+mkdir -p .ci-logs
+
+stage() {
+  local name=$1
+  shift
+  local start=$SECONDS
+  if ! "$@" > ".ci-logs/$name.log" 2>&1; then
+    echo "FAILED at $name after $((SECONDS - start)) s, see .ci-logs/$name.log"
+    exit 1
+  fi
+  printf '%-8s %4d s\n' "$name" $((SECONDS - start))
+}
+
+stage compile "${MVN[@]}" test-compile
+stage test    "${MVN[@]}" test
+stage package "${MVN[@]}" -DskipTests package
+stage image   docker build -q -t "${IMAGE:-orders:ci}" .
+echo "total    $SECONDS s"
+```
+
+Each Maven call re-runs the earlier lifecycle phases, but incremental compilation makes the repeats cheap; separate calls are what let the script report each stage. Pull the `eclipse-temurin:25-jre-noble` image once beforehand (`docker pull eclipse-temurin:25-jre-noble`) so the first timing is not dominated by it.
+
+4. Run it as a fresh runner would, with no dependency cache:
+
+```bash
+chmod +x ci.sh
+rm -rf .ci-cache
+./ci.sh
+```
+
+Our run, on a shared machine under load:
+
+```text
+compile    46 s
+test       32 s
+package    19 s
+image       3 s
+total    100 s
+```
+
+Every stage pays for downloads: Maven fetches each plugin and library the first time a phase needs it.
+
+5. Now apply the improvement every CI system offers: keep `.ci-cache` between runs, which is what a dependency cache restored from a key does. Run again without deleting it:
+
+```bash
+./ci.sh
+```
+
+```text
+compile    11 s
+test       17 s
+package     7 s
+image       1 s
+total    36 s
+```
+
+Your numbers will differ with network and machine; the shape (most of the cold time is downloads) will not. In CI, the cache key should be a hash of `pom.xml` and the wrapper properties, so a dependency change starts a fresh cache.
+
+6. See fail fast. Change `"33.00"` to `"34.00"` in `OrderTest.java` and run `./ci.sh`:
+
+```text
+compile     4 s
+FAILED at test after 9 s, see .ci-logs/test.log
+```
+
+`.ci-logs/test.log` contains `Tests run: 1, Failures: 1` and `expected: 34.00`. Package and image never ran. Change it back.
+
+## Common mistakes
+
+**Rebuilding inside the image.** Symptom: the image stage takes as long as the build, and the jar in the image is not the one the tests ran against. Fix: copy the tested jar, or make the multi-stage build the only build and run tests inside it, but not both.
+
+**A cache keyed on nothing.** Symptom: after a dependency upgrade, the build keeps using the old resolved artifacts, or the cache grows without bound. Fix: key it on a hash of the files that define dependencies, with a fallback prefix for partial restores.
+
+**Retrying until green.** Symptom: the same test "flakes" on a third of runs and a real race condition ships. Fix: the quarantine policy above, with owners.
+
+**Everything in one serial job.** Symptom: integration tests and scans run one after another although neither needs the other. Fix: split them into parallel jobs that both depend on the unit stage.
+
+**Tool versions from the runner image.** Symptom: CI fails after the hosted runner image is updated, with no commit in between. Fix: the wrapper for Maven, an explicit JDK version, a pinned runner label.
+
+**`-DskipTests` in the required pipeline.** Symptom: `main` goes red in production rather than in CI. Fix: skipping tests is acceptable only in a stage that follows a stage that ran them on the same commit, as the package stage here does.
+
+## Checklist
+
+- [ ] A pull request gets a result within an agreed budget, and the 90th percentile duration is tracked.
+- [ ] Stages run cheapest first, and independent stages run in parallel.
+- [ ] Dependencies and image layers are cached with keys derived from the files that define them.
+- [ ] Integration tests run against real dependencies in containers.
+- [ ] Flaky tests are quarantined within a day, with an owner and a deadline.
+- [ ] Maven comes from the wrapper, the JDK version is explicit, and base images are pinned or updated by a bot.
+- [ ] The pipeline definition is in the repository and changed only by reviewed pull requests.
+- [ ] The artifact is built once, from the tested commit, and later stages reuse it.
+- [ ] Time to fix a red `main` is measured, and the team reverts first when it is red.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A pipeline runs integration tests (8 minutes) before unit tests (40 seconds). A developer pushes a change with a broken unit test. When do they find out?",
+      options: [
+        "After about 40 seconds",
+        "After about 9 minutes, once integration tests have finished and unit tests run",
+        "Immediately, because the compiler catches failing tests",
+        "Never, because integration tests cover the same code",
+      ],
+      answer: 1,
+      why: "Stages run in order, so the cheap high-signal check waits behind the expensive one. Reordering to run unit tests first gives the same failure in under a minute.",
+    },
+    {
+      q: "CI restores ~/.m2/repository with a cache key that is the fixed string maven-cache. A teammate upgrades a dependency. What do you expect over the following weeks?",
+      options: [
+        "The new dependency is never downloaded",
+        "Builds work, but the cache is never refreshed with the new state and every run downloads what is missing again",
+        "The cache is invalidated automatically by Maven",
+        "The build fails with a checksum error",
+      ],
+      answer: 1,
+      why: "Most CI caches are immutable per key: a hit on the fixed key restores the old contents and nothing new is saved. Missing artifacts are downloaded on every run. Key on a hash of pom.xml.",
+    },
+    {
+      q: "A test fails on 1 run in 20 with no code change. The team enables two automatic retries and the failures disappear from the dashboard. What has happened?",
+      options: [
+        "The flaky test is fixed",
+        "The pipeline is now more reliable",
+        "The flakiness is hidden, and a real intermittent bug in that code would now also be hidden",
+        "Nothing, because retries only apply to infrastructure errors",
+      ],
+      answer: 2,
+      why: "Retries change the signal, not the code. If the flakiness comes from a real race, it now ships. Quarantine with an owner, and record every test that needed a retry.",
+    },
+    {
+      q: "CI passes for a commit on Monday. On Thursday, re-running CI for the same commit fails at compile with a new deprecation turned into an error. No commit was made. What is the most likely cause?",
+      options: [
+        "A flaky unit test",
+        "An unpinned tool: the runner's JDK or a plugin resolved to a newer version",
+        "The Git history changed",
+        "The cache key collided with another branch",
+      ],
+      answer: 1,
+      why: "Same source, different result means an input outside the repository changed. Pin the JDK version explicitly, keep Maven in the wrapper and plugin versions in the POM.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Continuous Integration](https://martinfowler.com/articles/continuousIntegration.html), Martin Fowler. The practice, the ten-minute build and staged pipelines.
+- [Continuous integration](https://dora.dev/capabilities/continuous-integration/), DORA. The capability, how to implement it and how to measure it.
+- [Maven Wrapper](https://maven.apache.org/tools/wrapper/), Apache Maven. How the wrapper pins and downloads the Maven version.
+- [Reproducible Builds](https://reproducible-builds.org/docs/), Reproducible Builds project. What makes a build reproducible and how to check it.
+- [Caching dependencies to speed up workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching), GitHub Docs. Cache keys, restore keys and immutability in one CI system.

@@ -131,7 +131,7 @@ Gateways come in a handful of categories. As of late 2026 the feature lists move
 | Managed gateway service | No operations; dashboards on day one | Your prompts and responses pass through another vendor; another processor to approve |
 | Cloud provider's model platform | Several models behind one cloud's identity and billing | Limited to the models that platform offers |
 
-Two documented examples show the shape. LiteLLM's proxy documents per-caller virtual keys with budgets, spend tracking per key and team, and load balancing, fallbacks and retries. Envoy AI Gateway documents token-based rate limiting keyed on user and model, and provider fallback by backend priority. Neither is a recommendation; both show that the core features are commodity.
+Two documented examples show the shape. LiteLLM's proxy documents per-caller virtual keys with budgets, spend tracking per key and team, and load balancing, fallbacks and retries. Agent Router (named Envoy AI Gateway until September 2026, when it moved to the Agentic AI Foundation) documents token-based rate limiting keyed on user and model, and provider fallback by backend priority. Neither is a recommendation; both show that the core features are commodity.
 
 Build your own only when the policy is the product, such as unusual tenant hierarchies or residency rules no product supports, and even then start from an existing proxy. For a full design of a multi-tenant gateway, see the [LLM gateway case study](/case-studies/llm-gateway).
 
@@ -184,7 +184,7 @@ Build your own only when the policy is the product, such as unusual tenant hiera
         "Lower max_tokens to 200",
       ],
       answer: 2,
-      why: "Reserving 9,000 tokens for a request that uses 1,200 admits about an eighth of the real capacity. Reserving a percentile and reconciling gets close to actual use; cutting max_tokens to the average would truncate a large share of answers.",
+      why: "Reserving 9,000 tokens for a request that uses 1,200 admits about 13% of the real capacity. Reserving a percentile and reconciling gets close to actual use; cutting max_tokens to the average would truncate a large share of answers.",
     },
     {
       q: "A streamed answer has sent 400 tokens to the user when the provider connection drops. What should the gateway do?",
@@ -215,6 +215,6 @@ Build your own only when the policy is the product, such as unusual tenant hiera
 
 - [Rate limits](https://developers.openai.com/api/docs/guides/rate-limits), OpenAI API documentation. Request and token limit dimensions, how requests are counted, and retry guidance including disabling nested SDK retries.
 - [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), Claude API documentation. Separate input and output token limits, workspace-level limits and the response headers a gateway can read.
-- [Usage-based rate limiting](https://aigateway.envoyproxy.io/docs/capabilities/traffic/usage-based-ratelimiting), Envoy AI Gateway documentation. Token-based limits keyed on user and model, configured on a general-purpose proxy.
+- [Usage-based rate limiting](https://theagentrouter.ai/docs/capabilities/traffic/usage-based-ratelimiting), Agent Router (formerly Envoy AI Gateway) documentation. Token-based limits keyed on user and model, configured on a general-purpose proxy.
 - [LiteLLM proxy](https://docs.litellm.ai/docs/simple_proxy), LiteLLM documentation. An open-source gateway's take on virtual keys, budgets, spend tracking and fallbacks.
 - [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), Amazon Builders' Library. Why retries amplify load and how retry budgets and jitter contain it.

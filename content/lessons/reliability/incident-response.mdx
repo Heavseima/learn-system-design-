@@ -101,7 +101,7 @@ Every postmortem needs the same parts. Here is a complete short one:
 ```text
 Postmortem: checkout errors, 2026-11-18 (SEV-2)          Owner: R. Okafor
 
-Impact     14:07-14:52 UTC (45 min). 8% of checkout requests returned 500.
+Impact     14:07-14:43 UTC (36 min). 8% of checkout requests returned 500.
            About 2,900 failed checkouts; 61% succeeded on retry. No data lost.
 Detection  SLO burn-rate alert at 14:09, 2 min after onset.
 
@@ -109,7 +109,7 @@ Timeline   13:55 Deploy 4812 reaches 100% (tax rounding refactor)
            14:07 5xx rises on POST /checkout for carts with discounts
            14:09 Page; on-call declares SEV-2 at 14:12, becomes IC
            14:31 Ops lead correlates onset with deploy 4812
-           14:38 Rollback started   14:52 Error rate back to baseline
+           14:38 Rollback started   14:43 Error rate back to baseline
 
 Contributing factors
   - Discounted carts hit an unhandled null in the new rounding code.
@@ -119,7 +119,7 @@ Contributing factors
   - Nobody checked recent deploys until 22 min into the incident.
 
 What went well
-  - Alert fired within 2 minutes. Rollback took 14 minutes, as rehearsed.
+  - Alert fired within 2 minutes. Rollback took 5 minutes, as rehearsed.
 
 Action items
   1. Remove the canary skip option from the pipeline    J. Diaz  2026-12-02
@@ -128,7 +128,7 @@ Action items
   4. Add "check recent changes" to the triage runbook   R. Okafor 2026-11-25
 ```
 
-The figures in the example are invented for illustration. Note what it does: impact in numbers, a timeline that shows where the 45 minutes went (22 of them before anyone looked at deploys), several contributing factors rather than one root cause, and actions that change tools and processes, each with one owner and a date. Track action items like any other work. A postmortem whose actions are never done is a story, not a fix.
+The figures in the example are invented for illustration. Note what it does: impact in numbers, a timeline that shows where the 36 minutes went (22 of them between the page and anyone looking at deploys), several contributing factors rather than one root cause, and actions that change tools and processes, each with one owner and a date. Track action items like any other work. A postmortem whose actions are never done is a story, not a fix.
 
 ## Healthy on-call
 

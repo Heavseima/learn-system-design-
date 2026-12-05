@@ -104,7 +104,7 @@ ORDER BY next_run_at LIMIT 500 FOR UPDATE SKIP LOCKED;
 <ArchDiagram
   title="From a due schedule to a finished run"
   nodes={[
-    { id: "sched", label: "Scheduler (3 replicas)", kind: "service", col: 2, row: 1, note: "claim due rows" },
+    { id: "sched", label: "Scheduler (3 replicas)", kind: "service", col: 2, row: 1 },
     { id: "db", label: "Postgres", kind: "database", col: 2, row: 2, note: "schedules, runs" },
     { id: "disp", label: "Fair dispatcher", kind: "service", col: 3, row: 2, note: "per-tenant caps" },
     { id: "broker", label: "Work queue", kind: "queue", col: 4, row: 2 },

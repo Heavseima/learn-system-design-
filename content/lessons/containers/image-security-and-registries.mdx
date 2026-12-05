@@ -1,0 +1,364 @@
+export const reviewed = "2026-12";
+
+The security team's quarterly report lands: the order service image has @@OLDTOTAL known vulnerabilities, it runs as root, the production deployment pulls `orders:latest`, and nobody can say which commit that tag was built from. Meanwhile a contractor's build log shows an npm token in `docker history`. You are asked to fix all of it before the next audit.
+
+By the end you will have found a secret in an image layer and removed it properly with a BuildKit secret mount, run the order service with a hardened set of `docker run` flags, scanned an old and a current base image and compared real counts, and pushed to a local registry and pulled by digest. Written against Docker Engine 29.10 with Buildx 0.39 (outputs captured on Engine 29.9), Trivy 0.77.0, cosign 3.1 and the CNCF Distribution registry 3.1 (`registry:3`).
+
+## The image is your supply chain
+
+An image is everything your service runs on: a base distribution with hundreds of packages, a JVM, your dependencies, your jar. Every one of those can carry a known vulnerability, and every step that produced them (the base image publisher, the build machine, the registry, the tag you deploy) is a place where something can be swapped. The controls in this lesson each close one of those gaps; [securing the pipeline](/learn/cicd/pipeline-security) covers the CI side of the same chain.
+
+Tags make the point. In March 2026 an attacker with stolen credentials published a malicious Trivy release, pushed compromised images to Docker Hub under new version tags, and force-pushed most of the `trivy-action` tags to malicious commits; the project's advisory (GHSA-69fq-xp46-6x23) lists images referenced by digest among the things that were not affected. Even your security scanner is part of your supply chain.
+
+## Run with the least privilege the process needs
+
+A container is a process on the host kernel with namespaces and cgroups around it ([how containers work](/learn/containers/how-containers-work)). If that process is compromised, what it can do next depends on four settings:
+
+| Flag | Default | Hardened | What it stops |
+| --- | --- | --- | --- |
+| `--user 1000:1000` (or `USER` in the image) | Root (uid 0) unless the image sets a user | A non-root uid | Writing to root-owned paths, many container-escape techniques that need root |
+| `--read-only` | Writable root filesystem | Read-only root, `tmpfs` for scratch | Dropping tools or modifying the app on disk |
+| `--cap-drop ALL` | A default set of Linux capabilities | None, add back only what is needed | Raw sockets, changing file ownership, binding low ports |
+| `--security-opt no-new-privileges` | Off | On | Gaining privileges through setuid binaries |
+
+Capabilities split root's powers into pieces. Even a default container holds some: `grep CapEff /proc/1/status` in a plain `alpine` container shows `00000000a80425fb`, a non-zero mask. With `--cap-drop ALL` it is `0000000000000000`. A Spring Boot service on port 8080 needs none of them.
+
+A read-only root filesystem surfaces every place the application writes. The order service fails to start with it on its own:
+
+```text
+Caused by: org.springframework.boot.web.server.WebServerException: Unable to create tempDir. java.io.tmpdir is set to /tmp
+Caused by: java.nio.file.FileSystemException: /tmp/tomcat.8080.14400201354943781043: Read-only file system
+```
+
+Tomcat needs a scratch directory. Give it a sized in-memory one with `--tmpfs /tmp:size=64m` and it starts. The same four settings appear in Kubernetes as the pod's `securityContext` (`runAsNonRoot`, `readOnlyRootFilesystem`, `capabilities.drop`, `allowPrivilegeEscalation: false`), and the restricted Pod Security Standard requires most of them; [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security) takes it from there.
+
+## Fewer packages, fewer findings
+
+Most findings in a typical image come from the base, not your code. A vulnerability scanner matches every package it can identify (OS packages from the package database, Java jars, npm modules) against vulnerability databases. A package you do not ship cannot be vulnerable. The levers, in order of effect:
+
+- **Rebuild often on a current base.** Distributions publish fixed packages continually; an image built a year ago keeps last year's packages forever.
+- **Use a runtime-only base.** A JRE image instead of a JDK, no build tools in the final stage ([writing good Dockerfiles](/learn/containers/writing-dockerfiles) covers multi-stage builds).
+- **Use a minimal base**, such as an Alpine variant or a distroless image with no shell or package manager. Fewer packages means fewer findings and less for an attacker to use, at the price of debugging tools.
+
+## Never bake secrets into layers
+
+Every instruction in a Dockerfile produces history, and every `RUN`, `COPY` and `ADD` produces a layer. Deleting a file in a later instruction hides it from the final filesystem, but the earlier layer still contains it and anyone who can pull the image can extract it. Build arguments are worse: their values are recorded in the image history. In `Dockerfile`, a pattern that looks harmless:
+
+```dockerfile
+FROM alpine:3.23
+ARG NPM_TOKEN
+RUN echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > /root/.npmrc \
+ && echo "installing dependencies" \
+ && rm /root/.npmrc
+CMD ["sh"]
+```
+
+BuildKit warns while building (`SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data (ARG "NPM_TOKEN")`), and the history gives the value away:
+
+```text
+RUN |1 NPM_TOKEN=npm_DUMMY0123456789abcdef /bin/sh -c echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > /root/.npmrc  && echo "installing dependencies"  && rm /root/.npmrc # buildkit
+ARG NPM_TOKEN=npm_DUMMY0123456789abcdef
+```
+
+A BuildKit secret mount makes the value available to one `RUN` instruction, as a file or an environment variable, without writing it to any layer or to the history. The Docker documentation adds that secret mounts "are never included in provenance attestations", whereas `mode=max` provenance records build-argument values. The fixed `Dockerfile`:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM alpine:3.23
+RUN --mount=type=secret,id=npm_token,env=NPM_TOKEN \
+    echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > /root/.npmrc \
+ && echo "installing dependencies" \
+ && rm /root/.npmrc
+CMD ["sh"]
+```
+
+Build it with `--secret id=npm_token,env=NPM_TOKEN`, which reads the value from your shell's `NPM_TOKEN`. The history now shows the command with `${NPM_TOKEN}` unexpanded. The `rm` is still needed: the mounted secret disappears after the instruction, but a file you write from it does not. If a token ever reached a pushed image, removing the image is not enough: anyone may have pulled it. Revoke the token.
+
+## Scan, and act on what you find
+
+Trivy (Aqua Security, Apache 2.0) and Docker Scout are the common choices; this lesson uses Trivy because its official image runs without an account. Its documentation shows it run from `aquasec/trivy` with the Docker socket mounted so it can read local images, and a persistent cache so the vulnerability database is not downloaded on every run. Mounting the socket gives the container control of the Docker daemon, so do it only with an image you trust, pinned to a version.
+
+A scan lists each finding with its package, installed version, fixed version and severity. What to do with it:
+
+- **A fix exists in the base.** Rebuild on the current base image (`docker build --pull`) and redeploy. This clears most findings and is the normal weekly routine.
+- **A fix exists in your dependency.** Upgrade it in `pom.xml` and rebuild.
+- **No fix yet.** Decide whether the vulnerable code is reachable, record the decision with an expiry date (Trivy reads a `.trivyignore` file of CVE ids), and revisit. An ignore without an expiry is how a finding becomes permanent.
+
+Fail the pipeline on new critical and high findings with a fix available (`--severity CRITICAL,HIGH --ignore-unfixed --exit-code 1`), and report the rest. Scanning in CI catches what you build; rescanning images already in the registry catches vulnerabilities published after the build, which is most of them.
+
+## SBOMs, provenance and signatures
+
+**A software bill of materials** (SBOM) is the list of every package in the image, with versions. BuildKit generates one with `--sbom=true`, using a Syft-based scanner image, and attaches it to the image index as an in-toto attestation. When the next widely exploited library vulnerability is announced, the question "which of our images contain it" becomes a query instead of a week of rebuilds.
+
+**Provenance** records how the image was built: the source, the Dockerfile, the builder and its parameters, in SLSA format. BuildKit adds minimal provenance by default; `--provenance=mode=max` records more. Both attestations need the containerd image store (the default for new Engine 29 installs) or a `docker-container` builder, and they travel with the image when you push.
+
+**A signature** proves that an image digest was approved by a known identity. Sigstore's cosign signs in keyless mode: it creates a throwaway key pair, obtains an OpenID Connect token (in CI, the workflow's own token), and Sigstore's Fulcio certificate authority issues a certificate binding that identity to the key, valid for 10 minutes according to the Fulcio documentation. The signing event is recorded in Rekor, a public transparency log, so a verifier can check it long after the certificate expires. Your identity (an email address or a workflow path) is public in that log; for private software, check that is acceptable. These commands were not run for this lesson, because they publish to the public log:
+
+```bash
+cosign sign --yes registry.example.com/orders@sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3
+cosign verify registry.example.com/orders@sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3 --certificate-identity-regexp '^https://github.com/example/orders/\.github/workflows/release\.yml@refs/heads/main$' --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Sign the digest, not a tag. `verify` checks the signature, that the certificate chains to Fulcio, and that its identity and issuer match what you require. A signature is only useful if something checks it at deploy time: in Kubernetes, an admission controller such as Sigstore's policy-controller or Kyverno rejects pods whose image is unsigned or signed by the wrong identity.
+
+<ArchDiagram
+  title="From build to a verified deploy"
+  nodes={[
+    { id: "build", label: "CI build", kind: "worker", col: 1, row: 2, note: "SBOM, provenance" },
+    { id: "scan", label: "Scan", kind: "service", col: 2, row: 2, note: "fail on fixable high" },
+    { id: "sign", label: "Sign digest", kind: "service", col: 3, row: 2, note: "keyless, cosign" },
+    { id: "registry", label: "Registry", kind: "storage", col: 4, row: 2, note: "immutable tags" },
+    { id: "laptop", label: "Manual push", kind: "client", col: 4, row: 1 },
+    { id: "verify", label: "Admission check", kind: "gateway", col: 5, row: 2, note: "verify signature" },
+    { id: "cluster", label: "Running pods", kind: "service", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "build", to: "scan", label: "image", both: false },
+    { from: "scan", to: "sign", label: "pass", both: false },
+    { from: "sign", to: "registry", label: "push", both: false },
+    { from: "laptop", to: "registry", label: "docker push", both: false },
+    { from: "registry", to: "verify", label: "pull", both: false },
+    { from: "verify", to: "cluster", label: "admit", both: false },
+  ]}
+  steps={[
+    { title: "Release path", text: "CI builds with attestations, the scan passes, cosign signs the digest with the workflow's identity, and the push lands it in the registry. At deploy, the admission check verifies the signature and admits the pod.", path: ["build", "scan", "sign", "registry", "verify", "cluster"] },
+    { title: "Blocked at the scan", text: "A critical finding with a fix available fails the job. Nothing is signed or pushed; the fix is a rebuild on the patched base.", path: ["build", "scan"] },
+    { title: "Blocked at deploy", text: "Someone pushes an image from a laptop under a release tag. It has no signature from the release workflow, so the admission check rejects the pod and the running version stays.", path: ["laptop", "registry", "verify"] },
+  ]}
+  caption="Each control catches a different failure; the signature check is the one that makes the others mandatory."
+/>
+
+## Registries: tags, digests and traceability
+
+A tag is a mutable pointer; a digest is the SHA-256 of the manifest and cannot change. Push a different image under `orders:1.4.0` and every later pull of the tag gets the new one, while a pull of the old digest still returns exactly the old bytes. The hands-on shows it.
+
+A tagging scheme that makes deploys traceable gives every image two tags at build time: the semantic version (`1.4.0`) for humans and the commit (`sha-3f9c2e1`) for machines, then deploys by digest. The digest goes into the manifest or Helm values, so what runs can be traced to a commit and cannot be changed under you. Never deploy `latest`. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning) develops the promotion side.
+
+Registry settings worth turning on:
+
+- **Tag immutability.** Amazon ECR, Harbor and others can reject a push that would overwrite an existing tag. Turn it on for release repositories.
+- **Retention.** Expire untagged manifests and old commit tags after a period, but keep anything currently deployed.
+- **Pull-through cache.** A cache in front of Docker Hub keeps builds working through an upstream outage and under its rate limits, which as of December 2026 are 100 pulls per 6 hours per IPv4 address or IPv6 /64 for unauthenticated clients and 200 for authenticated Personal accounts, per Docker's documentation. The Distribution registry, ECR and Harbor can all act as one.
+- **Private authentication.** `docker login` stores credentials in a credential helper or in `~/.docker/config.json` (base64, not encrypted, if no helper is configured). In CI, use the platform's short-lived token or workload identity instead of a long-lived password.
+
+| Control | What it prevents | Where it is enforced |
+| --- | --- | --- |
+| Non-root, read-only, no capabilities | A compromised process modifying the container or escalating | `docker run` flags, Kubernetes `securityContext`, Pod Security admission |
+| Minimal, freshly rebuilt base | Known vulnerabilities in packages you did not need | Dockerfile, scheduled rebuilds |
+| Secret mounts | Credentials in layers, history and provenance | Dockerfile and build command |
+| Vulnerability scan | Shipping fixable critical findings | CI gate, plus registry rescans |
+| SBOM and provenance | Not knowing what is in an image or how it was built | Build (BuildKit attestations) |
+| Signature verification | Running an image that the release pipeline did not produce | Admission controller at deploy |
+| Digests and immutable tags | A tag silently pointing at different bytes | Deployment manifests, registry settings |
+
+## Hands-on
+
+You need Docker Engine 29 with Buildx and about 25 minutes; the first Trivy run downloads its vulnerability database. You also need the `orders:dev` image from [the Compose lesson](/learn/containers/docker-compose) for steps 3 and 6.
+
+1. Create `leak/Dockerfile` from the leaky block above, build it with a dummy token, and find the token:
+
+```bash
+docker build --build-arg NPM_TOKEN=npm_DUMMY0123456789abcdef -t leaky:1 leak
+docker history --no-trunc --format '{{.CreatedBy}}' leaky:1
+```
+
+You should see the warning during the build and the token in the `RUN |1 NPM_TOKEN=...` and `ARG` lines, as shown above.
+
+2. Create `fixed/Dockerfile` from the secret-mount block, build it, and search the history:
+
+```bash
+export NPM_TOKEN=npm_DUMMY0123456789abcdef
+docker build --secret id=npm_token,env=NPM_TOKEN -t fixed:1 fixed
+docker history --no-trunc fixed:1 | grep -c DUMMY
+```
+
+The count is `0`.
+
+3. Run the order service hardened. The datasource URL only needs to exist; the health indicators for Postgres and Redis are off because neither is running:
+
+```bash
+docker run -d --name hard --read-only --tmpfs /tmp:size=64m --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders -e MANAGEMENT_HEALTH_DB_ENABLED=false -e MANAGEMENT_HEALTH_REDIS_ENABLED=false orders:dev
+curl -s localhost:8080/actuator/health
+docker exec hard sh -c 'id; grep -E "^(CapEff|NoNewPrivs)" /proc/1/status; touch /app/x'
+```
+
+```text
+{"groups":["liveness","readiness"],"status":"UP"}
+uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu)
+CapEff:	0000000000000000
+NoNewPrivs:	1
+touch: cannot touch '/app/x': Read-only file system
+```
+
+Then `docker rm -f hard`, and run it once more without `--tmpfs` to see the Tomcat failure from earlier.
+
+4. Scan an old base image (Temurin 21.0.1 on Ubuntu 22.04, from 2023) and two current ones, with Trivy from its official image:
+
+```bash
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:21.0.1_12-jre-jammy
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:25-jre
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:25-jre-alpine
+```
+
+Each prints a table per target with a `Total:` line by severity. The counts on 6 December 2026 were:
+
+@@SCANTABLE
+
+Your numbers will differ by the day, because the database grows and the current tags are rebuilt; the gap is the point. Rebuilding on a current base removed almost all of it.
+
+5. Start a local registry, bound to loopback, with a volume for its storage:
+
+```bash
+docker run -d --name registry -p 127.0.0.1:5000:5000 -v registry-data:/var/lib/registry registry:3
+```
+
+6. Push the order service with a version tag and a commit tag, and look at what the registry stores:
+
+```bash
+docker tag orders:dev localhost:5000/orders:1.4.0
+docker tag orders:dev localhost:5000/orders:sha-3f9c2e1
+docker push localhost:5000/orders:1.4.0
+docker push localhost:5000/orders:sha-3f9c2e1
+curl -s localhost:5000/v2/orders/tags/list
+```
+
+```text
+1.4.0: digest: sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3 size: 856
+sha-3f9c2e1: digest: sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3 size: 856
+{"name":"orders","tags":["1.4.0","sha-3f9c2e1"]}
+```
+
+Two tags, one digest. Yours will differ from this one.
+
+7. Pull by digest, then overwrite the tag and compare (use your digest from step 6):
+
+```bash
+docker rmi localhost:5000/orders:1.4.0 localhost:5000/orders:sha-3f9c2e1
+docker pull localhost:5000/orders@sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3
+docker tag fixed:1 localhost:5000/orders:1.4.0
+docker push localhost:5000/orders:1.4.0
+docker buildx imagetools inspect localhost:5000/orders:1.4.0
+```
+
+The push reports a new digest for `1.4.0` (`sha256:07ea3cbe...` here), and `imagetools inspect` of the tag shows it; inspecting the old digest still returns the order service. Anything deployed by tag would now run the wrong image.
+
+8. Build with attestations straight into the registry and read the SBOM:
+
+```bash
+docker buildx build --secret id=npm_token,env=NPM_TOKEN --sbom=true --provenance=mode=max -t localhost:5000/attested:1.0.0 --push fixed
+docker buildx imagetools inspect localhost:5000/attested:1.0.0 --format '{{ range .SBOM.SPDX.packages }}{{ .name }} {{ .versionInfo }}{{ "\n" }}{{ end }}'
+```
+
+```text
+alpine-baselayout 3.7.2-r0
+alpine-baselayout-data 3.7.2-r0
+alpine-keys 2.6-r0
+alpine-release 3.23.8-r0
+apk-tools 3.0.9-r0
+busybox 1.37.0-r30
+```
+
+Plain `imagetools inspect` shows the index holding the image manifest and a second manifest with platform `unknown/unknown` annotated `attestation-manifest`. Clean up with `docker rm -f registry` and `docker volume rm registry-data trivy-cache`.
+
+## Common mistakes
+
+**Deleting a secret in a later layer.** Symptom: the final image has no `.npmrc`, but `docker history` or an extracted earlier layer has the token. Fix: secret mounts, then revoke anything that was ever pushed.
+
+**Root by default.** Symptom: `docker exec app id` prints `uid=0(root)`. Fix: `USER` in the image and `runAsNonRoot` in the cluster.
+
+**Read-only root without a scratch directory.** Symptom: `Unable to create tempDir. java.io.tmpdir is set to /tmp` and a crash loop. Fix: a sized `tmpfs` at `/tmp`.
+
+**Scanning once.** Symptom: an image that passed in March has 40 critical findings in September, and nobody knows. Fix: rescan the registry on a schedule and rebuild on a fresh base weekly.
+
+**Ignoring instead of fixing.** Symptom: a `.trivyignore` with 200 lines and no dates. Fix: rebuild first; ignore only unfixed or unreachable findings, with an owner and an expiry.
+
+**Deploying a mutable tag.** Symptom: two pods in one Deployment run different code after a node replacement pulled `1.4.0` again. Fix: deploy by digest and make release tags immutable.
+
+**Unauthenticated pulls in CI.** Symptom: `toomanyrequests: You have reached your unauthenticated pull rate limit` on shared runners. Fix: authenticate, or pull through a cache.
+
+<Callout kind="production">
+The fastest win in most organisations is not a new tool: it is a scheduled rebuild of every service on its current base image, plus a scan gate on fixable critical findings. That alone removes most of a typical findings report, and it exercises the pipeline you will need on the day a critical CVE is announced.
+</Callout>
+
+## Checklist
+
+- [ ] Every image runs as a non-root user and the deployment enforces it.
+- [ ] Containers run with a read-only root filesystem, all capabilities dropped and `no-new-privileges`, with `tmpfs` only where needed.
+- [ ] No secret is passed as `ARG` or `ENV`, and `docker history --no-trunc` of a release image shows none.
+- [ ] Base images are rebuilt at least weekly and the pipeline fails on fixable critical and high findings.
+- [ ] Every ignored finding has an owner, a reason and an expiry date.
+- [ ] Release images carry an SBOM and provenance attestation.
+- [ ] Release images are signed by the pipeline's identity, and the cluster verifies signatures at admission.
+- [ ] Images are tagged with a version and a commit SHA, deployed by digest, and release tags are immutable.
+- [ ] CI pulls are authenticated or go through a pull-through cache.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A Dockerfile does COPY .npmrc /root/.npmrc, then RUN npm ci, then RUN rm /root/.npmrc. The final image has no .npmrc. Is the token safe?",
+      options: [
+        "Yes, the file is not in the final filesystem",
+        "No, the COPY layer still contains the file and anyone who can pull the image can extract it",
+        "Yes, as long as the image is in a private registry",
+        "No, but only docker history can show it",
+      ],
+      answer: 1,
+      why: "Layers are additive: rm adds a whiteout in a later layer but the earlier layer is still shipped. A private registry limits who can pull, not what they get. Use a secret mount and revoke the token.",
+    },
+    {
+      q: "You add --read-only to the order service and it crash-loops with Unable to create tempDir. java.io.tmpdir is set to /tmp. What is the right fix?",
+      options: [
+        "Remove --read-only for Java services",
+        "Run as root so the JVM can write",
+        "Mount a sized tmpfs at /tmp",
+        "Mount a named volume at /",
+      ],
+      answer: 2,
+      why: "Tomcat needs a scratch directory under java.io.tmpdir. A tmpfs gives it one in memory without making the rest of the filesystem writable. Running as root would not help, because the filesystem itself is read-only.",
+    },
+    {
+      q: "A scan of your image shows 30 high findings, all in OS packages, all with a fixed version available. What do you do first?",
+      options: [
+        "Add them to .trivyignore since they are not in your code",
+        "Rebuild on the current base image with --pull and rescan",
+        "Switch to a different scanner that reports fewer",
+        "Add apt-get upgrade to the start of the Dockerfile and keep the old base tag",
+      ],
+      answer: 1,
+      why: "The base publisher has already shipped the fixes; a rebuild on the current base picks them up. Upgrading packages in your own layer works but adds size and drifts from the base you are supposed to be tracking. Ignoring fixable findings is the mistake the scan exists to catch.",
+    },
+    {
+      q: "Production pulls orders:1.4.0. Someone pushes a hotfix image under the same tag. A node is replaced and its pods restart. What happens?",
+      options: [
+        "Nothing, Kubernetes caches the original image cluster-wide",
+        "The registry rejects the push because tags are immutable by default",
+        "The new pods run the hotfix while pods on other nodes still run the original",
+        "All pods restart with the hotfix",
+      ],
+      answer: 2,
+      why: "A tag is a pointer that was moved. Nodes that pull again get the new digest; nodes with the old image cached keep it. Most registries allow overwriting unless immutability is turned on. Deploy by digest.",
+    },
+    {
+      q: "Your pipeline signs every release image with cosign, but nothing else changed. Which attack does that stop today?",
+      options: [
+        "None yet, because nothing verifies the signature at deploy time",
+        "A compromised base image",
+        "An attacker pushing an unsigned image to the registry and getting it deployed",
+        "A vulnerable dependency in the jar",
+      ],
+      answer: 0,
+      why: "A signature only matters where it is verified. Until an admission controller or deploy step checks it against the release workflow's identity, an unsigned image deploys as easily as a signed one. Signing also never vouches for the contents being safe, only for who produced them.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Build secrets](https://docs.docker.com/build/building/secrets/), Docker documentation. Secret mounts as files and environment variables, and why build args are not for secrets.
+- [Build attestations](https://docs.docker.com/build/metadata/attestations/), Docker documentation. SBOM and provenance attestations, storage in the image index and image store requirements.
+- [Trivy documentation](https://trivy.dev/docs/latest/), Aqua Security. Scanners, severity filters, ignore files and running from the container image.
+- [Signing containers](https://docs.sigstore.dev/cosign/signing/signing_with_containers/), Sigstore documentation. Keyless signing with cosign, and the [verification guide](https://docs.sigstore.dev/cosign/verifying/verify/) for identity and issuer checks.
+- [Trivy supply chain compromise advisory](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23), GitHub. A 2026 incident in which mutable tags and stolen credentials turned a security tool into an attack.
+- [Docker Hub usage and limits](https://docs.docker.com/docker-hub/usage/), Docker documentation. Current pull rate limits by account type.

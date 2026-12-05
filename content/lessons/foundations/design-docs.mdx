@@ -79,7 +79,7 @@ Status: Accepted, 2026-12-03. Design doc: notifications-v2.
 Order notifications are sent by a nightly cron job, so customers wait up to
 24 hours. Target: 95% sent within 60 s of the order. Peak is estimated at
 200 notifications per second. The orders Postgres primary runs at 30% CPU at
-peak. Nobody on the team has operated Kafka or SQS in production.
+peak. Nobody on the team has operated Kafka in production.
 
 ## Decision
 Insert a row into notification_jobs in the same transaction as the order.
@@ -196,12 +196,12 @@ Write each comment as a question or a concrete risk with a consequence ("if the 
     {
       q: "Which sentence in a design doc best defends choosing a single-region deployment?",
       options: [
+        "Single region meets the 99.9% SLO by the dependency arithmetic in section 4; we give up surviving a region outage; we revisit if an enterprise contract requires regional failover",
         "Single region is simpler and good enough for now",
         "Multi-region is over-engineering for our scale",
-        "Single region meets the 99.9% SLO by the dependency arithmetic in section 4; we give up surviving a region outage; we revisit if an enterprise contract requires regional failover",
         "Most companies start in one region",
       ],
-      answer: 2,
+      answer: 0,
       why: "It states the requirement as a number, names the cost and gives a reversal trigger, so a reviewer can check the input instead of arguing taste. The others are adjectives or appeals to what others do.",
     },
   ]}

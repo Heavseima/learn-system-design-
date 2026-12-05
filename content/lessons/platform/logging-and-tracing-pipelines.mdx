@@ -1,0 +1,464 @@
+export const reviewed = "2026-12";
+
+The order service now runs as 12 pods across 4 nodes. When a customer reports a failed checkout, the on-call engineer runs `kubectl logs` against each pod in turn, finds that two of them were replaced since the incident and their logs are gone, and gives up. Meanwhile finance has noticed the hosted log vendor's invoice doubled after someone switched a package to debug. You are asked to build the pipeline properly: every log and span leaves the cluster through one controlled path, one request can be followed from its trace to its log lines, personal data is stripped before it is stored, and the bill has levers.
+
+By the end you will have run that pipeline locally: the order service sending traces and logs over OTLP to an OpenTelemetry Collector, which tail-samples traces into Jaeger and ships logs to Loki. You will find one request's logs from its trace id, delete a personal field in the Collector and prove it is gone, and stop the log backend to watch what the pipeline does. Written against OpenTelemetry Collector contrib 0.166, Jaeger 2.23, Loki 3.7, Spring Boot 4.2 on Java 25, and the Kubernetes 1.37 documentation.
+
+Why each signal exists and what head and tail sampling trade is covered in [observability](/learn/reliability/observability). This lesson builds the plumbing.
+
+## Logs start as JSON on stdout
+
+The application's job is small: write one JSON object per line to stdout, and nothing to files. The platform's job is everything after that. A service that writes files inside the container loses them when the pod is replaced, and one that ships logs itself couples every deploy to the log vendor.
+
+Spring Boot 4.2 writes structured logs with one property. Because this lesson also adds an OpenTelemetry appender, the Logback configuration is explicit. In `src/main/resources/logback-spring.xml`:
+
+```xml
+<configuration>
+  <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+  <include resource="org/springframework/boot/logging/logback/structured-console-appender.xml"/>
+
+  <appender name="OTEL" class="io.opentelemetry.instrumentation.logback.appender.v1_0.OpenTelemetryAppender">
+    <captureKeyValuePairAttributes>true</captureKeyValuePairAttributes>
+  </appender>
+
+  <root level="INFO">
+    <appender-ref ref="CONSOLE"/>
+    <appender-ref ref="OTEL"/>
+  </root>
+</configuration>
+```
+
+Include Boot's `structured-console-appender.xml`, not `console-appender.xml`: with the second, Boot ignores `logging.structured.format.console` and you get plain text lines (we did, the first time). In `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+logging.structured.format.console=ecs
+management.tracing.sampling.probability=1.0
+management.opentelemetry.otlp.endpoint=http://localhost:4318
+management.otlp.metrics.export.enabled=false
+```
+
+`management.opentelemetry.otlp.endpoint` is the shared OTLP endpoint in Boot 4; Boot appends `/v1/traces` and `/v1/logs`. Metrics stay with Prometheus, as in [monitoring with Prometheus and Grafana](/learn/platform/monitoring-with-prometheus-and-grafana), so OTLP metric export is off. Sampling is 1.0 because the Collector decides what to keep. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) covers `spring-boot-starter-opentelemetry` itself.
+
+One log line, written with SLF4J's key-value API so the fields stay fields. In `OrderService.java`, the `place` method becomes:
+
+```java
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        Order order = new Order(orders.nextId(), customerId, lineItems,
+                Order.Status.NEW, Instant.now());
+        orders.save(order);
+        log.atInfo()
+                .addKeyValue("order.id", order.id())
+                .addKeyValue("customer.id", customerId)
+                .log("order placed");
+        return order;
+    }
+```
+
+with `private static final Logger log = LoggerFactory.getLogger(OrderService.class);` (from `org.slf4j`) at the top of the class. On stdout that line is:
+
+```text
+{"@timestamp":"2026-12-05T18:29:21.201035146Z","log":{"level":"INFO","logger":"com.example.orders.OrderService"},"process":{"pid":1,"thread":{"name":"http-nio-8080-exec-1"}},"service":{"name":"orders","version":"0.0.1-SNAPSHOT"},"message":"order placed","traceId":"a4733a44e9d48ec0c72f87e01dc8dace","spanId":"53f8fb0885279948","order":{"id":20},"customer":{"id":"c-42"},"ecs":{"version":"8.11"}}
+```
+
+The `traceId` comes from Micrometer Tracing's MDC entry: the line was written inside the request's span. That id is the join key for everything that follows.
+
+## How logs leave a Kubernetes node
+
+The Kubernetes logging documentation describes the path. The container runtime captures each container's stdout and stderr and, by default, the kubelet has it write them to files under `/var/log/pods` on the node. The kubelet rotates them at `containerLogMaxSize` (default 10Mi), keeping `containerLogMaxFiles` (default 5). `kubectl logs` reads only the latest file, and when a pod is evicted its logs go with it. So the files are a buffer, not storage.
+
+The documentation recommends a **node logging agent** run as a DaemonSet: one pod per node, mounting the log directory read-only, tailing every file and forwarding lines. With the OpenTelemetry Collector as the agent, the receiver is `file_log` (in 0.166 the components are named `file_log`, `k8s_attributes` and `load_balancing`; older configs use names without the underscore). From the OpenTelemetry Kubernetes documentation:
+
+```yaml
+receivers:
+  file_log:
+    include:
+      - /var/log/pods/*/*/*.log
+    exclude:
+      - /var/log/pods/*/otel-collector/*.log
+    start_at: end
+    include_file_path: true
+    operators:
+      - type: container
+        id: container-parser
+```
+
+The `container` operator strips the runtime's line prefix and reassembles lines split by the runtime. The `k8s_attributes` processor then adds `k8s.namespace.name`, `k8s.pod.name` and `k8s.node.name`, which needs a ClusterRole to read pods and namespaces. Without the exclude, the agent reads its own log, logs that it read it, and loops. This snippet was checked against the documentation, not run here.
+
+A service can also send logs over OTLP directly, as the hands-on does. Many teams do both: OTLP for application logs, which carry trace ids as fields, and the file agent for everything else on the node.
+
+## The Collector: receivers, processors, exporters, pipelines
+
+The Collector is one binary assembled from components. **Receivers** accept data (OTLP, files, Prometheus scrapes). **Processors** change or drop it in order. **Exporters** send it on. A **pipeline** names one signal and wires receivers through processors to exporters; nothing runs unless a pipeline uses it. The complete configuration the hands-on runs, in `otel/collector.yaml`, starts with the receiver and processors:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+  tail_sampling:
+    decision_wait: 10s
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: keep-slow
+        type: latency
+        latency: { threshold_ms: 500 }
+      - name: some-of-the-rest
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+```
+
+The rest of the same file: two exporters, each batching through its sending queue, and the two pipelines that wire everything together.
+
+```yaml
+exporters:
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+    sending_queue:
+      batch: {}
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+    sending_queue:
+      batch: {}
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, tail_sampling]
+      exporters: [otlp_grpc/jaeger]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_http/loki]
+```
+
+`type/name` gives two instances of one component different settings. The receiver binds `0.0.0.0` because other containers send to it; the Collector's default is `localhost`, which is the safer choice when the sender is on the same host. Jaeger 2 and Loki 3 both accept OTLP natively, so no vendor-specific exporter is involved.
+
+The processors that matter:
+
+| Processor | What it does | Where it goes |
+| --- | --- | --- |
+| `memory_limiter` | Refuses data when the heap passes the limit, so the Collector applies backpressure instead of being OOM-killed | First in every pipeline |
+| Batching | Groups records into fewer, larger exports | `sending_queue.batch` on each exporter; the `batch` processor is deprecated as of 0.166 |
+| `attributes` or `redaction` | Deletes, hashes or masks attributes before they are stored | Before any exporter that leaves your trust boundary |
+| `tail_sampling` | Holds each trace for `decision_wait`, then keeps it if any policy matches | Traces only, on the gateway |
+| `k8s_attributes` | Adds pod, namespace and node metadata | On the agent, near the source |
+
+The batch processor's README marks it deprecated for all signals and recommends exporter-level batching, which is why the config has `sending_queue: batch: {}` and no `batch` processor. Most configurations you find online still use it.
+
+### Agent and gateway, and why tail sampling needs both
+
+The **agent** pattern runs a Collector on every node (or as a sidecar): close to the source, cheap, and aware of which pod sent what. The **gateway** pattern runs a central pool behind a Service: one place to hold credentials, redact, sample and route. Production usually runs both.
+
+Tail sampling forces the shape. The processor can only decide about a trace when it holds all of its spans, and a trace's spans come from many pods on many nodes. The tail sampling README therefore recommends two layers: a first layer whose `load_balancing` exporter routes by trace id (its default `routing_key` for spans), and a second layer that samples. With plain round-robin to a pool of three gateways, each sees a third of every trace, keeps "errors" it can see, and stores fragments.
+
+<ArchDiagram
+  title="Logs and traces from a pod to their backends"
+  nodes={[
+    { id: "app", label: "Order service pod", kind: "service", col: 1, row: 2, note: "JSON stdout + OTLP" },
+    { id: "files", label: "Node log files", kind: "storage", col: 1, row: 4, note: "/var/log/pods" },
+    { id: "agent", label: "Node agent", kind: "worker", col: 2, row: 2, note: "DaemonSet collector" },
+    { id: "gateway", label: "Gateway collectors", kind: "worker", col: 3, row: 2, note: "redact, tail sample" },
+    { id: "traces", label: "Jaeger", kind: "database", col: 5, row: 1 },
+    { id: "logs", label: "Loki", kind: "database", col: 5, row: 3, note: "chunks in S3" },
+  ]}
+  edges={[
+    { from: "app", to: "agent", label: "OTLP" },
+    { from: "app", to: "files", label: "stdout" },
+    { from: "files", to: "agent", label: "tail files" },
+    { from: "agent", to: "gateway", label: "by trace" },
+    { from: "gateway", to: "traces", label: "spans" },
+    { from: "gateway", to: "logs", label: "logs", via: "v" },
+  ]}
+  steps={[
+    { title: "A traced request", text: "The SDK exports spans over OTLP to the node agent, whose load_balancing exporter sends every span of one trace to the same gateway. The gateway waits 10 s, keeps the trace if it errored, was slow or won the 10% draw.", path: ["app", "agent", "gateway", "traces"] },
+    { title: "A log line", text: "The JSON line lands in a file under /var/log/pods; the agent tails it, adds pod metadata, and forwards it. The gateway deletes customer.id before Loki stores it.", path: ["app", "files", "agent", "gateway", "logs"] },
+    { title: "Log backend outage", text: "Loki stops answering. The gateway's exporter retries with backoff and holds batches in its in-memory queue; when the queue fills, new data is dropped and counted, and memory_limiter pushes back on the agent.", path: ["agent", "gateway", "logs"] },
+  ]}
+  caption="The gateway is the one place that sees whole traces and holds the backend credentials; the agent is the one place that knows which pod sent what."
+/>
+
+## Correlating a log line with its trace
+
+OTLP log records carry `trace_id` and `span_id` as fields of the record, not as text, so any backend can join on them. Loki stores them as structured metadata, and LogQL filters on them directly:
+
+```text
+{service_name="orders"} | trace_id="5b4a3ea9dff9a9614bc0d31fb9bcc37d"
+```
+
+`{service_name="orders"}` selects streams by indexed labels; `| trace_id=...` filters lines within them. The order matters for cost: Loki indexes only labels, so the stream selector narrows the data it scans and the filter does the rest. In Grafana, a Loki data source with a derived field on `trace_id` turns every log line into a link to the trace, and a Jaeger or Tempo data source can link back.
+
+<Callout kind="failure">
+Errors logged after the request's span closes have no trace id. In the hands-on, Tomcat's `Servlet.service() ... threw exception` line for a 500 arrives with no `traceId`, so the error trace has no matching log line in Loki. Log exceptions inside the request, from an `@ExceptionHandler` or a `@RestControllerAdvice`, where the span is still current.
+</Callout>
+
+## Log backends, cost and failure
+
+Backends differ mostly in what they index, and that decides both the bill and the query speed. As of late 2026:
+
+| Backend | Indexing model | Cost profile | Fits |
+| --- | --- | --- | --- |
+| Grafana Loki | Labels only; line content is compressed chunks in object storage | Cheap to ingest and keep; content search scans chunks | High volume, queries that start from a service and a time range |
+| Elasticsearch or OpenSearch | Full-text inverted index over every field | Index storage and memory several times the raw size; fast arbitrary search | Search across fields with unknown questions |
+| ClickHouse-based stores | Columnar tables, sparse primary index | Strong compression, fast aggregations; schema matters | Analytics over log fields, high volume |
+| Hosted vendors | Varies; priced per GB ingested and per day retained | No operations; the bill tracks volume directly | Small teams, until volume grows |
+
+The bill grows with bytes ingested, bytes retained and, for label-indexed stores, label cardinality. The levers, in the order to pull them:
+
+- **Levels.** INFO in production, DEBUG enabled per logger and temporarily, through Actuator's `/actuator/loggers`.
+- **Sampling.** Keep every error and warning; sample routine success lines, or drop them because metrics already count them. Tail-sample traces as above.
+- **Dropping fields.** Stack traces repeated on every retry, full request bodies, and headers are often most of the bytes. Delete them in the gateway with `attributes` or `transform`.
+- **Retention tiers.** Seven days hot and searchable, then object storage, then deletion. Audit is different (below).
+- **Cardinality.** In Loki, a label such as `customer_id` creates a stream per customer. Keep labels to service, namespace, level; put ids in fields or structured metadata.
+
+### When the pipeline is down
+
+Every stage buffers a little and then makes a choice. The SDK holds a bounded queue and drops when it is full. The Collector's `memory_limiter` refuses data above its limit, which pushes back to the sender. Each exporter retries with backoff (by default from 5 s, up to 30 s apart, giving up after 300 s) and holds data in its sending queue, 1,000 requests by default, in memory. A full queue drops new data and counts it in `otelcol_exporter_enqueue_failed_*`. A Collector restart loses the in-memory queue unless `sending_queue.storage` points at a `file_storage` extension on a persistent volume.
+
+In the hands-on, Loki was stopped for about a minute. The Collector logged `Exporting failed. Will retry the request after interval.` and the five orders placed during the outage were in Loki after it restarted. Longer than 300 s, or a burst bigger than the queue, and they would have been dropped. Decide which you prefer per signal: dropping debug logs is fine, dropping audit events is not.
+
+<Callout kind="rule">
+Audit logs never go through this pipeline. Who changed a price, who exported customer data: those records need completeness, tamper evidence and retention set by policy, which is the opposite of a sampled, droppable, cost-trimmed stream. Write them to a separate append-only store with its own access control. [Privacy, retention and audit](/learn/security/privacy-and-data-lifecycle) covers the requirements and [the audit log exercise](/practice/audit-log) designs one.
+</Callout>
+
+## Hands-on
+
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need Docker with Compose, a JDK 25, `curl` and `jq`.
+
+1. Add the OpenTelemetry starter and the Logback appender to `pom.xml`. Boot manages the starter's version; the appender is not part of Boot, so pin it:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-opentelemetry</artifactId>
+</dependency>
+<dependency>
+    <groupId>io.opentelemetry.instrumentation</groupId>
+    <artifactId>opentelemetry-logback-appender-1.0</artifactId>
+    <version>2.34.0-alpha</version>
+</dependency>
+```
+
+2. Create `logback-spring.xml` and replace `application.properties` with the blocks from the first section, and change `place` in `OrderService.java` as shown there.
+
+3. The appender needs the `OpenTelemetry` instance Boot creates. In `OpenTelemetryAppenderInitializer.java`, the class from the Spring Boot reference:
+
+```java
+package com.example.orders;
+
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.instrumentation.logback.appender.v1_0.OpenTelemetryAppender;
+
+import org.springframework.beans.factory.InitializingBean;
+import org.springframework.stereotype.Component;
+
+@Component
+class OpenTelemetryAppenderInitializer implements InitializingBean {
+
+    private final OpenTelemetry openTelemetry;
+
+    OpenTelemetryAppenderInitializer(OpenTelemetry openTelemetry) {
+        this.openTelemetry = openTelemetry;
+    }
+
+    @Override
+    public void afterPropertiesSet() {
+        OpenTelemetryAppender.install(openTelemetry);
+    }
+}
+```
+
+4. Build, and set up a stack directory with the jar and `otel/collector.yaml` from the Collector section:
+
+```bash
+./mvnw -DskipTests package
+mkdir -p ../pipeline/otel
+cp target/orders-0.0.1-SNAPSHOT.jar ../pipeline/orders.jar
+cd ../pipeline
+```
+
+5. In `compose.yaml`. The environment variable overrides the OTLP endpoint so the service sends to the Collector container:
+
+```yaml
+services:
+  orders:
+    image: eclipse-temurin:25-jre
+    command: ["java", "-jar", "/app/orders.jar"]
+    environment:
+      MANAGEMENT_OPENTELEMETRY_OTLP_ENDPOINT: http://collector:4318
+    volumes:
+      - ./orders.jar:/app/orders.jar:ro
+    ports:
+      - "8080:8080"
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel/collector.yaml:/etc/otelcol/config.yaml:ro
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686"
+
+  loki:
+    image: grafana/loki:3.7.11
+    ports:
+      - "3100:3100"
+```
+
+6. Validate the Collector configuration, start everything, and place 20 orders and one bad one:
+
+```bash
+docker run --rm -v "$PWD/otel/collector.yaml:/c.yaml:ro" otel/opentelemetry-collector-contrib:0.166.0 validate --config=/c.yaml
+docker compose up -d
+for i in $(seq 1 20); do curl -s -o /dev/null -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'; done
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42"}'
+```
+
+`validate` prints nothing when the file is valid; the last command prints `500`.
+
+7. After about 15 seconds (the 10-second decision wait plus batching), open `http://localhost:16686`, choose service `orders` and Find Traces. You should see the error trace and roughly one in ten of the successes, which is what the policies predict; in our run, one of the 20 successes was kept. Copy the trace id of a `http post /orders` trace with status 201 and query Loki for its logs:
+
+```bash
+curl -s -G localhost:3100/loki/api/v1/query_range --data-urlencode 'query={service_name="orders"} | trace_id="5b4a3ea9dff9a9614bc0d31fb9bcc37d"' --data-urlencode 'since=1h' | jq '.data.result[] | {line: .values[0][1], trace_id: .stream.trace_id, order_id: .stream.order_id, customer_id: .stream.customer_id}'
+```
+
+```text
+{
+  "line": "order placed",
+  "trace_id": "5b4a3ea9dff9a9614bc0d31fb9bcc37d",
+  "order_id": "18",
+  "customer_id": "c-42"
+}
+```
+
+The same query with the 500 trace's id returns nothing, for the reason in the callout above.
+
+8. Remove the personal field. In `otel/collector.yaml`, add this processor under `processors:`:
+
+```yaml
+  attributes/drop-pii:
+    actions:
+      - key: customer.id
+        action: delete
+```
+
+and change the logs pipeline to `processors: [memory_limiter, attributes/drop-pii]`. Then restart the Collector, place five orders and list the latest log lines:
+
+```bash
+docker compose restart collector
+for i in $(seq 1 5); do curl -s -o /dev/null -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'; done
+curl -s -G localhost:3100/loki/api/v1/query_range --data-urlencode 'query={service_name="orders"} |= "order placed"' --data-urlencode 'since=10m' --data-urlencode 'limit=100' | jq -c '.data.result[] | {order_id: .stream.order_id, customer_id: .stream.customer_id}'
+```
+
+```text
+{"order_id":"19","customer_id":"c-42"}
+{"order_id":"20","customer_id":"c-42"}
+{"order_id":"21","customer_id":null}
+{"order_id":"22","customer_id":null}
+{"order_id":"23","customer_id":null}
+```
+
+Orders placed after the restart have no `customer_id` (output sorted by order id and trimmed). The stdout JSON on the service still has it: the Collector protects only what passes through it.
+
+9. Stop the log backend, place five orders, start it again, and wait a minute: `docker compose stop loki`, the order loop from step 8, `docker compose logs collector | grep "Exporting failed"`, then `docker compose start loki`. The five orders arrive in Loki once the retry succeeds. Finish with `docker compose down -v`.
+
+## Common mistakes
+
+**The Tomcat error line without a trace id.** Symptom: the 500 trace in Jaeger has no logs in Loki, and the stdout line has no `traceId` field. Fix: log the exception in an `@ExceptionHandler` while the span is current.
+
+**Including `console-appender.xml`.** Symptom: `logging.structured.format.console=ecs` is set but stdout is plain text. Fix: include `structured-console-appender.xml`.
+
+**No `memory_limiter`, or not first.** Symptom: during a traffic spike the Collector pod restarts with `OOMKilled` and every node's agent starts dropping. Fix: `memory_limiter` first in every pipeline, and a container memory limit above its threshold.
+
+**Tail sampling behind a round-robin Service.** Symptom: traces in Jaeger missing spans, and error traces kept without their parents. Fix: a `load_balancing` exporter keyed on trace id in front of the sampling tier.
+
+**IDs as Loki labels.** Symptom: Loki rejects pushes with a stream limit error and ingestion stalls. Fix: labels for service, namespace and level only; ids as fields.
+
+**Redacting in the app only.** Symptom: a new log line in another service leaks the field again. Fix: delete or hash known personal keys in the gateway, and consider the `redaction` processor's allow-list for fail-closed behaviour.
+
+## Checklist
+
+- [ ] Every service writes one JSON object per line to stdout, with the trace id on lines written during a request.
+- [ ] A node agent DaemonSet collects pod logs, excluding its own, and adds Kubernetes metadata.
+- [ ] Gateway Collectors run as a pool behind trace-id load balancing, with `memory_limiter` first in every pipeline.
+- [ ] Exporters batch through `sending_queue`, and queue size, retry limits and persistent storage are chosen per signal.
+- [ ] Personal fields are deleted, hashed or masked in the gateway, and a test proves it.
+- [ ] Tail sampling keeps all errors and slow traces.
+- [ ] Log labels have bounded values, levels are INFO in production, and retention has hot and cold tiers.
+- [ ] The Collector's own `otelcol_exporter_send_failed_*` and `otelcol_exporter_enqueue_failed_*` metrics are alerted on.
+- [ ] Audit events go to a separate append-only store, never through the sampled pipeline.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You run three gateway Collectors behind a Kubernetes Service, each with tail_sampling keeping errors. A request fails in the payment service, three hops deep. What does Jaeger most likely show?",
+      options: [
+        "The full trace, because errors are always kept",
+        "Fragments: the gateway that saw the failing span keeps its part, the others may drop theirs",
+        "Nothing, because tail sampling requires a single Collector",
+        "Duplicate copies of the trace from each gateway",
+      ],
+      answer: 1,
+      why: "Each gateway decides on the spans it holds. Only the one that received the error span sees an error; the others see a healthy partial trace and apply the 10% rule. A load_balancing exporter keyed by trace id fixes it.",
+    },
+    {
+      q: "Loki is down for 20 minutes. The gateway uses default exporter settings with no storage. What happens to logs sent during the outage?",
+      options: [
+        "They are all delivered when Loki returns",
+        "The Collector writes them to disk and replays them",
+        "Retries give up after 300 s and the queue fills, so most are dropped and counted in the enqueue-failed metrics",
+        "The application blocks until Loki is back",
+      ],
+      answer: 2,
+      why: "Default retry stops after 300 s and the queue lives in memory with a bounded size. Persistent queues need sending_queue.storage and a file_storage extension on a volume. The application's SDK drops when its own queue fills; it does not block.",
+    },
+    {
+      q: "A teammate adds customer_id as a Loki label to make lookups faster. What do you expect?",
+      options: [
+        "Faster queries with no other effect",
+        "Loki indexes the log content more efficiently",
+        "Traces lose their link to logs",
+        "One stream per customer, which grows the index and memory until Loki starts rejecting pushes over its stream limits",
+      ],
+      answer: 3,
+      why: "Labels define streams in Loki, and each stream has its own index entries and chunks. Unbounded label values multiply streams, the same cardinality failure as in Prometheus. Filter on the id as a field instead.",
+    },
+    {
+      q: "After you add attributes/drop-pii to the logs pipeline, Loki no longer has customer_id, but a security review still finds customer ids in log storage. Where did they most likely come from?",
+      options: [
+        "The node agent tailing the service's stdout file, which still contains the field and bypasses the logs pipeline you edited",
+        "Jaeger forwarding span attributes to Loki",
+        "Loki caching the old values",
+        "The memory_limiter re-adding dropped attributes",
+      ],
+      answer: 0,
+      why: "The processor only changes data in the pipeline it is in. The same field is in the JSON on stdout, and any path that ships those files needs the same rule, ideally in a gateway every path shares.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Logging architecture](https://kubernetes.io/docs/concepts/cluster-administration/logging/), Kubernetes documentation. Where container logs live on a node, rotation, and the node agent and sidecar patterns.
+- [Collector configuration](https://opentelemetry.io/docs/collector/configuration/), OpenTelemetry documentation. Receivers, processors, exporters, pipelines and endpoint defaults.
+- [Important components for Kubernetes](https://opentelemetry.io/docs/platforms/kubernetes/collector/components/), OpenTelemetry documentation. The `file_log` receiver and `k8s_attributes` processor configuration used above.
+- [Tail sampling processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/processor/tailsamplingprocessor/README.md), Collector contrib. Policies, memory use and the two-layer scaling advice.
+- [Exporter helper](https://github.com/open-telemetry/opentelemetry-collector/blob/main/exporter/exporterhelper/README.md), Collector. Sending queue, batching, retry defaults and persistent queues.
+- [Sending OpenTelemetry data to Loki](https://grafana.com/docs/loki/latest/send-data/otel/), Grafana Loki documentation. The OTLP endpoint, label mapping and structured metadata.

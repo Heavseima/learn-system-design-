@@ -51,7 +51,7 @@ levels   leaf entries reachable
 internal pages for 4 levels = 1 + 200 + 40,000 ~ 40,200 pages ~ 330 MB
 ```
 
-Those internal pages are read on every lookup, so they stay in the buffer cache. A point lookup in a 1.6-billion-row index costs about one disk read: the leaf.
+Those internal pages are read on every lookup, so they stay in the buffer cache. A point lookup in a 1.6-billion-row index costs about one disk read for the index: the leaf. (Postgres then reads the heap page that holds the row, unless the scan is index-only.)
 
 **Updates happen in place.** Changing a row means loading its page into memory, modifying it, writing a log record and marking the page dirty. A checkpoint writes the page back later. InnoDB keeps rows inside the primary-key B-tree (the clustered index) and updates them there, keeping the old version in an undo log for concurrent readers. Postgres is different: the table itself (the heap) is not a B-tree, and an update writes a new row version and leaves the old one for `VACUUM` to remove. When no indexed column changes and the page has room, Postgres makes it a heap-only tuple (HOT) update and adds no new index entries; otherwise every index on the table gets a new entry.
 
@@ -163,7 +163,7 @@ Back to the telemetry service. 50,000 inserts a second keyed by device and time,
 
 ## Failure modes
 
-**Compaction debt and write stalls.** Writes arrive faster than compaction can merge. Level 0 files accumulate, reads slow down because there are more files to check, and RocksDB eventually throttles or stops writes; its log says so plainly, for example "Stopping writes because we have 20 level-0 files". Fix it by giving compaction more threads and I/O, smoothing bulk loads, or switching to a strategy with lower write amplification.
+**Compaction debt and write stalls.** Writes arrive faster than compaction can merge. Level 0 files accumulate, reads slow down because there are more files to check, and RocksDB eventually throttles or stops writes; its log says so plainly, for example "Stopping writes because we have 36 level-0 files" (36 is the default `level0_stop_writes_trigger`; it starts slowing writes at 20). Fix it by giving compaction more threads and I/O, smoothing bulk loads, or switching to a strategy with lower write amplification.
 
 **Tombstone pile-up.** A table used as a queue inserts and deletes the same keys constantly. Each read scans through thousands of tombstones that compaction has not yet dropped, and latency climbs while the data size looks small. Fix the data model so deletes are rare, or partition by time so whole files expire together.
 

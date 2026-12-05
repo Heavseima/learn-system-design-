@@ -30,7 +30,7 @@ The send API is available 99.95% of the time. No idempotency key produces more t
 
 ## Estimates
 
-Assumptions: 50 million users; 30 million have the app with an average of 1.5 devices; 40 million have a verified email and 10 million a verified phone; 100 million notifications a day outside broadcasts, each producing 1.3 channel sends on average after preferences; a peak-to-average ratio of 5; 2 million SMS a day, mostly sign-in codes; a delivery-log row of 500 bytes kept 90 days. For broadcasts, 60% of users accept marketing; of those, 20 million get push on 30 million devices and 25 million get email. Prices and limits are assumptions for arithmetic: an email provider account limit of 1,000 messages a second, and $0.008 per SMS segment.
+Assumptions: 50 million users; 30 million have the app with an average of 1.5 devices; 40 million have a verified email and 10 million a verified phone; 100 million notifications a day outside broadcasts, each producing 1.3 channel sends on average after preferences; a peak-to-average ratio of 5; 2 million SMS a day, mostly sign-in codes; a delivery-log row of 500 bytes kept 90 days, with a broadcast about every third day. For broadcasts, 60% of users accept marketing; of those, 20 million get push on 30 million devices and 25 million get email. Prices and limits are assumptions for arithmetic: an email provider account limit of 1,000 messages a second, and $0.008 per SMS segment.
 
 ```text
 notifications: 100 M / 86,400 s         = about 1,160 per s, 5,800 at peak
@@ -41,9 +41,12 @@ broadcast in 2 h (7,200 s):
   push:  30 M devices / 7,200 s         = about 4,200 per s
   email: 25 M / 7,200 s                 = about 3,500 per s needed
          at the 1,000 per s account limit: 25 M / 1,000 = 25,000 s = about 7 hours
+         with 20% reserved for critical:   25 M / 800   = 31,250 s = about 9 hours
   preference reads: 50 M users / 7,200  = about 6,900 per s
 
 delivery log:  (130 M + 55 M broadcast) x 500 B = about 93 GB on a broadcast day
+               steady day: 130 M x 500 B        = 65 GB
+               average: 65 GB + 27.5 GB / 3     = about 75 GB a day
                90 days at about 75 GB a day     = about 6.8 TB
 
 SMS cost:      2 M x $0.008             = $16,000 per day, if every message fits one segment
@@ -53,12 +56,12 @@ SMS cost:      2 M x $0.008             = $16,000 per day, if every message fits
 | --- | --- | --- |
 | Peak channel sends, steady | 7,500 per s | Sender fleet size, queue partitions |
 | Broadcast push rate | 4,200 per s for 2 h | Bulk worker pool and APNs/FCM connections |
-| Broadcast email | 7 h at the assumed account limit | The provider limit, not our servers, sets broadcast time |
+| Broadcast email | about 9 h at the assumed account limit, less the critical reservation | The provider limit, not our servers, sets broadcast time |
 | Critical sends | about 23 per s | Small, but must never queue behind the rest |
 | Delivery log | about 6.8 TB over 90 days | A partitioned store, keyed by user |
 | SMS spend | about $16,000 a day | Deduplication and message length are money |
 
-Two numbers drive the design. The broadcast is about three times the steady peak for hours, which is what threatens the sign-in code. And provider rate limits, not our compute, bound throughput, so our own rate limiting must hold back to them and keep part of each budget for critical traffic.
+Two numbers drive the design. The broadcast adds about 4,200 push and up to 3,500 email sends a second on top of normal traffic, as much again as the steady peak, and holds it for hours, which is what threatens the sign-in code. And provider rate limits, not our compute, bound throughput, so our own rate limiting must hold back to them and keep part of each budget for critical traffic.
 
 ## Interface
 
@@ -107,7 +110,7 @@ The delivery log is partitioned by `user_id` because both of its reads are per u
     { id: "api", label: "Notification API", kind: "service", col: 2, row: 3, note: "prefs, templates" },
     { id: "critq", label: "Critical queue", kind: "queue", col: 3, row: 2 },
     { id: "bulkq", label: "Bulk queue", kind: "queue", col: 3, row: 4 },
-    { id: "senders", label: "Channel senders", kind: "worker", col: 4, row: 3, note: "pool per class" },
+    { id: "senders", label: "Channel senders", kind: "worker", col: 4, row: 3 },
     { id: "providers", label: "APNs, FCM, email, SMS", kind: "external", col: 5, row: 3 },
     { id: "receipts", label: "Receipt handler", kind: "service", col: 5, row: 5 },
     { id: "log", label: "Delivery log", kind: "database", col: 4, row: 5 },
@@ -151,7 +154,7 @@ A single queue with a priority field still has one backlog, one consumer pool an
 | Social | Shares with transactional at lower weight | Shared | Shares the rest | Backoff up to 30 minutes |
 | Bulk | Own queue, very deep | Own pool, autoscaled on age | Whatever is left, never the reservation | Backoff over hours, then dead-letter |
 
-The reservation is what makes this work. If the email provider allows 1,000 sends a second, the bulk pool's token bucket refills at 800 and critical's at 200, both enforced in Redis across all senders, as in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure). Critical traffic averaging tens a second never touches its ceiling; the broadcast never touches critical's share. On the push side the same idea applies at a different layer: Apple's APNs documentation defines `apns-priority` 10 for immediate delivery and 5 for power-conserving delivery, and Firebase's documentation describes high priority as meant for time-sensitive, user-visible content, and warns that on Android, high-priority messages that do not lead to user-facing notifications may be deprioritised. Marketing goes at the normal priority.
+The reservation is what makes this work. If the email provider allows 1,000 sends a second, the bulk pool's token bucket refills at 800 and critical's at 200, both enforced in Redis across all senders, as in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure). Critical traffic averaging tens a second never touches its ceiling; the broadcast never touches critical's share. On the push side the same idea applies at a different layer: Apple's APNs documentation defines `apns-priority` 10 for immediate delivery and 5 for power-conserving delivery, and Firebase's documentation describes high priority as meant for time-sensitive, user-visible content, and warns that on Android, high-priority messages that do not lead to user-facing notifications may be deprioritised. Marketing goes at priority 5 on APNs and normal priority on FCM.
 
 ### Preferences, quiet hours and per-user limits
 
@@ -179,11 +182,11 @@ Duplicates enter at three points, and each has its own guard:
 - **The queue redelivers.** Each job has a send key, `notification_id:channel:device`. The sender does `SET NX` on it with a 24-hour TTL before calling the provider, and checks the log for a recorded send.
 - **The sender crashes after the provider accepted but before recording.** The redelivered job has no record and sends again. No guard on our side closes this window, because the provider call and our write cannot commit together.
 
-For push, a collapse identifier shrinks the window's damage: APNs `apns-collapse-id` and FCM collapse keys tell the push service to replace an older notification with the same identifier rather than show both, which helps when the first has not yet been displayed. Email and SMS have no such tool. We accept the rare duplicate there rather than risk losing a critical message, and we choose the opposite for bulk: a bulk job whose dedup key exists but has no recorded outcome is dropped, not retried, because a missing marketing email costs nothing.
+For push, a collapse identifier shrinks the window's damage: Apple's documentation describes `apns-collapse-id` as merging notifications that share the value into a single notification for the user, and an FCM collapse key makes a newer message replace an undelivered older one with the same key. Email and SMS have no such tool. We accept the rare duplicate there rather than risk losing a critical message, and we choose the opposite for bulk: a bulk job whose dedup key exists but has no recorded outcome is dropped, not retried, because a missing marketing email costs nothing.
 
 ### Providers, failover, receipts and retries
 
-Each channel sits behind one interface, `send(message) -> accepted(provider_id) | retryable(error) | permanent(error)`, with an adapter per provider. Classification is the important part: a timeout or a 5xx is retryable; an invalid number, a hard bounce, or APNs reporting a token as no longer valid (HTTP 410) is permanent, and the dead token is deleted so we stop paying to send to it.
+Each channel sits behind one interface, `send(message) -> accepted(provider_id) | retryable(error) | permanent(error)`, with an adapter per provider. Classification is the important part: a timeout or a 5xx is retryable; an invalid number, a hard bounce, or APNs reporting a token as no longer active for the topic (HTTP 410, reason `Unregistered` or `ExpiredToken`) is permanent, and the dead token is deleted so we stop paying to send to it.
 
 Email and SMS have two providers each, behind a circuit breaker per provider and region ([timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers)). When the breaker opens, retries go to the secondary. Push has no secondary: APNs is the only path to an iPhone, so a push outage is waited out, and critical categories fall back to SMS or email instead.
 
@@ -195,7 +198,7 @@ Receipts arrive as webhooks, and Twilio's messaging documentation warns that sta
 
 Scheduled notifications sit in a table indexed by `send_at`, bucketed by minute; a scheduler claims each due bucket with a lease and hands its rows to the normal pipeline. "9:00 local time" is resolved to an instant per user when accepted, using the user's time zone, so a broadcast at 9:00 local becomes a rolling wave across the planet rather than one spike. Digests are a buffer: social notifications for users who chose a daily digest append to a per-user digest list instead of sending, and the scheduler flushes each list at that user's digest time through one template that summarises the items. A digest with nothing in it sends nothing.
 
-Email to large audiences also has rules set by the mailbox providers. As of late 2026, Google's sender guidelines require senders of more than 5,000 messages a day to Gmail to support one-click unsubscribe (RFC 8058) on marketing messages and to keep the spam rate reported in Postmaster Tools below 0.3%. The email adapter adds the headers; an unsubscribe request writes an opt-out to preferences within the same request.
+Email to large audiences also has rules set by the mailbox providers. As of late 2026, Google's sender guidelines require senders of 5,000 or more messages a day to Gmail to support one-click unsubscribe (RFC 8058) on marketing messages, and every sender to keep the spam rate reported in Postmaster Tools below 0.3% (the guidance is to stay under 0.1%). The email adapter adds the headers; an unsubscribe request writes an opt-out to preferences within the same request.
 
 ## Failure modes
 
@@ -215,7 +218,7 @@ Email to large audiences also has rules set by the mailbox providers. As of late
 
 ## Growing the system
 
-**At 10 times** (75,000 sends a second at peak, broadcasts to 500 million devices), the provider limits become a commercial negotiation and the bulk queue needs many partitions. In order: split bulk workers by channel so slow email does not hold push; spread email across providers or dedicated IP pools by category so marketing reputation cannot hurt transactional delivery; move segment expansion to a batch job that writes jobs straight to the queue.
+**At 10 times** (75,000 sends a second at peak, broadcasts to 300 million devices), the provider limits become a commercial negotiation and the bulk queue needs many partitions. In order: split bulk workers by channel so slow email does not hold push; spread email across providers or dedicated IP pools by category so marketing reputation cannot hurt transactional delivery; move segment expansion to a batch job that writes jobs straight to the queue.
 
 **At 100 times**, run the pipeline per region, with users homed to a region by `user_id`, so a regional failure affects only its users and the delivery log stays local. The API stays global and routes by user. At this scale the policy layer (preferences, caps, digests) is the hard part, so give it its own service with its own cache.
 
@@ -232,7 +235,7 @@ Email to large audiences also has rules set by the mailbox providers. As of late
 ## Further reading
 
 - [Sending notification requests to APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns), Apple Developer documentation. Priority, collapse identifiers, expiry, and the responses for dead tokens.
-- [Set the priority of a message](https://firebase.google.com/docs/cloud-messaging/customize-messages/setting-message-priority), Firebase documentation. Normal and high priority, and when high-priority messages are deprioritised.
+- [Set and manage Android message priority](https://firebase.google.com/docs/cloud-messaging/android-message-priority), Firebase documentation. Normal and high priority, and when high-priority messages are deprioritised.
 - [Tracking outbound message status](https://www.twilio.com/docs/messaging/guides/track-outbound-message-status), Twilio documentation. Status callbacks, their states, and why they can arrive out of order.
 - [Email sender guidelines](https://support.google.com/a/answer/81126), Google Workspace Admin Help. One-click unsubscribe and spam-rate thresholds for bulk senders.
 - [RFC 8058: Signaling one-click functionality for list email headers](https://www.rfc-editor.org/rfc/rfc8058). The `List-Unsubscribe-Post` mechanism the adapter implements.

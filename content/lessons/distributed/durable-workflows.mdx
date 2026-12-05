@@ -46,7 +46,7 @@ When a worker crashes, or the instance has been asleep for 12 days and its timer
   edges={[
     { from: "api", to: "engine", label: "start" },
     { from: "engine", to: "wa", label: "tasks, events", via: "v", both: true },
-    { from: "engine", to: "wb", label: "tasks, events", via: "v", both: true },
+    { from: "engine", to: "wb", label: "tasks, events", both: true },
     { from: "wa", to: "pay", label: "activity" },
     { from: "wb", to: "pay", label: "activity" },
     { from: "ops", to: "engine", label: "signal: extend", style: "async" },

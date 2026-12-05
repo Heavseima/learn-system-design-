@@ -1,6 +1,6 @@
 export const reviewed = "2026-12";
 
-Your storefront runs in one region on the US east coast. A customer in Sydney opens the home page, and before the first byte of HTML arrives, their browser has crossed the Pacific three times. The page then pulls 40 images and two script bundles, each from the same origin. Meanwhile a marketing email goes out and the origin, which serves those images itself, takes ten times its normal request rate.
+Your storefront runs in one region on the US east coast. A customer in Sydney opens the home page, and before the first byte of HTML arrives, their browser has made three round trips across the Pacific. The page then pulls 40 images and two script bundles, each from the same origin. Meanwhile a marketing email goes out and the origin, which serves those images itself, takes ten times its normal request rate.
 
 A content delivery network (CDN) fixes both problems: it answers from a server near the user, and it absorbs repeated requests so your origin does not see them. It also introduces the most embarrassing bug in web caching, one user's private page served to strangers. This lesson covers what to put at the edge, the headers that control it, how to change cached content safely, and where edge compute helps and where it does not.
 
@@ -41,7 +41,7 @@ Not everything belongs at the edge. Decide per response, not per site.
 
 ## Cache-Control directives that matter
 
-These are the directives that decide what happens, as defined in RFC 9111 and described on MDN.
+These are the directives that decide what happens. Most are defined in RFC 9111; `immutable` comes from RFC 8246 and the two `stale-` directives from RFC 5861. MDN describes them all.
 
 | Directive | What it means | Common mistake |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ These are the directives that decide what happens, as defined in RFC 9111 and de
     { id: "edge", label: "Edge PoP", kind: "balancer", col: 2, row: 2, note: "10 ms from user" },
     { id: "shield", label: "Origin shield", kind: "cache", col: 3, row: 2 },
     { id: "origin", label: "Origin", kind: "service", col: 4, row: 2, note: "150 ms from edge" },
-    { id: "s3", label: "Object storage", kind: "storage", col: 4, row: 3 },
+    { id: "s3", label: "Object storage", kind: "storage", col: 5, row: 2 },
   ]}
   edges={[
     { from: "browser", to: "edge", label: "GET", both: true },

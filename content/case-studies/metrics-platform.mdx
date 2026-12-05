@@ -45,7 +45,9 @@ dashboards:  2,000 x 20 panels / 30 s         = about 1,300 queries per s
 
 downsampled: 5-minute resolution keeps ~5 aggregates per 20 raw samples (300 s / 15 s)
              = about 4x fewer bytes; 1-hour keeps ~5 per 240 = about 48x fewer
-             2 years at 1 h: 430 GB / 48 x 730 days = about 6.5 TB
+             2 years at 1 h:   430 GB / 48 x 730 days = about 6.5 TB
+             90 days at 5 min: 430 GB / 4 x 90 days   = about 9.7 TB
+             all tiers: 6.5 + 9.7 + 6.5 TB            = about 23 TB
 ```
 
 | Quantity | Value | What it decides |
@@ -162,7 +164,7 @@ After a crash, an ingester replays its WAL to rebuild the head. Replay time grow
 
 ### Compressing timestamps and values
 
-The compression scheme comes from Facebook's Gorilla paper (Pelkonen and colleagues, VLDB 2015), and Prometheus's chunk format is based on it. Two observations make it work: samples arrive at nearly fixed intervals, and consecutive values are usually equal or close.
+The compression scheme comes from Facebook's Gorilla paper (Pelkonen and colleagues, VLDB 2015). Prometheus's XOR chunk encoding is adapted from go-tsz, a Go implementation of the paper, as the header of `tsdb/chunkenc/xor.go` in the Prometheus source states. Two observations make it work: samples arrive at nearly fixed intervals, and consecutive values are usually equal or close.
 
 **Timestamps** are stored as a delta of deltas. The paper's example: deltas of 60, 60, 59 and 61 seconds give deltas-of-deltas of 0, -1 and 2. A zero is stored as a single `0` bit; a value in [-63, 64] as `10` plus 7 bits; a value in [-255, 256] as `110` plus 9 bits; larger ranges take more. The paper reports about 96% of timestamps compressing to a single bit.
 
@@ -226,7 +228,7 @@ Each team is a tenant with its own TSDB, so blocks, indexes and limits are per t
 
 **At 10 times** (500 million series), ingesters grow to hundreds and the index per block becomes large. In order: enforce limits strictly before adding hardware; shard the store gateways that serve block indexes; add query sharding by series to more queries; and move cardinality reporting into every team's dashboards so the people adding labels see the cost.
 
-**At 100 times**, a single platform becomes a blast radius. Split into cells by tenant group, each a complete stack with its own ingesters and buckets, and federate queries that span cells. Consider moving ingestion behind a durable log (Mimir's documentation describes an ingest-storage architecture using Kafka between writes and reads) so that ingesters can be replaced without replaying WALs. Downsampling becomes most of what long-term queries read, so tune tiers per tenant.
+**At 100 times**, a single platform becomes a blast radius. Split into cells by tenant group, each a complete stack with its own ingesters and buckets, and federate queries that span cells. Consider moving ingestion behind a durable log (Mimir's documentation describes an ingest-storage architecture that uses Kafka between writes and reads, and as of Mimir 3.0 marks it as preferred) so that ingesters can be replaced without replaying WALs. Downsampling becomes most of what long-term queries read, so tune tiers per tenant.
 
 ## What to monitor
 
@@ -244,7 +246,7 @@ Set the alerting path's SLO tighter than the dashboards', as in [SLOs and error 
 
 - [Storage](https://prometheus.io/docs/prometheus/latest/storage/), Prometheus documentation. Two-hour blocks, the head, the WAL, compaction limits and the disk sizing formula.
 - [Data model](https://prometheus.io/docs/concepts/data_model/), Prometheus documentation. Series as a metric name plus labels; samples as a value and a millisecond timestamp.
-- [Metric and label naming](https://prometheus.io/docs/practices/naming/), Prometheus documentation. Why unbounded label values are forbidden.
+- [Metric and label naming](https://prometheus.io/docs/practices/naming/), Prometheus documentation. Why high-cardinality label values such as user ids must not be labels.
 - [Gorilla: A fast, scalable, in-memory time series database](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf) (Pelkonen et al., VLDB 2015). Delta-of-delta timestamps, XOR values and 1.37 bytes per point.
 - [Prometheus TSDB: the head block](https://ganeshvernekar.com/blog/prometheus-tsdb-the-head-block/) (Ganesh Vernekar, 2020). Chunks, memory mapping and when the head becomes a block.
 - [About the Grafana Mimir architecture](https://grafana.com/docs/mimir/latest/get-started/about-grafana-mimir-architecture/), Grafana documentation. Remote write with tenant ids, per-tenant TSDBs and blocks in object storage.

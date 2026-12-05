@@ -95,7 +95,7 @@ Metadata lives in a relational store sharded by namespace id (a user's root or a
     { id: "laptop", label: "Laptop client", kind: "client", col: 1, row: 3 },
     { id: "notify", label: "Notification tier", kind: "service", col: 4, row: 2, note: "4.5M sockets" },
     { id: "meta", label: "Metadata service", kind: "service", col: 3, row: 3 },
-    { id: "phone", label: "Phone client", kind: "client", col: 5, row: 3 },
+    { id: "phone", label: "Phone client", kind: "client", col: 5, row: 2 },
     { id: "db", label: "Metadata DB", kind: "database", col: 3, row: 4, note: "sharded by namespace" },
   ]}
   edges={[
@@ -104,7 +104,7 @@ Metadata lives in a relational store sharded by namespace id (a user's root or a
     { from: "meta", to: "db", label: "revision + journal", both: true },
     { from: "meta", to: "notify", label: "changed", style: "async", via: "v" },
     { from: "notify", to: "phone", label: "poke", style: "async" },
-    { from: "phone", to: "meta", label: "changes since", both: true },
+    { from: "phone", to: "meta", label: "changes since", both: true, via: "v" },
     { from: "phone", to: "obj", label: "GET chunks", via: "v" },
   ]}
   steps={[
@@ -117,9 +117,9 @@ Metadata lives in a relational store sharded by namespace id (a user's root or a
 
 ### Committing, and when the commit fails
 
-The commit checks that every chunk exists (a `chunk_refs` hit or an object storage `HEAD`), then in one transaction checks `revision = base`, writes the new revision, adds `chunk_refs` and appends a journal entry.
+The commit checks every chunk: either it is already referenced in this namespace (`chunk_refs`), or `/blocks/check` issued this account an upload URL for it and an object storage `HEAD` finds it. A bare global existence check would let anyone who knows a hash commit it into their own tree and then download someone else's file. Then, in one transaction, it checks `revision = base`, writes the new revision, adds `chunk_refs` and appends a journal entry.
 
-If the upload succeeded but the commit failed (timeout, crash, 500), the client retries with the same commit id; the server stores applied commit ids for a day and returns the earlier result. If the client never retries, the chunks are orphans: a collector deletes chunks with no `chunk_refs` row once they are older than seven days, so it can never remove a chunk an upload is about to commit. See [object storage](/learn/data/object-storage) and [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+If the upload succeeded but the commit failed (timeout, crash, 500), the client retries with the same commit id; the server stores applied commit ids for a day and returns the earlier result. If the client never retries, the chunks are orphans: a collector deletes chunks with no `chunk_refs` row once they are older than seven days. To stop the collector racing a commit, `/blocks/check` reports any unreferenced chunk older than one day as missing, so the client uploads it again rather than building a commit on a chunk that may be about to go. See [object storage](/learn/data/object-storage) and [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
 
 ### Notifying devices
 

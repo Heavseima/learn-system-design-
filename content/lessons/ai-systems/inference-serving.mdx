@@ -23,7 +23,7 @@ For cost, compare the API price with your own cost per million tokens. The formu
 self-hosted cost per million tokens
   = hourly GPU node price / (tokens per second * 3,600 * utilisation) * 1,000,000
 
-Assume a node at $4.00 an hour that sustains 3,000 tokens per second
+Assume a one-GPU node at $4.00 an hour, serving the 8B model sized below, that sustains 3,000 tokens per second
 (prompt plus output) at your latency target, measured in your own load test.
 
 At 40% average utilisation: 4 / (3,000 * 3,600 * 0.40) * 1e6 = $0.93 per million
@@ -53,10 +53,10 @@ KV per token   = 2 * 32 * 8 * 128 * 2       = 131,072 bytes = 128 KiB
 Weights        = 8e9 * 2 bytes              = 16 GB
 
 Assume an 80 GB GPU and about 6 GB for activations and runtime overhead:
-KV budget      = 80 - 16 - 6                = 58 GB, about 59,000 MiB
+KV budget      = 80 - 16 - 6                = 58 GB (58e9 bytes)
 
-One 8,192-token sequence = 8,192 * 128 KiB  = 1 GiB   -> about 58 sequences
-One 2,000-token sequence = 2,000 * 128 KiB  = 250 MiB -> about 237 sequences
+One 8,192-token sequence = 8,192 * 131,072 B = 1.07 GB -> about 54 sequences
+One 2,000-token sequence = 2,000 * 131,072 B = 0.26 GB -> about 221 sequences
 ```
 
 Two lessons fall out. Concurrency depends on how long your sequences really are, so measure the distribution of prompt plus output length. And a model of about 70 billion parameters at 16 bits is 140 GB of weights, which does not fit on one 80 GB GPU at all: you either split it across GPUs with tensor parallelism or quantise it.
@@ -103,7 +103,7 @@ vLLM, as described in its documentation in late 2026, combines this with three m
 - **Chunked prefill** is on by default where supported. The scheduler places pending decodes first, then fills the remaining token budget (`max_num_batched_tokens`) with prompt chunks. A smaller budget favours inter-token latency, a larger one favours TTFT. `max_num_seqs` caps concurrent sequences.
 - **Preemption.** When the KV cache runs out, vLLM evicts sequences and recomputes them later. The documentation's advice for frequent preemption is fewer concurrent sequences or more GPUs. Alert on preemptions: they mean latency is about to degrade.
 
-Hugging Face's Text Generation Inference also implements continuous batching, but its documentation states it is in maintenance mode as of late 2026, so weigh that for a new deployment.
+Hugging Face's Text Generation Inference also implements continuous batching, but it is in maintenance mode and, as of late 2026, its GitHub repository is archived (read-only since March 2026); its README recommends vLLM or SGLang instead. Do not choose it for a new deployment.
 
 ### The other levers
 

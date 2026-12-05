@@ -145,7 +145,7 @@ Use CDC on tables to feed your own derived stores (search, warehouse, cache inva
 
 The pipeline is the easy part. Operating it is where the work is.
 
-**Reindexing without downtime.** Point the application at an alias, never at an index name. To change a mapping: create `listings_v2`, record the current Kafka offsets, bulk-load it from a snapshot of the database, then replay the topic from the recorded offsets until it is caught up, and finally swap the alias atomically. Idempotent upserts make the overlap between snapshot and replay safe. Keep `listings_v1` until the new one has served traffic for a day.
+**Reindexing without downtime.** Point the application at an alias, never at an index name. To change a mapping: create `listings_v2`, record the current Kafka offsets, bulk-load it from a snapshot of the database, then replay the topic from the recorded offsets until it is caught up, and finally swap the alias atomically. Upserts that skip events older than the stored version make the overlap between snapshot and replay safe; plain upserts would let a replayed old event overwrite a newer row from the snapshot. For that check, each snapshot document must carry the log position it was read at. Keep `listings_v1` until the new one has served traffic for a day.
 
 **Backfills.** A new derived store or a new field needs history. Debezium can take an incremental snapshot of chosen tables while streaming continues; otherwise, export from a replica and load it before switching consumers on. Throttle backfills, because they compete with live traffic on the source.
 

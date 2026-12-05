@@ -58,7 +58,7 @@ The opening story is worth drawing, because the obvious defence, "check whether 
   caption="A status check cannot stop a duplicate that arrives while the first attempt is still in flight."
 />
 
-The fix is an **idempotency key**: the client generates a unique id for the operation (not for the HTTP request) and sends it with every attempt. The server records the key before doing the work and, once done, stores the response against it. Stripe popularised this for HTTP APIs. Its API documentation describes the contract: keys up to 255 characters, the status code and body of the first request saved once execution begins and replayed for retries (500 errors included), an error if a retry's parameters differ from the original, and keys pruned after they are at least 24 hours old.
+The fix is an **idempotency key**: the client generates a unique id for the operation (not for the HTTP request) and sends it with every attempt. The server records the key before doing the work and, once done, stores the response against it. Stripe popularised this for HTTP APIs. Its API documentation describes the contract for its v1 API (as of late 2026; the newer v2 API retries failed work to completion instead): keys up to 255 characters, the status code and body of the first request saved once execution begins and replayed for retries (500 errors included), an error if a retry's parameters differ from the original, and keys pruned after they are at least 24 hours old.
 
 <SequenceDiagram
   title="The same flow with an idempotency key"
@@ -239,7 +239,7 @@ On the producer side, the Kafka producer documentation warns that retries with m
         "The successful result, because the fraud service has recovered",
       ],
       answer: 0,
-      why: "A layer that stores every response replays the 503 to every retry. Stripe replays even 500s by design, so check what your layer stores. Decide which outcomes are final and do not record a response for transient dependency failures that never reached the point of no return.",
+      why: "A layer that stores every response replays the 503 to every retry. Stripe's v1 API replays even 500s by design, so check what your layer stores. Decide which outcomes are final and do not record a response for transient dependency failures that never reached the point of no return.",
     },
     {
       q: "Order events are at 500 a second, consumed into Postgres with a dedup table. The topic has 7-day retention and the team occasionally replays it from the start. The dedup table is pruned after 24 hours. What happens on a full replay?",

@@ -22,7 +22,7 @@ Every estimate runs the same chain. Each step feeds the next, so write each resu
 
 Two rules keep it honest. **State every assumption as a labelled number** ("assume 50 reads per user per day") so a reviewer can replace it with a better one. **Round aggressively**: an estimate within a factor of two is doing its job, and three significant figures are false precision.
 
-The per-machine throughput in step 6 is the one number you should not guess. It comes from a load test of your own service at its latency target, because requests differ in cost. The Google SRE book's chapter on handling overload makes the same point: modelling capacity as queries per second alone misled Google's own teams, because requests vary in the resources they consume.
+The per-machine throughput in step 6 is the one number you should not guess. It comes from a load test of your own service at its latency target, because requests differ in cost. The Google SRE book's chapter on handling overload makes the same point: Google says it learned "the hard way" that modelling capacity as queries per second makes a poor metric, because requests vary in the resources they consume and the ratios change over time.
 
 ## Conversions worth memorising
 
@@ -80,7 +80,7 @@ Machines. Assume three availability zones, and require that losing one zone leav
 
 ```text
 peak total = 35,000 + 1,400 = 36,400 requests per second
-instances  = 36,400 / (2,000 * 0.6) = 30.3, so 33 (11 per zone)
+instances  = 36,400 / (2,000 * 0.6) = 30.3, round up to 33 so 3 zones split evenly (11 each)
 check: lose a zone, 22 left: 36,400 / 22 = 1,650 per instance, under 2,000
 ```
 
@@ -173,13 +173,13 @@ No cache appears in this estimate. Nothing is read back at anywhere near the wri
     { from: "client", to: "lb", label: "5.6 Gb/s", both: true },
     { from: "lb", to: "api", label: "HTTP", both: true },
     { from: "api", to: "cache", label: "35,000 get/s", via: "v", both: true },
-    { from: "api", to: "db", label: "3,500 read/s", via: "v", both: true },
+    { from: "api", to: "db", label: "3,500 read/s", both: true },
   ]}
   steps={[
     { title: "Read, cache hit", text: "Nine reads in ten stop at Redis. The cache size came from one day of comments, the assumed hot set.", path: ["client", "lb", "api", "cache"] },
     { title: "Read, cache miss", text: "The other tenth reaches the database: about 3,500 reads a second at peak. If the hit ratio falls to 0.5, that becomes 17,500, so the hit ratio assumption is one to measure early.", path: ["client", "lb", "api", "cache", "api", "db"] },
     { title: "Write", text: "About 1,400 writes a second at peak. Small in rate, but each one adds to the 130 TB that drives the partitioning plan.", path: ["client", "lb", "api", "db"] },
-    { title: "A zone fails", text: "A third of the instances disappear. The other 22 carry about 1,650 requests a second each, under the measured 2,000, because the fleet was sized at 60% utilisation.", path: ["client", "lb", "api"] },
+    { title: "A zone fails", text: "A third of the instances disappear. The other 22 carry about 1,650 requests a second each, under the 2,000 one instance handles at its latency target, because the fleet was sized at 60% utilisation.", path: ["client", "lb", "api"] },
   ]}
   caption="Every note on the drawing is a line of arithmetic from the estimate; change an assumption and the notes change with it."
 />
@@ -240,8 +240,8 @@ Once the numbers exist, the estimate does its real job: it tells you which part 
   questions={[
     {
       q: "A feature expects 30 million actions a day. Roughly what average rate is that?",
-      options: ["About 35 per second", "About 350 per second", "About 3,500 per second", "About 30,000 per second"],
-      answer: 1,
+      options: ["About 35 per second", "About 3,500 per second", "About 350 per second", "About 30,000 per second"],
+      answer: 2,
       why: "30 * 10^6 / 10^5 = 300, and the exact 86,400 gives about 347. Getting 3,500 means dividing by 8,640, a misplaced zero that the 10^5 shortcut makes easy to spot.",
     },
     {
@@ -267,8 +267,8 @@ Once the numbers exist, the estimate does its real job: it tells you which part 
     },
     {
       q: "2 million devices buffer 60 readings each during an outage and reconnect over 5 minutes. Consumers process 300,000 readings a second against a steady load of 200,000. About how long until they catch up?",
-      options: ["About 5 minutes", "About 20 minutes", "About 2 hours", "They never catch up"],
-      answer: 1,
+      options: ["About 5 minutes", "About 2 hours", "They never catch up", "About 20 minutes"],
+      answer: 3,
       why: "The backlog is 1.2 * 10^8 readings and the spare capacity is 100,000 a second, so 1,200 seconds. Five minutes is how long the devices take to send it, not how long consumers take to process it.",
     },
     {

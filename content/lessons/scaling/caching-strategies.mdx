@@ -122,7 +122,7 @@ A cache is finite. When it fills, the eviction policy decides what leaves.
 - **TTL only** evicts nothing early. When memory runs out, writes fail.
 
 <Callout kind="production">
-Redis ships with `maxmemory-policy noeviction`. A Redis used as a cache with that default returns errors on writes once it is full. Set `allkeys-lru` or `allkeys-lfu` explicitly, and alert on evictions per second so you learn the working set has outgrown the memory before the hit ratio tells you.
+Redis ships with `maxmemory-policy noeviction`. A Redis used as a cache with that default returns errors on writes once it reaches `maxmemory`. Set `allkeys-lru` or `allkeys-lfu` explicitly, and alert on evictions per second so you learn the working set has outgrown the memory before the hit ratio tells you.
 </Callout>
 
 Size the cache from the working set, not the dataset. If 1% of 10 million products take 90% of reads and an entry is 2 KB, then 100,000 entries, about 200 MB, gets you a hit ratio near 0.9. Doubling the memory after that buys only a few points, because the remaining reads are spread thinly across the long tail.
@@ -200,11 +200,11 @@ A cache that only improves latency is optional. A cache the database cannot surv
       q: "On a write, why delete the cache key instead of setting the new value?",
       options: [
         "Deleting is faster than setting in Redis",
-        "A set can be reordered against another writer's set and leave the older value cached",
         "A delete frees memory that a set would not",
         "Setting the value would reset the TTL",
+        "A set can be reordered against another writer's set and leave the older value cached",
       ],
-      answer: 1,
+      answer: 3,
       why: "Two writers can commit in one order and reach the cache in the other. Deletes commute: any order ends with the key absent, and the next read loads the committed row.",
     },
     {
@@ -229,7 +229,7 @@ A cache that only improves latency is optional. A cache the database cannot surv
 
 ## Further reading
 
-- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) (Nishtala et al., NSDI 2013). Leases, regional pools and the thundering herd, from a system serving billions of requests a second.
+- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) (Nishtala et al., NSDI 2013). Leases, regional pools and the thundering herd, from a system serving more than a billion requests a second.
 - [Caching challenges and strategies](https://aws.amazon.com/builders-library/caching-challenges-and-strategies/), Amazon Builders' Library. When Amazon teams add a cache and the failure modes they plan for.
 - [Optimal Probabilistic Cache Stampede Prevention](https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf) (Vattani, Chierichetti and Lowenstein, VLDB 2015). Early recomputation with a provable bound.
 - [Key eviction](https://redis.io/docs/latest/develop/reference/eviction/), Redis documentation. The policies behind `maxmemory-policy` and how the approximated LRU and LFU work.

@@ -53,7 +53,7 @@ The specialised stores answer one shape of question very well and are rarely the
 | Search (Elasticsearch, OpenSearch) | Relevance ranking, typo tolerance, facets | Transactions; it is a derived copy | Index drifts from the source; mapping changes need a reindex |
 | Vector (pgvector, dedicated stores) | Approximate nearest-neighbour search on embeddings | Exact answers; recall is traded for speed | Filters applied after the index scan return fewer results than asked |
 
-The search and vector rows connect to their own lessons: [search, analytics and change data capture](/learn/data/search-analytics-cdc) and [embeddings and vector search](/learn/ai-systems/vector-search). The pgvector failure in the last row is documented in its README: with approximate indexes, filtering happens after the index scan, so a selective `WHERE` clause can return fewer rows than the `LIMIT`.
+The search and vector rows connect to their own lessons: [search, analytics and change data capture](/learn/data/search-analytics-cdc) and [embeddings and vector search](/learn/ai-systems/vector-search). The pgvector failure in the last row is documented in its README: with approximate indexes, filtering happens after the index scan, so a selective `WHERE` clause can return fewer rows than the `LIMIT`. Since pgvector 0.8.0, iterative index scans (`hnsw.iterative_scan`, `ivfflat.iterative_scan`) keep scanning until enough rows pass the filter; they are off by default.
 
 ## Postgres until proven otherwise
 

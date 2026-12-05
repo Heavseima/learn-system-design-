@@ -32,7 +32,7 @@ A canary is a small slice of production running the new version, compared agains
   title="A canary that passes and one that rolls back"
   nodes={[
     { id: "users", label: "Users", kind: "client", col: 1, row: 2 },
-    { id: "router", label: "Traffic split", kind: "balancer", col: 2, row: 2, note: "95 / 5" },
+    { id: "router", label: "Traffic split", kind: "balancer", col: 2, row: 2 },
     { id: "stable", label: "v41 stable", kind: "service", col: 3, row: 1, note: "95% of traffic" },
     { id: "canary", label: "v42 canary", kind: "service", col: 3, row: 3, note: "5% of traffic" },
     { id: "controller", label: "Rollout controller", kind: "worker", col: 5, row: 2, note: "compares, decides" },

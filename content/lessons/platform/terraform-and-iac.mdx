@@ -1,19 +1,14 @@
 export const reviewed = "2026-12";
 
-The order service's network, database, registry and DNS records were created by hand in the console last spring. Nobody remembers which security group rule was added during an incident, staging no longer matches production, and the person who built it has left. Your task is to put that infrastructure in code: reviewed in pull requests, applied by a pipeline, reproducible in a new account in an afternoon.
+The order service's network, database, registry and DNS records were created by hand in the console last spring. Nobody remembers which security group rule was added during an incident, and staging no longer matches production. Your task is to put that infrastructure in code: reviewed in pull requests, applied by a pipeline, reproducible in a new account.
 
-By the end you will have run the whole Terraform loop for real on your own machine, with no cloud account: create resources, read a plan that replaces one, watch drift appear when something is deleted behind the tool's back, and refactor into a module without recreating anything. Then you will see the layout the same code takes on AWS.
+By the end you will have run the Terraform loop on your own machine with no cloud account: create resources, read a plan that replaces one, watch drift appear, and refactor into a module without recreating anything. Then you will see the same layout on AWS.
 
-Written against Terraform 1.17.3 and OpenTofu 1.13.11 (December 2026), the `kreuzwerker/docker` provider 4.7, `hashicorp/random` 3.9 and `hashicorp/aws` 6.75. Since version 1.6 (August 2023) Terraform is under the Business Source License 1.1, which restricts offering it as part of a competing commercial product; 1.5.7 was the last release under MPL 2.0. OpenTofu is the fork of that release, under MPL 2.0, governed by the Linux Foundation and a CNCF sandbox project since April 2025. For the configuration in this lesson the two are interchangeable: swap `terraform` for `tofu`.
+Written against Terraform 1.17.3 and OpenTofu 1.13.11 (December 2026), the `kreuzwerker/docker` provider 4.7, `hashicorp/random` 3.9 and `hashicorp/aws` 6.75. Since 1.6 (August 2023) Terraform is under the Business Source License 1.1, which restricts using it in a competing commercial product; 1.5.7 was the last MPL 2.0 release. OpenTofu forked from it, stays MPL 2.0 under the Linux Foundation, and has been a CNCF sandbox project since April 2025. For this lesson they are interchangeable: swap `terraform` for `tofu`.
 
 ## Why infrastructure belongs in code
 
-Code buys four things the console cannot:
-
-- **Review.** A change to a security group is a diff in a pull request, with a plan attached showing exactly what will change.
-- **Repeatability.** Staging and production come from the same modules with different inputs, so they differ only where you said they should.
-- **Drift detection.** The tool compares what the code says with what exists, so a hand edit during an incident shows up in the next plan instead of years later.
-- **Disaster recovery.** If an account or region is lost, the description of everything in it is in Git.
+Code buys four things the console cannot: **review** (a security group change is a diff with a plan attached), **repeatability** (staging and production come from the same modules with different inputs), **drift detection** (a hand edit during an incident shows up in the next plan, not years later) and **disaster recovery** (if an account is lost, the description of everything in it is in Git).
 
 Tools split into declarative ones, where you describe the end state and the tool computes the steps, and imperative ones, where you write the steps:
 
@@ -24,11 +19,11 @@ Tools split into declarative ones, where you describe the end state and the tool
 | AWS CloudFormation, Azure Bicep, Google Cloud Infrastructure Manager | Declarative | YAML, JSON or Bicep; Infrastructure Manager runs Terraform | Kept by the cloud | One |
 | Shell scripts calling a CLI | Imperative | Bash | None | Any |
 
-A script that creates a VPC works once; run it again and it fails or creates a second one. Declarative tools make the second run a no-op, which is what lets a pipeline run them on every merge.
+A script that creates a VPC fails or duplicates it on the second run; a declarative tool makes the second run a no-op, which is what lets a pipeline run it on every merge.
 
 ## The core loop and what a plan means
 
-Every Terraform session is the same four steps. You **write** configuration in `.tf` files. `terraform init` downloads the providers named in it and configures the backend where state is stored. `terraform plan` refreshes what it knows about the real resources, compares that with the configuration, and prints the difference. `terraform apply` shows the plan again and, on `yes`, calls the provider's API to make the changes, then records the result in state.
+You **write** `.tf` files. `terraform init` downloads the providers they name and configures the backend that stores state. `terraform plan` refreshes what it knows about the real resources, compares them with the configuration and prints the difference. `terraform apply` shows the plan again and, on `yes`, calls the provider's API and records the result in state.
 
 The plan is the review artifact. Each resource gets a symbol:
 
@@ -71,7 +66,7 @@ Read the last line first (`Plan: 1 to add, 0 to change, 1 to destroy.`), then ev
 
 ## The language: one small configuration you can run
 
-The configuration below models a slice of the order service's infrastructure on your local Docker daemon: a public and a private network, Postgres on the private one with a generated password, and an nginx proxy published on a host port. The `docker` provider talks to the Docker API the way `aws` talks to AWS, so everything here works the same against a cloud.
+This configuration models a slice of the order service's infrastructure on your Docker daemon: a public and a private network, Postgres on the private one with a generated password, and an nginx proxy on a host port. The `docker` provider talks to the Docker API as `aws` talks to AWS.
 
 In `versions.tf`, the version constraints and providers. `~> 4.7` allows any 4.x from 4.7 up, never 5.0:
 
@@ -196,7 +191,7 @@ output "db_password" {
 
 You never told Terraform an order. It reads every reference (`docker_network.private.name` inside the `db` container, `random_password.db.result` in its `env`) and builds a graph: the network and the password before the container, the image before the container. Independent resources are created in parallel, up to 10 at a time by default, and destroy runs the graph in reverse. You will see the two networks and two images start together in the apply output.
 
-Those are **implicit dependencies**, and they should be nearly all of them. `depends_on` adds an **explicit dependency** for an ordering Terraform cannot see in the references, for example an IAM policy that must be attached before an application that uses it starts, when nothing in the app's configuration refers to the policy. Use it sparingly: it makes plans more conservative, because Terraform defers reads until everything the resource depends on is settled.
+Those are **implicit dependencies**, and they should be nearly all of them. `depends_on` adds an **explicit dependency** that the references cannot show, such as an IAM policy that must be attached before an app that never refers to it starts. Use it sparingly: it makes plans more conservative.
 
 ## State: Terraform's memory, and its most sensitive file
 
@@ -204,20 +199,20 @@ After `apply`, `terraform.tfstate` maps every resource address (`docker_containe
 
 State holds every attribute, including the generated database password in plain text, whatever you marked `sensitive`. Treat it like a secret:
 
-- **Use a remote backend, never a laptop file.** On AWS that is an S3 bucket with versioning and encryption. The `s3` backend's `use_lockfile = true` takes a lock with an S3 object, so two applies cannot write state at once; the older DynamoDB locking is deprecated and, per the 1.17 documentation, will be removed in a future minor version. Azure Storage and Google Cloud Storage backends lock natively.
-- **Restrict who can read it.** Read access to state is read access to every secret in it. Keep passwords out where you can: RDS can generate and keep the master password in Secrets Manager (`manage_master_user_password`), and write-only arguments such as `password_wo` are sent to the API but never stored.
-- **OpenTofu can encrypt state client-side** (since 1.7), with a key from a KMS or a passphrase, so the backend only ever holds ciphertext. Terraform relies on the backend's encryption at rest.
-- **Never edit state by hand.** Use `terraform state mv`, `state rm`, `import` and `moved` blocks; a hand-edited state file that no longer parses or matches the serial number takes an afternoon to recover.
+- **Use a remote backend with locking.** On AWS, an S3 bucket with versioning and encryption; `use_lockfile = true` locks with an S3 object so two applies cannot write at once. The older DynamoDB locking is deprecated. Azure Storage and Google Cloud Storage backends lock natively.
+- **Restrict who can read it.** Keep passwords out where you can: RDS can keep the master password in Secrets Manager (`manage_master_user_password`), and write-only arguments such as `password_wo` reach the API but are never stored.
+- **OpenTofu can encrypt state client-side** (since 1.7), so the backend holds only ciphertext. Terraform relies on the backend's encryption at rest.
+- **Never edit state by hand.** Use `state mv`, `state rm`, `import` and `moved` blocks.
 
 ## Modules, and how to refactor into one without recreating anything
 
-A **module** is a directory of `.tf` files with variables as inputs and outputs as its interface. Write one when the same group of resources appears more than once (a database with its subnet group, security group and parameter group, for each environment), or when a group has one owner who should be able to change its internals freely. Do not write one per resource type: a module that wraps a single `aws_s3_bucket` and passes every argument through adds a layer and no meaning.
+A **module** is a directory of `.tf` files with variables as inputs and outputs as its interface. Write one when a group of resources repeats (a database with its subnet group and security group, per environment) or has one owner who should be free to change its internals. A module wrapping a single `aws_s3_bucket` and passing every argument through adds a layer and no meaning.
 
-The opposite anti-pattern is the **giant module**: the whole platform in one module with forty variables and a single state. Every plan refreshes hundreds of resources, a typo in a tag blocks a database change, and the blast radius of one apply is everything. Split along lifecycle and ownership: network, data, cluster, application.
+The opposite anti-pattern is the **giant module**: the whole platform in one module and one state. Every plan refreshes hundreds of resources, a typo in a tag blocks a database change, and one apply can break everything. Split along lifecycle and ownership: network, data, cluster, application.
 
-Pin module versions. A module from a registry or a Git tag (`source = "git::https://github.com/acme/tf-modules.git//database?ref=v1.4.0"`) changes only when you change the reference, through a reviewed pull request.
+Pin module versions: a module from a Git tag (`?ref=v1.4.0`) or a registry version changes only through a reviewed pull request.
 
-Moving resources into a module changes their addresses, and Terraform treats a new address as a new resource. The private network and Postgres move into `modules/database/main.tf`:
+Moving resources into a module changes their addresses, and a new address is a new resource to Terraform. The private network and Postgres move into `modules/database/main.tf`:
 
 ```hcl
 terraform {
@@ -285,11 +280,11 @@ Keep `moved` blocks until every environment's state has been applied with them, 
 
 ## Environments, drift and the lifecycle options that prevent an outage
 
-Each environment needs **its own state**, so that applying staging cannot touch production. There are two ways. **Workspaces** keep several states for one configuration directory, selected with `terraform workspace select`. **Directories** give each environment a root module (`envs/staging`, `envs/prod`) with its own backend key, calling the same versioned modules. Use directories. Terraform's documentation itself says workspaces are not suitable when deployments need separate credentials and access controls, and production always does; directories also make the difference between environments a visible diff. Workspaces suit short-lived identical copies, such as a stack per feature branch.
+Each environment needs **its own state**. **Workspaces** keep several states for one directory, switched with `terraform workspace select`. **Directories** give each environment a root module (`envs/staging`, `envs/prod`) with its own backend key, calling the same versioned modules. Use directories: Terraform's documentation says workspaces are not suitable when deployments need separate credentials and access controls, which production always does. Workspaces suit short-lived identical copies, such as a stack per branch.
 
-**Drift** is any difference between state and reality made outside Terraform. `terraform plan` shows it as a change back to the code; `terraform plan -refresh-only` shows only what changed outside, so you can decide whether to accept it into state or revert it. Run a scheduled plan in CI and alert on a non-empty result.
+**Drift** is any change made outside Terraform. `plan` shows it as a change back to the code; `plan -refresh-only` shows only what changed outside, so you can accept or revert it. Run a scheduled plan in CI and alert when it is not empty.
 
-Resources that exist but were never in Terraform come in with an **`import` block** and a matching resource block. A network created by hand with `docker network create`, in `imports.tf`:
+Existing resources come in with an **`import` block** and a matching resource block. A network made with `docker network create`, in `imports.tf`:
 
 ```hcl
 import {
@@ -302,9 +297,7 @@ resource "docker_network" "ops" {
 }
 ```
 
-The plan says `Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.`; the ID is the network's, from `docker network inspect`. `terraform plan -generate-config-out=generated.tf` can write the resource block for you.
-
-The `lifecycle` block changes how Terraform replaces or destroys a resource:
+The plan reads `Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.` (`-generate-config-out=generated.tf` can write the resource block for you). The `lifecycle` block changes how Terraform replaces or destroys a resource:
 
 | Option | Effect | Use on |
 | --- | --- | --- |
@@ -313,17 +306,17 @@ The `lifecycle` block changes how Terraform replaces or destroys a resource:
 | `ignore_changes = [tags]` | Do not plan changes to the listed attributes | Attributes another system manages, such as autoscaled replica counts |
 | `replace_triggered_by` | Replace this resource when another changes | A container that must restart when its configuration file changes |
 
-`prevent_destroy` only protects while the block exists: deleting the resource block deletes the protection with it. On the cloud, pair it with the provider's own guard, such as `deletion_protection = true` on `aws_db_instance`.
+`prevent_destroy` only protects while the block exists: delete the resource block and the protection goes with it. Pair it with the provider's guard, such as `deletion_protection` on `aws_db_instance`.
 
 ## Running Terraform in CI, with checks
 
-Applies from laptops do not scale past one person. The standard pipeline:
+The standard pipeline:
 
 1. **On pull request:** `terraform fmt -check`, `terraform validate`, then `terraform plan -out=tfplan`, with the plan posted as a comment for review.
 2. **On merge:** apply exactly that saved plan (`terraform apply tfplan`) behind an environment approval for production, so what was reviewed is what runs.
 3. **Credentials:** no stored cloud keys. The pipeline exchanges its OIDC token for short-lived cloud credentials, with a read-only role for plans and a separate role for applies. [GitHub Actions in practice](/learn/cicd/github-actions) shows the workflow and [pipeline security](/learn/cicd/pipeline-security) the trust policy.
 
-Static checks catch what review misses: TFLint for provider-specific errors, Trivy or Checkov for misconfigurations such as an unencrypted bucket or `0.0.0.0/0` on port 5432, and policy as code (Open Policy Agent, or Sentinel in HCP Terraform) for rules such as "every database has deletion protection".
+Static checks catch what review misses: TFLint for provider errors, Trivy or Checkov for misconfigurations such as `0.0.0.0/0` on port 5432, and policy as code (Open Policy Agent, or Sentinel in HCP Terraform) for rules like "every database has deletion protection".
 
 ### What this looks like on AWS
 
@@ -385,7 +378,7 @@ Staging passes a smaller `instance_class` and `multi_az = false`; the code path 
 
 ## Hands-on
 
-You need Docker. Terraform runs from its official image with your Docker socket mounted, so the `docker` provider manages containers on your machine. Allow 25 minutes.
+You need Docker. Terraform runs from its official image with your Docker socket mounted. Allow 25 minutes.
 
 1. Create a directory `orders-infra` with `versions.tf`, `variables.tf`, `main.tf` (both blocks) and `outputs.tf` from the sections above, and define a shell function for Terraform. On Docker Desktop for macOS or Windows, drop the `--user` and `--group-add` flags:
 
@@ -499,15 +492,15 @@ Apply it; the containers keep their IDs. Finally, `tf destroy` removes everythin
 
 ## Common mistakes
 
-**Local state on a laptop.** Symptom: a colleague's apply recreates resources that already exist, failing with `already exists` errors or, worse, succeeding as duplicates. Fix: a remote backend with locking from the first commit.
+**Local state on a laptop.** Symptom: a colleague's apply tries to create resources that already exist and fails with `already exists`, or creates duplicates. Fix: a remote backend from the first commit.
 
-**Two applies at once without a lock.** Symptom: `Error: Error acquiring the state lock` is the good outcome; without locking, the second writer silently overwrites the first one's state. Fix: `use_lockfile = true` or a backend that locks natively. Use `terraform force-unlock` only when you know the holder is dead.
+**Two applies at once.** Symptom: `Error acquiring the state lock` is the good outcome; without locking, the second writer overwrites the first one's state. Fix: a locking backend, and `force-unlock` only when the holder is dead.
 
 **Approving a `-/+` on a database.** Symptom: an engine or storage-type change that forces replacement, applied without reading, and an empty database. Fix: `prevent_destroy`, provider deletion protection, and reading every `-/+` line.
 
 **Refactoring without `moved`.** Symptom: renaming a resource or wrapping it in a module produces a plan that destroys and recreates it. Fix: a `moved` block per address.
 
-**Unpinned providers.** Symptom: a plan in CI shows changes nobody made, after a new provider major version changed defaults. Fix: version constraints plus the committed `.terraform.lock.hcl`.
+**Unpinned providers.** Symptom: a CI plan shows changes nobody made after a provider release changed defaults. Fix: version constraints and a committed `.terraform.lock.hcl`.
 
 **Secrets in variables files.** Symptom: a database password in `terraform.tfvars` in Git. Fix: let the cloud generate it, use write-only arguments, or read it from a secrets manager at apply time.
 
@@ -544,34 +537,34 @@ Most outages caused by Terraform are plans nobody read. Make the pipeline fail w
     {
       q: "A plan for a change to an instance's tags shows its root volume type with # forces replacement. What happened?",
       options: [
-        "Tags always force replacement",
         "The volume type in the code differs from reality, possibly from a hand edit or a changed default, and the plan wants to reconcile it",
+        "Tags always force replacement",
         "Terraform's state is corrupted",
         "The provider is broken and the line can be ignored",
       ],
-      answer: 1,
+      answer: 0,
       why: "The plan diffs the whole resource, not just the line you edited. Something else differs between code and the refreshed real object. Find out why with plan -refresh-only before applying anything.",
     },
     {
       q: "Your outputs.tf marks db_password as sensitive. A contractor with read access to the state bucket asks what they can see. What is the honest answer?",
       options: [
         "Nothing sensitive, because sensitive values are encrypted in state",
-        "The password in plain text, because sensitive only hides values in CLI output",
         "A hash of the password",
+        "The password in plain text, because sensitive only hides values in CLI output",
         "Nothing, because outputs are not stored in state",
       ],
-      answer: 1,
+      answer: 2,
       why: "State stores every attribute in plain text. sensitive affects display only. Restrict state access, keep secrets out with managed or write-only passwords, or use OpenTofu's client-side state encryption.",
     },
     {
       q: "Staging and production share one configuration and switch with terraform workspace select. A tired engineer runs apply in the wrong workspace. Which change would have prevented it most reliably?",
       options: [
         "Adding the workspace name to every resource name",
-        "Separate directories per environment, each with its own backend and credentials only CI can use for production",
         "Running terraform plan twice",
         "Using a .tfvars file per workspace",
+        "Separate directories per environment, each with its own backend and credentials only CI can use for production",
       ],
-      answer: 1,
+      answer: 3,
       why: "With separate root modules, backends and credentials, a laptop simply cannot write production state. Names and tfvars files reduce confusion but do not stop the apply.",
     },
     {

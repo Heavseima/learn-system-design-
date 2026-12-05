@@ -90,7 +90,7 @@ A B-tree index on `(customer_id, created_at)` is a list of entries sorted by `cu
 
 ### Column order and the leftmost-prefix rule
 
-The Postgres documentation states the rule exactly: equality conditions on leading columns, plus an inequality on the first column without an equality, limit the part of the index scanned. Conditions on later columns are checked inside the index but do not narrow the scan.
+The Postgres documentation states the rule exactly: equality conditions on leading columns, plus an inequality on the first column without an equality, limit the part of the index scanned. Conditions on later columns are checked inside the index, which saves heap visits, but do not necessarily narrow the scan.
 
 For an index on `(customer_id, status, created_at)`:
 
@@ -99,7 +99,7 @@ For an index on `(customer_id, status, created_at)`:
 | `customer_id = 7` | customer |
 | `customer_id = 7 AND status = 'paid'` | customer and status |
 | `customer_id = 7 AND status = 'paid' AND created_at > now() - interval '30 days'` | all three |
-| `customer_id = 7 AND created_at > ...` | customer only; dates checked entry by entry |
+| `customer_id = 7 AND created_at > ...` | customer; dates checked entry by entry, unless skip scan (below) jumps across the few `status` values |
 | `status = 'paid'` | usually nothing |
 
 So the ordering rule for a composite index is: **equality columns first, then the one range or sort column**. If the query also has `ORDER BY created_at DESC LIMIT 20`, an index ending in `created_at` returns rows already sorted, and the scan stops after 20 entries. That is the fix for the slow order history page:
@@ -109,11 +109,11 @@ CREATE INDEX CONCURRENTLY orders_customer_created_idx
   ON orders (customer_id, created_at DESC, id DESC);
 ```
 
-Postgres 18 added skip scan, which can use a multicolumn B-tree index when the leading column is unconstrained. The documentation says the planner generally takes it only when the leading column has few distinct values. Treat it as a bonus for low-cardinality prefixes, not a reason to ignore column order.
+Postgres 18 added skip scan, which can use a multicolumn B-tree index when a leading or middle column has no equality condition, by searching once per distinct value of that column. The documentation says the planner generally takes it only when that column has few distinct values. Treat it as a bonus for low-cardinality prefixes, not a reason to ignore column order.
 
 ### Covering, partial and expression indexes
 
-- **Covering index.** `INCLUDE` adds columns to the leaf entries without making them part of the key. `CREATE INDEX ON orders (customer_id, created_at DESC) INCLUDE (status, total_cents)` lets the order list run as an index-only scan. It only pays off on tables where most pages are all-visible, which means mostly-static rows and a healthy vacuum.
+- **Covering index.** `INCLUDE` adds columns to the leaf entries without making them part of the key. `CREATE INDEX ON orders (customer_id, created_at DESC, id DESC) INCLUDE (status, total_cents)` holds every column the order list selects, so it can run as an index-only scan. It only pays off on tables where most pages are all-visible, which means mostly-static rows and a healthy vacuum.
 - **Partial index.** `CREATE INDEX ON orders (created_at) WHERE status = 'pending'` indexes only the pending orders. If 0.1% of 40 million rows are pending, that is 40,000 entries instead of 40 million, and inserts of non-pending rows skip it entirely.
 - **Expression index.** `CREATE UNIQUE INDEX ON customers (lower(email))` serves `WHERE lower(email) = lower($1)` and enforces case-insensitive uniqueness. The query must use the same expression; a plain index on `email` cannot serve `lower(email)`.
 
@@ -213,7 +213,7 @@ LIMIT 20;
 
 **The function that hides the column.** `WHERE date(created_at) = '2026-12-01'` or `WHERE lower(email) = $1` cannot use a plain index on the column. The plan shows a sequential scan and a `Filter` line. Rewrite as a range (`created_at >= '2026-12-01' AND created_at < '2026-12-02'`) or add an expression index that matches exactly.
 
-**The index that blocks writes while it builds.** A plain `CREATE INDEX` blocks inserts, updates and deletes on the table until it finishes, which on a large table is minutes of failed writes. Use `CREATE INDEX CONCURRENTLY`, and check for an `INVALID` index if it fails part way. See [zero-downtime migrations](/learn/reliability/zero-downtime-migrations).
+**The index that blocks writes while it builds.** A plain `CREATE INDEX` blocks inserts, updates and deletes on the table until it finishes, which on a large table is minutes of queued writes that time out upstream and drain the connection pool. Use `CREATE INDEX CONCURRENTLY`, and check for an `INVALID` index if it fails part way. See [zero-downtime migrations](/learn/reliability/zero-downtime-migrations).
 
 **Index pile-up.** Each feature adds an index and nobody removes one. Writes slow, WAL volume and replica lag grow, and the cause is spread across a dozen small costs. Review unused indexes each quarter with the query above.
 

@@ -36,11 +36,11 @@ Where you count changes what you see. The workbook recommends moving measurement
 <ArchDiagram
   title="Where an SLI can be measured"
   nodes={[
-    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2, note: "client telemetry" },
-    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "access logs" },
-    { id: "api", label: "Checkout API", kind: "service", col: 3, row: 2, note: "server metrics" },
-    { id: "db", label: "Postgres", kind: "database", col: 4, row: 2 },
-    { id: "probe", label: "Synthetic prober", kind: "external", col: 2, row: 4, note: "1 request per 30 s" },
+    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 1, note: "client telemetry" },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 1, note: "access logs" },
+    { id: "api", label: "Checkout API", kind: "service", col: 3, row: 1, note: "server metrics" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 1 },
+    { id: "probe", label: "Synthetic prober", kind: "external", col: 2, row: 3, note: "1 request per 30 s" },
   ]}
   edges={[
     { from: "client", to: "lb", label: "HTTPS", both: true },
@@ -68,7 +68,7 @@ The SRE Workbook groups indicators by the kind of system. These are the starting
 | Request-driven API | Latency | Response completes in under 400 ms | Same as above |
 | Data pipeline | Freshness | Dashboard data is less than 10 minutes old when read | Every read of the dashboard |
 | Data pipeline | Correctness | Output record matches a known-good test input | Every test record injected |
-| Batch job | Coverage | Tenant's nightly export completed | Every tenant scheduled for export |
+| Data pipeline (batch) | Coverage | Tenant's nightly export completed | Every tenant scheduled for export |
 | Storage | Durability | Object written can be read back | Every object written |
 
 The thresholds in the table (400 ms, 10 minutes) are examples. Yours come from the product.
@@ -214,7 +214,7 @@ Low-traffic services break ratio alerts. With 50 requests an hour, two failures 
       why: "Requests failed by the load balancer during pod replacement never reach the service, so its metrics cannot count them. Raising the target changes nothing if the failures are invisible to the measurement.",
     },
     {
-      q: "With a 99.9% objective, the error rate has been 2% for the last 70 minutes and 0.05% for the last 5 minutes. Under the Workbook's multiwindow rules, does the fast page fire?",
+      q: "With a 99.9% objective, the error rate over the last hour is 2% and over the last 5 minutes is 0.05%. Under the Workbook's multiwindow rules, does the fast page fire?",
       options: [
         "Yes, the 1-hour burn rate is 20, above 14.4",
         "No, the short window shows the problem has stopped",

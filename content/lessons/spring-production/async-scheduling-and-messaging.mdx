@@ -1,0 +1,532 @@
+export const reviewed = "2026-12";
+
+Placing an order takes 5 seconds because the service calls the email provider before it answers, and on a bad day the provider takes 30. The ask is to return 201 immediately and send the confirmation in the background. A second ticket sits behind it: the nightly stale-order sweep ran twice last night, because the service now runs on two instances.
+
+By the end you will have both fixed, and you will know what each fix costs. You will make confirmation asynchronous with an executor you sized yourself, kill the process mid-task and watch the confirmation vanish, move the work onto a RabbitMQ queue where the same crash loses nothing, and run a scheduled job on two instances so it fires once. Written against Spring Boot 4.2 (Spring Framework 7.1, Spring AMQP 4.2), RabbitMQ 4.3.8, PostgreSQL 19.0 and ShedLock 7.12 on Java 25, starting from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
+
+## @Async with an executor you chose
+
+`@Async` on a public method of a Spring bean makes calls to it return immediately: a proxy wraps the bean, and each call becomes a task submitted to an executor. The method body runs later, on another thread.
+
+Which executor matters more than the annotation. Spring Boot auto-configures one, `applicationTaskExecutor`, with 8 core threads, no maximum and an unbounded queue (as of Boot 4.2). An unbounded queue means the pool never grows past 8 and never refuses work: when the email provider slows down, tasks pile up in heap until the service runs out of memory, and every queued confirmation dies with it. Give background work its own executor with limits you picked. In `AsyncConfig.java`:
+
+```java
+package com.example.orders;
+
+import java.util.concurrent.ThreadPoolExecutor;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.aop.interceptor.AsyncUncaughtExceptionHandler;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.AsyncConfigurer;
+import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+
+@Configuration
+@EnableAsync
+class AsyncConfig implements AsyncConfigurer {
+
+    private static final Logger log = LoggerFactory.getLogger(AsyncConfig.class);
+
+    @Bean
+    ThreadPoolTaskExecutor confirmationExecutor() {
+        var executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(4);
+        executor.setMaxPoolSize(8);
+        executor.setQueueCapacity(100);
+        executor.setThreadNamePrefix("confirm-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(20);
+        return executor;
+    }
+
+    @Override
+    public AsyncUncaughtExceptionHandler getAsyncUncaughtExceptionHandler() {
+        return (ex, method, params) -> log.error("@Async {} failed", method.getName(), ex);
+    }
+}
+```
+
+A `ThreadPoolExecutor` grows in a non-obvious order: it runs up to 4 threads, then queues up to 100 tasks, and only when the queue is full does it add threads up to 8. When all 8 are busy and the queue is full, the rejection policy decides. `CallerRunsPolicy` runs the task on the submitting thread, here the HTTP request thread, which slows intake down instead of dropping work; `AbortPolicy`, the default, throws `TaskRejectedException` back to the caller. Size from arithmetic: at 4 confirmations a second taking 5 seconds each, 20 are in flight, so 4 threads keep a backlog that the queue absorbs for a while and 8 threads clear it.
+
+The handler matters for `void` methods. An exception thrown from an `@Async` method returning `CompletableFuture` is delivered to whoever holds the future; from a `void` method there is nobody to deliver it to, so it goes to the `AsyncUncaughtExceptionHandler` or, by default, a log line that is easy to miss.
+
+The work itself, in `ConfirmationService.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Duration;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Service;
+
+@Service
+public class ConfirmationService {
+
+    private static final Logger log = LoggerFactory.getLogger(ConfirmationService.class);
+
+    @Async("confirmationExecutor")
+    public void sendConfirmation(long orderId) {
+        log.info("Sending confirmation for order {}", orderId);
+        try {
+            Thread.sleep(Duration.ofSeconds(5)); // stands in for a slow email provider
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("Interrupted before confirming order {}", orderId);
+            return;
+        }
+        log.info("Confirmation sent for order {}", orderId);
+    }
+}
+```
+
+In `OrderService.java`, add the imports `org.slf4j.Logger` and `org.slf4j.LoggerFactory`, then replace the field, constructor and `place` with:
+
+```java
+    private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
+    private final OrderRepository orders;
+    private final ConfirmationService confirmations;
+
+    public OrderService(OrderRepository orders, ConfirmationService confirmations) {
+        this.orders = orders;
+        this.confirmations = confirmations;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        Order saved = orders.save(new Order(orders.nextId(), customerId, lineItems,
+                Order.Status.NEW, Instant.now()));
+        log.info("Placed order {}", saved.id());
+        confirmations.sendConfirmation(saved.id());
+        return saved;
+    }
+```
+
+The method lives in a separate bean on purpose. `@Async` works through the proxy, so a call from inside the same class (`this.sendConfirmation(...)`) never reaches the proxy and runs synchronously, with no error. The same applies to `@Transactional` and `@PreAuthorize`. And the new thread does not inherit the request's `ThreadLocal` state: no security context, no MDC fields beyond what tracing propagates.
+
+<Callout kind="production">
+Kubernetes sends SIGTERM and waits `terminationGracePeriodSeconds`, 30 seconds by default, before SIGKILL. Spring Boot's graceful shutdown stops accepting requests and lets running work finish within `spring.lifecycle.timeout-per-shutdown-phase` (30 s by default). Keep the executor's await time, here 20 seconds, inside both, or the platform kills the JVM mid-task anyway.
+</Callout>
+
+## What a crash loses
+
+Graceful shutdown helps on a deploy. It does nothing for an `OutOfMemoryError`, a node failure or `kill -9`: the executor's queue is a Java object in heap, and when the process dies the queued and running tasks die with it, with no record that they existed. The order is saved, the customer never hears about it, and nothing will ever retry.
+
+<ArchDiagram
+  title="Background confirmation: in-memory executor versus a durable queue"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Order service", kind: "service", col: 2, row: 2 },
+    { id: "executor", label: "Confirmation executor", kind: "worker", col: 3, row: 1, note: "queue in heap" },
+    { id: "email", label: "Email provider", kind: "external", col: 4, row: 1, note: "5 s per call" },
+    { id: "broker", label: "RabbitMQ", kind: "queue", col: 3, row: 3, note: "durable queue" },
+    { id: "listener", label: "Confirmation listener", kind: "worker", col: 4, row: 3, note: "acks when done" },
+    { id: "dlq", label: "Dead-letter queue", kind: "queue", col: 3, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "POST", both: true },
+    { from: "api", to: "executor", label: "submit" },
+    { from: "executor", to: "email", label: "send" },
+    { from: "api", to: "broker", label: "publish", style: "async" },
+    { from: "broker", to: "listener", label: "deliver", both: true },
+    { from: "listener", to: "email", label: "send" },
+    { from: "broker", to: "dlq", label: "dead-letter", style: "async" },
+  ]}
+  steps={[
+    { title: "Async in memory", text: "The request thread saves the order, submits a task and returns 201 in milliseconds. A confirm- thread calls the email provider five seconds later.", path: ["client", "api", "executor", "email"] },
+    { title: "Crash loses the task", text: "kill -9 while the task is queued or running. The queue was heap memory, so the confirmation is gone and nothing records that it ever existed.", path: ["client", "api", "executor"] },
+    { title: "Crash with a queue", text: "The message waits in RabbitMQ until a listener acknowledges it. A listener killed mid-send never acks, so after restart the broker delivers it again, flagged as redelivered.", path: ["client", "api", "broker", "listener", "broker", "listener", "email"] },
+    { title: "Poison message", text: "A message that fails every attempt is retried a bounded number of times, then rejected, and the broker moves it to the dead-letter queue for a person to inspect.", path: ["broker", "listener", "broker", "dlq"] },
+  ]}
+  caption="The executor is fast and forgets. The broker is a network hop slower and remembers until someone says the work is done."
+/>
+
+| Mechanism | Survives a crash | Use it for |
+| --- | --- | --- |
+| `@Async` executor | No; queued and running tasks are lost | Work you can lose or recompute: cache warming, best-effort notifications |
+| Application event, `@EventListener` | No; runs in the same process | Decoupling code inside one service |
+| `@TransactionalEventListener` | No; runs after commit, in memory | Side effects that must not happen for rolled-back data |
+| Message queue (RabbitMQ, SQS) | Yes, until acknowledged | Work that must happen at least once |
+| Transactional outbox | Yes, atomically with the data | Work that must happen if and only if the data change committed |
+| `@Scheduled` | The schedule survives restarts; a running job does not | Periodic sweeps that are safe to run again |
+
+[Queues and streams](/learn/distributed/queues-and-streams) covers choosing a broker; [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency) covers why at least once means the listener must tolerate duplicates.
+
+## Events after commit, and the gap they leave
+
+Rather than call the broker from `OrderService`, publish a Spring application event and let a listener relay it. In `OrderPlaced.java`:
+
+```java
+package com.example.orders;
+
+public record OrderPlaced(long orderId, String customerId) {}
+```
+
+The relay, in `OrderPlacedRelay.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
+
+@Component
+class OrderPlacedRelay {
+
+    private final RabbitTemplate rabbit;
+
+    OrderPlacedRelay(RabbitTemplate rabbit) {
+        this.rabbit = rabbit;
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    void relay(OrderPlaced event) {
+        rabbit.convertAndSend(MessagingConfig.CONFIRMATIONS, event);
+    }
+}
+```
+
+`@TransactionalEventListener` holds the event until the surrounding transaction commits, so a rolled-back order never sends a confirmation. If the event is published with no transaction active, it is dropped, unless `fallbackExecution = true` runs it immediately; this lesson's in-memory repository has no transaction, so the flag is needed here. Once the order is in a database inside `@Transactional` ([transactions in Spring](/learn/spring-data/transactions-in-spring)), the flag can go.
+
+One gap remains. A crash after the commit and before `convertAndSend` loses the message, because the commit and the send are two writes to two systems. The fix is the transactional outbox: write the event to a table in the same transaction and relay it from there. [Data consistency across services](/learn/spring-microservices/data-consistency-across-services) builds it.
+
+## Message listeners: acknowledgement, concurrency, retries, dead letters
+
+The listener model is the same across Spring's RabbitMQ, Kafka, JMS and SQS support: a container owns consumer threads, pulls messages, calls your method, and acknowledges when it returns. [Event-driven services with Kafka](/learn/spring-microservices/event-driven-with-kafka) applies it to Kafka in depth; here the broker is RabbitMQ, through `spring-boot-starter-rabbitmq` (Boot 4's name for the old AMQP starter).
+
+Declare the queues and a JSON converter in `MessagingConfig.java`. `RabbitAdmin` creates declared queues on the broker at startup:
+
+```java
+package com.example.orders;
+
+import org.springframework.amqp.core.Queue;
+import org.springframework.amqp.core.QueueBuilder;
+import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
+import org.springframework.amqp.support.converter.MessageConverter;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+class MessagingConfig {
+
+    static final String CONFIRMATIONS = "order-confirmations";
+    static final String CONFIRMATIONS_DLQ = "order-confirmations.dlq";
+
+    @Bean
+    Queue confirmationsQueue() {
+        return QueueBuilder.durable(CONFIRMATIONS)
+                .deadLetterExchange("")
+                .deadLetterRoutingKey(CONFIRMATIONS_DLQ)
+                .build();
+    }
+
+    @Bean
+    Queue confirmationsDeadLetterQueue() {
+        return QueueBuilder.durable(CONFIRMATIONS_DLQ).build();
+    }
+
+    @Bean
+    MessageConverter jsonMessageConverter() {
+        return new JacksonJsonMessageConverter();
+    }
+}
+```
+
+`JacksonJsonMessageConverter` is the Jackson 3 converter in Spring AMQP 4; Boot applies a `MessageConverter` bean to both `RabbitTemplate` and the listener containers. The listener, in `ConfirmationListener.java`. The `c-poison` check is a lab device to make one message fail every time:
+
+```java
+package com.example.orders;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.amqp.support.AmqpHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.stereotype.Component;
+
+@Component
+class ConfirmationListener {
+
+    private static final Logger log = LoggerFactory.getLogger(ConfirmationListener.class);
+
+    private final ConfirmationService confirmations;
+
+    ConfirmationListener(ConfirmationService confirmations) {
+        this.confirmations = confirmations;
+    }
+
+    @RabbitListener(queues = MessagingConfig.CONFIRMATIONS)
+    void on(OrderPlaced event, @Header(AmqpHeaders.REDELIVERED) boolean redelivered) {
+        log.info("Received order {} (redelivered={})", event.orderId(), redelivered);
+        if (event.customerId().equals("c-poison")) {
+            throw new IllegalStateException("Cannot confirm order " + event.orderId());
+        }
+        confirmations.sendConfirmation(event.orderId());
+    }
+}
+```
+
+Remove `@Async` (and its import) from `ConfirmationService.sendConfirmation`. The listener thread is already a background thread, and the acknowledgement must wait until the email is sent: hand the work to another executor and the message is acked before the work is done, which brings the loss back.
+
+The container's behaviour is configuration, in `application.properties`:
+
+```properties
+spring.rabbitmq.listener.simple.concurrency=2
+spring.rabbitmq.listener.simple.max-concurrency=4
+spring.rabbitmq.listener.simple.prefetch=10
+spring.rabbitmq.listener.simple.retry.enabled=true
+spring.rabbitmq.listener.simple.retry.max-retries=2
+spring.rabbitmq.listener.simple.retry.initial-interval=1s
+spring.rabbitmq.listener.simple.default-requeue-rejected=false
+```
+
+- **Acknowledgement**: the default mode acks when your method returns and rejects when it throws. A process that dies in between never acks, and the broker redelivers.
+- **Concurrency and prefetch**: 2 consumer threads, growing to 4 under load, each holding up to 10 unacknowledged messages. Prefetch times threads is how much work a crash puts back on the queue.
+- **Retries**: in-process, 1 attempt plus 2 retries a second apart. In Boot 4 the property is `max-retries`, not Boot 3's `max-attempts`.
+- **Dead letters**: when retries run out, Boot's default recoverer rejects without requeue, and RabbitMQ routes the message to the queue's dead-letter target. Without `default-requeue-rejected=false` and a dead-letter queue, a poison message loops forever.
+
+## Scheduled jobs on more than one instance
+
+`@Scheduled` runs on every instance that has the bean. On two replicas, a nightly job runs twice. In `StaleOrderSweeper.java`:
+
+```java
+package com.example.orders;
+
+import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+@Component
+class StaleOrderSweeper {
+
+    private static final Logger log = LoggerFactory.getLogger(StaleOrderSweeper.class);
+
+    @Scheduled(cron = "*/10 * * * * *")
+    @SchedulerLock(name = "staleOrderSweep", lockAtLeastFor = "PT5S")
+    void sweep() {
+        log.info("Sweeping stale orders");
+    }
+}
+```
+
+Three fixes exist. **A distributed lock**: ShedLock writes a row per job to a shared table, and an instance runs the job only if it can take the row. `lockAtLeastFor` keeps the lock for 5 seconds even if the job finishes in 1, so an instance whose clock is a little behind cannot start a second run; `lockAtMostFor` releases it if the holder dies. **Leader election**: only the elected instance runs schedules (Spring Integration and Kubernetes leases both offer it). **Move the schedule out**: a Kubernetes `CronJob` or a cloud scheduler calls an endpoint or starts a job, so the application holds no schedule. ShedLock is the smallest change. It does not make a job exactly-once: a job killed halfway runs again next time, so jobs must be safe to repeat.
+
+The lock configuration, in `SchedulingConfig.java`:
+
+```java
+package com.example.orders;
+
+import javax.sql.DataSource;
+
+import net.javacrumbs.shedlock.core.LockProvider;
+import net.javacrumbs.shedlock.provider.jdbctemplate.JdbcTemplateLockProvider;
+import net.javacrumbs.shedlock.spring.annotation.EnableSchedulerLock;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@Configuration
+@EnableScheduling
+@EnableSchedulerLock(defaultLockAtMostFor = "PT1M")
+class SchedulingConfig {
+
+    @Bean
+    LockProvider lockProvider(DataSource dataSource) {
+        return new JdbcTemplateLockProvider(JdbcTemplateLockProvider.Configuration.builder()
+                .withJdbcTemplate(new JdbcTemplate(dataSource))
+                .usingDbTime()
+                .build());
+    }
+}
+```
+
+`usingDbTime()` compares lock times on the database clock, so application hosts with drifting clocks agree.
+
+## Hands-on
+
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, Docker and `curl`. Run the service as a jar so you can kill it precisely.
+
+1. Add `AsyncConfig.java`, `ConfirmationService.java` and the `OrderService.java` changes from the first section. Build and start:
+
+```bash
+./mvnw -q package -DskipTests
+java -jar target/orders-0.0.1-SNAPSHOT.jar
+```
+
+2. In a second terminal, place three orders and, within five seconds, kill the JVM:
+
+```bash
+for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code} %{time_total}\n' -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[]}'; done
+pkill -9 -f orders-0.0.1-SNAPSHOT.jar
+```
+
+Each request returns `201` in milliseconds after the first. The log shows the request thread and the executor thread, and no `Confirmation sent` line ever appears:
+
+```text
+[io-8080-exec-1] com.example.orders.OrderService          : Placed order 1
+[      confirm-1] com.example.orders.ConfirmationService   : Sending confirmation for order 1
+[io-8080-exec-3] com.example.orders.OrderService          : Placed order 2
+[      confirm-2] com.example.orders.ConfirmationService   : Sending confirmation for order 2
+[io-8080-exec-2] com.example.orders.OrderService          : Placed order 3
+[      confirm-3] com.example.orders.ConfirmationService   : Sending confirmation for order 3
+```
+
+3. Start again, place one order, and stop with SIGTERM instead (`pkill -f orders-0.0.1-SNAPSHOT.jar`). This time the confirmation finishes after Tomcat has stopped:
+
+```text
+[ionShutdownHook] o.s.boot.tomcat.GracefulShutdown         : Commencing graceful shutdown. Waiting for active requests to complete
+[tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown         : Graceful shutdown complete
+[      confirm-1] com.example.orders.ConfirmationService   : Confirmation sent for order 1
+```
+
+4. Start RabbitMQ. Add `spring-boot-starter-rabbitmq` to `pom.xml`, then `OrderPlaced.java`, `OrderPlacedRelay.java`, `MessagingConfig.java`, `ConfirmationListener.java` and the listener properties from the sections above, and remove `@Async` from `ConfirmationService`. In `OrderService.java`, inject `ApplicationEventPublisher events` (from `org.springframework.context`) in place of `ConfirmationService`, and replace the `sendConfirmation` call with `events.publishEvent(new OrderPlaced(saved.id(), customerId));`.
+
+```bash
+docker run -d --name rabbit -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 rabbitmq:4.3.8-management
+```
+
+5. Rebuild, start, place one normal and one poison order, and kill the JVM within five seconds. Both messages are back on the queue:
+
+```bash
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[]}'
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-poison","items":[]}'
+pkill -9 -f orders-0.0.1-SNAPSHOT.jar
+docker exec rabbit rabbitmqctl list_queues name messages
+```
+
+```text
+name	messages
+order-confirmations.dlq	0
+order-confirmations	2
+```
+
+6. Start the service again. Order 1 is redelivered and confirmed; order 2 fails three times and moves to the dead-letter queue (`list_queues` now shows `order-confirmations.dlq	1`):
+
+```text
+[ntContainer#0-2] c.example.orders.ConfirmationListener    : Received order 1 (redelivered=true)
+[ntContainer#0-2] com.example.orders.ConfirmationService   : Confirmation sent for order 1
+[ntContainer#0-2] c.example.orders.ConfirmationListener    : Received order 2 (redelivered=true)
+[ntContainer#0-2] c.example.orders.ConfirmationListener    : Received order 2 (redelivered=true)
+[ntContainer#0-2] c.example.orders.ConfirmationListener    : Received order 2 (redelivered=true)
+[ntContainer#0-2] o.s.a.r.r.RejectAndDontRequeueRecoverer  : Retries exhausted for message (Body:'{"orderId":2,"customerId":"c-poison"}' ...
+```
+
+7. Start PostgreSQL and create ShedLock's table:
+
+```bash
+docker run -d --name pg -p 127.0.0.1:5432:5432 -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders postgres:19.0
+docker exec -i pg psql -U orders -d orders -c "CREATE TABLE shedlock (name VARCHAR(64) NOT NULL PRIMARY KEY, lock_until TIMESTAMP NOT NULL, locked_at TIMESTAMP NOT NULL, locked_by VARCHAR(255) NOT NULL);"
+```
+
+8. Add `spring-boot-starter-jdbc`, `org.postgresql:postgresql`, and `net.javacrumbs.shedlock:shedlock-spring` plus `shedlock-provider-jdbc-template` at version `7.12.0` to `pom.xml`; set `spring.datasource.url=jdbc:postgresql://localhost:5432/orders` with username and password `orders`; add `StaleOrderSweeper.java` and `SchedulingConfig.java`. First comment out `@SchedulerLock`, rebuild and start two instances:
+
+```bash
+java -jar target/orders-0.0.1-SNAPSHOT.jar --server.port=8080
+java -jar target/orders-0.0.1-SNAPSHOT.jar --server.port=8081
+```
+
+Both log `Sweeping stale orders` at :00, :10, :20. Restore `@SchedulerLock`, rebuild and restart both: each tick now runs on exactly one instance (the process id column tells them apart):
+
+```text
+2026-12-06T01:27:40.028+07:00  INFO 710254 --- [orders] [   scheduling-1] com.example.orders.StaleOrderSweeper     : Sweeping stale orders
+2026-12-06T01:27:50.042+07:00  INFO 710829 --- [orders] [   scheduling-1] com.example.orders.StaleOrderSweeper     : Sweeping stale orders
+2026-12-06T01:28:00.093+07:00  INFO 710254 --- [orders] [   scheduling-1] com.example.orders.StaleOrderSweeper     : Sweeping stale orders
+```
+
+Clean up with `docker rm -f rabbit pg`.
+
+## Common mistakes
+
+**Calling an `@Async` method from the same class.** Symptom: the request takes five seconds and the log shows `Sending confirmation` on an `io-8080-exec` request thread. Fix: put the method on another bean.
+
+**Trusting the default executor.** Symptom: heap grows during a provider outage until `OutOfMemoryError`, because the queue is unbounded. Fix: a named executor with a bounded queue and a rejection policy.
+
+**Exceptions that vanish.** Symptom: confirmations silently stop; the only trace is an `Unexpected exception occurred invoking async method` line. Fix: an `AsyncUncaughtExceptionHandler` that logs loudly and counts failures, or return `CompletableFuture`.
+
+**Handing listener work to another thread.** Symptom: messages are acked instantly and still lost on a crash. Fix: do the work on the listener thread; scale with `concurrency`.
+
+**Retries without a dead-letter queue.** Symptom: one bad message is redelivered in a tight loop, CPU climbs and the queue behind it stops moving. Fix: bounded retries, `default-requeue-rejected=false`, a dead-letter queue and an alert on its depth.
+
+**A schedule on every replica.** Symptom: the nightly report email arrives twice, once per pod. Fix: ShedLock, leader election, or a CronJob outside the application.
+
+## Checklist
+
+- [ ] Every `@Async` method names an executor with a bounded queue, a maximum and a rejection policy.
+- [ ] `void` async methods have an uncaught exception handler that logs and counts failures.
+- [ ] Executor shutdown waits are shorter than the platform's grace period.
+- [ ] Work that must not be lost goes through a durable queue or an outbox, not an executor.
+- [ ] Listeners ack only after the work is done, and handle redelivered duplicates idempotently.
+- [ ] Retries are bounded and every queue has a dead-letter queue with an alert on its depth.
+- [ ] Every `@Scheduled` job is locked, leader-elected or moved out of the application, and safe to run twice.
+- [ ] Queue depth, executor queue size and job durations are on a dashboard.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "An executor has core 4, max 8, queue 100 and AbortPolicy. Under load there are 4 busy threads and 30 queued tasks. How many threads are running?",
+      options: [
+        "8, because the pool grows before it queues",
+        "4; the pool grows past core only when the queue is full",
+        "34, one per task",
+        "It depends on the number of CPU cores",
+      ],
+      answer: 1,
+      why: "ThreadPoolExecutor fills core threads, then the queue, and adds threads up to max only when the queue rejects. With an unbounded queue, max is never reached at all.",
+    },
+    {
+      q: "OrderService.place calls this.sendConfirmation(id), a method in the same class annotated @Async. What happens?",
+      options: [
+        "It runs asynchronously on the default executor",
+        "Startup fails because @Async needs a separate bean",
+        "It runs synchronously on the request thread with no warning",
+        "It throws TaskRejectedException",
+      ],
+      answer: 2,
+      why: "@Async is applied by a proxy around the bean. A call through this bypasses the proxy, so the method runs inline. Nothing reports it; the request is just slow.",
+    },
+    {
+      q: "A listener receives a message and submits the real work to an @Async executor, then returns. The pod is killed with SIGKILL a second later. What happens to the message?",
+      options: [
+        "It is lost: it was acked when the listener returned, and the executor's task died with the process",
+        "RabbitMQ redelivers it, because the work did not finish",
+        "It moves to the dead-letter queue",
+        "It is still in the executor queue after restart",
+      ],
+      answer: 0,
+      why: "The container acks when the method returns. From the broker's view the work is done, and the in-memory task died with the JVM. Doing the work on the listener thread keeps the ack honest.",
+    },
+    {
+      q: "A job with @SchedulerLock(name = \"report\", lockAtMostFor = \"PT10M\") normally takes 25 minutes. It is still running on replica A at 02:10. What does the lock do at that moment?",
+      options: [
+        "Nothing; it is held until the job returns",
+        "It expires, so replica B, or a restarted pod, that tries now can start a second run alongside A",
+        "ShedLock interrupts the job on replica A",
+        "ShedLock extends it by another 10 minutes",
+      ],
+      answer: 1,
+      why: "lockAtMostFor is a hard expiry meant to free the lock when its holder crashes; it is not renewed while the job runs. Set it longer than the job can ever take, and keep jobs safe to run twice.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Task execution and scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html), Spring Framework reference. `@Async`, executors, `@Scheduled` and their shutdown behaviour.
+- [Task execution and scheduling](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html), Spring Boot reference. The auto-configured executor and scheduler and their properties.
+- [Spring AMQP reference](https://docs.spring.io/spring-amqp/reference/), Spring AMQP. Listener containers, acknowledgement modes, retry and recoverers.
+- [Dead letter exchanges](https://www.rabbitmq.com/docs/dlx), RabbitMQ documentation. How rejected and expired messages are routed.
+- [ShedLock](https://github.com/lukas-krecan/ShedLock), project README. Providers, `lockAtMostFor` and `lockAtLeastFor`, and what ShedLock does not guarantee.
+- [Transaction-bound events](https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html), Spring Framework reference. `@TransactionalEventListener` phases and `fallbackExecution`.

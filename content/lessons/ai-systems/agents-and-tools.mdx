@@ -17,6 +17,7 @@ Here is that loop with the limits a production version needs.
 
 ```ts
 async function runAgent(task: string, limits: Limits): Promise<RunResult> {
+  const runId = crypto.randomUUID();
   const messages: Message[] = [{ role: "user", content: task }];
   const seen = new Map<string, number>();
   const deadline = Date.now() + limits.wallClockMs;
@@ -104,7 +105,7 @@ The Model Context Protocol (MCP) defines one protocol between an AI application 
 | Resources | The application or user | Context identified by URI, such as files, records or schemas |
 | Prompts | The user | Templated messages or workflows the user picks |
 
-Clients can offer *elicitation*, a way for a server to ask the user for input mid-call. The 2026-07-28 revision deprecated the older client features Roots, Sampling and Logging, and moved long-running asynchronous *tasks* into an optional extension.
+Clients can offer *elicitation*, a way for a server to ask the user for input. In the 2026-07-28 revision a server no longer sends its own requests to the client: it returns an `input_required` result, and the client retries the original call with the answers (the multi round-trip request pattern). The same revision deprecated the older client features Roots, Sampling and Logging, and moved long-running asynchronous *tasks* into an optional extension.
 
 **Tool results and errors.** The specification separates protocol errors (unknown tool, malformed request) from tool execution errors, which come back as a normal result with `isError: true`. Clients should pass execution errors to the model so it can correct itself: the same principle as the error-message rule above. Tools can carry annotations such as `readOnlyHint`, `destructiveHint` and `idempotentHint`, and the specification says clients must treat annotations as untrusted unless the server is trusted. Use them as input to your policy, never as the policy.
 
@@ -298,4 +299,4 @@ The platform-level version of these controls, with queued runs, sandboxes and co
 - [Model Context Protocol specification, 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28). Architecture, tools, resources, prompts, transports and authorisation; read the changelog alongside it.
 - [Writing effective tools for agents](https://www.anthropic.com/engineering/writing-tools-for-agents) (Anthropic, 2025). Tool granularity, namespacing, token-efficient results and error messages, with an evaluation loop for tools.
 - [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system) (Anthropic, 2025). Token costs of agents and sub-agents, when parallel sub-agents pay off, and production lessons on errors and deploys.
-- [LLM06:2025 Excessive Agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/), OWASP Top 10 for LLM Applications. Excessive functionality, permissions and autonomy, with mitigations.
+- [LLM03:2026 Excessive Agency](https://genai.owasp.org/llm2026/llm032026-excessive-agency/), OWASP Top 10 for LLM Applications (2026 edition, August 2026). Excessive functionality, permissions and autonomy, with mitigations.

@@ -74,7 +74,7 @@ bucket = first 32 bits of SHA-256(flag_key + "." + salt + "." + user_id) mod 10,
 user gets B if bucket is below rollout_percent * 100
 ```
 
-The same user and flag always land in the same bucket, in any service, after any restart, with no stored assignment. Raising the rollout from 10% to 20% moves the threshold from 1,000 to 2,000, so everyone in the first 10% stays in. Including the flag key means each flag's 10% is a different set of users, so the same unlucky people are not in every experiment. The SDKs in every language share one specification with test vectors, because two SDKs that hash differently put a user in two groups. The bug in the brief was a random draw per evaluation cached per process.
+The same user and flag always land in the same bucket, in any service, after any restart, with no stored assignment. Raising the rollout from 10% to 20% moves the threshold from 1,000 to 2,000, so everyone in the first 10% stays in. Including the flag key means each flag's 10% is a different set of users, so the same unlucky people are not in every experiment. The SDKs in every language share one specification with test vectors, because two SDKs that hash differently put a user in two groups. The bug in the brief is what any scheme that re-draws users when the percentage changes produces, such as a random draw cached per process.
 
 ### Control plane and data plane
 
@@ -86,10 +86,10 @@ The control plane is the console and API, a Postgres database of flag versions, 
   title="Changes flow out; evaluation never calls back"
   nodes={[
     { id: "ui", label: "Flag console", kind: "client", col: 1, row: 1 },
-    { id: "cp", label: "Control plane API", kind: "service", col: 2, row: 1, note: "approvals, audit" },
-    { id: "snap", label: "Snapshot store", kind: "storage", col: 3, row: 1, note: "version N" },
+    { id: "cp", label: "Control plane API", kind: "service", col: 2, row: 1 },
+    { id: "snap", label: "Snapshot store", kind: "storage", col: 3, row: 1 },
     { id: "pg", label: "Flag config DB", kind: "database", col: 2, row: 2, note: "immutable versions" },
-    { id: "relay", label: "Relay tier", kind: "service", col: 3, row: 2, note: "SSE stream" },
+    { id: "relay", label: "Relay tier", kind: "service", col: 3, row: 2 },
     { id: "cflags", label: "Client flag API", kind: "service", col: 4, row: 2 },
     { id: "browser", label: "Browser or app", kind: "client", col: 5, row: 2 },
     { id: "app", label: "Service with SDK", kind: "service", col: 3, row: 3, note: "rules in memory" },
@@ -130,7 +130,7 @@ Defaults matter: every call site passes one, and it must be the existing, safe b
 
 Versions are immutable rows: who, when, the diff and a required reason. The audit view is a query over them; rollback publishes an old version as a new one. Flags tagged critical require a second approver in production. See [authorization](/learn/security/authorization).
 
-Kill switches are a flag type: boolean, no targeting, on by default and named for what they disable (`payments.use_fallback_provider`). They skip approval, because waiting for a reviewer at 03:00 defeats the point, but flipping one pages the owning team and is in the audit. Each is flipped in staging monthly, because an untested kill switch is a guess. See [safe deploys](/learn/reliability/safe-deploys).
+Kill switches are a flag type: boolean, no targeting, on in normal running with a code default of on, and turned off to disable one named feature (`checkout.recommendations_enabled`). They skip approval, because waiting for a reviewer at 03:00 defeats the point, but flipping one pages the owning team and is in the audit. Each is flipped in staging monthly, because an untested kill switch is a guess. See [safe deploys](/learn/reliability/safe-deploys).
 
 ### What browsers receive
 

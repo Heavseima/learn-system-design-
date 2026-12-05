@@ -1,0 +1,274 @@
+## The brief
+
+The order service also tracks stock. Placing an order runs one local transaction that checks `stock.on_hand`, decrements it and inserts the order, in one Postgres database:
+
+```sql
+begin;
+update stock set on_hand = on_hand - 3 where sku = 'BOOK-1' and on_hand >= 3;
+insert into orders (id, customer_id, sku, quantity, status) values (gen_random_uuid(), 'c-42', 'BOOK-1', 3, 'PLACED');
+commit;
+```
+
+A warehouse team is being formed and will own stock from next quarter, with its own release cadence and its own on-call. Their lead has asked for inventory as a separate service before they take it over. The ticket:
+
+> **Extract inventory from the order service.**
+>
+> - Two Spring Boot services, `orders` and `inventory`, each with its own Postgres database. Neither service reads or writes the other's tables; they talk only over the network.
+> - Placing an order makes a synchronous call to inventory to reserve stock, with a connect timeout and a read timeout. Out of stock is a 409 to the client. If inventory is down or too slow, the client gets a 503 within about two seconds and no order exists.
+> - When an order is committed, an `OrderPlaced` event reaches inventory, which turns the reservation into a real decrement of stock. The event is written through a **transactional outbox**: the outbox row is inserted in the same database transaction as the order.
+> - The consumer is idempotent: delivering the same event twice changes stock once. Prove it by redelivering.
+> - A retried reserve call for the same order reserves once.
+> - At least one test at the boundary: a contract test that pins the request one service sends to the shape the other accepts, or an integration test across the two.
+
+Assume a few orders a second at peak, a few hundred SKUs, and that inventory restarts several times a day during the handover. Use Postgres in Docker for both databases. Kafka is optional: a relay that delivers outbox rows over HTTP to an inbox endpoint is acceptable, and so is a relay to a Kafka topic. Say which you chose and why.
+
+You need a JDK 25, Docker and `curl`. Generate each service from Spring Initializr with `web,jdbc,flyway,postgresql,actuator,testcontainers` (add `validation`, and `spring-boot-starter-restclient` to orders), or start from your own order service. The lessons behind each part: [from monolith to microservices](/learn/spring-microservices/monolith-to-microservices), [data consistency across services](/learn/spring-microservices/data-consistency-across-services), [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas), [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency), [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience) and [testing microservices](/learn/spring-microservices/testing-microservices).
+
+A finished answer is the two services, their migrations, the tests, and a transcript of the checks in the rubric.
+
+## Your design
+
+Write down your choices before you build (who owns which table, what the reserve call does on retry, how the relay finds and marks rows, how the consumer recognises a duplicate, what happens to a reservation whose order never commits).
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "own-databases", text: "Each service has its own database and Flyway migrations; grepping the orders code for the stock or reservations tables, and the inventory code for orders or outbox, finds nothing" },
+    { id: "outbox-same-tx", text: "The order insert and the outbox insert run inside one transaction on one connection, and no network call happens inside that transaction; a test shows a failed placement leaves neither row" },
+    { id: "timeouts", text: "The client to inventory has an explicit connect and read timeout; with the inventory process paused (kill -STOP), POST /orders returns 503 in about the read timeout, not after 30 seconds or more" },
+    { id: "inventory-down", text: "With inventory stopped, POST /orders returns 503 immediately with a problem body, and select count(*) from orders does not change" },
+    { id: "out-of-stock", text: "Ordering more than is available returns 409 from orders, and inventory leaves no reservation row behind" },
+    { id: "idempotent-reserve", text: "Calling the reserve endpoint twice with the same order id returns success both times and increases reserved stock once" },
+    { id: "relay-marks-published", text: "After a placement, the outbox row gets a published_at within a second or two, and the relay locks rows (for example FOR UPDATE SKIP LOCKED) so two instances cannot send the same batch concurrently" },
+    { id: "redelivery-proof", text: "Setting published_at back to null makes the relay send the event again; inventory logs it as a duplicate and stock on_hand is unchanged" },
+    { id: "orphan-reservations", text: "A reservation whose order never committed (inventory answered after orders gave up) is released after a time limit rather than holding stock forever" },
+    { id: "boundary-test", text: "./mvnw test in orders runs a contract or integration test that fails if the reserve request's path, method or JSON body changes, and maps 409 and 5xx to distinct exceptions" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+Written against Spring Boot 4.2.0 (Spring Framework 7.1, Flyway 12.11, Testcontainers 2.0) on Java 25 with `postgres:18-alpine`, and run as described in December 2026. This answer uses **no broker**: the relay delivers outbox rows over HTTP to an inbox endpoint on inventory. That keeps the moving parts to two services and two databases, and the outbox and idempotency logic are identical with Kafka; only the relay's send call and the consumer's entry point change. Both services use `JdbcClient` rather than JPA, because the outbox and the dedupe are easier to reason about as visible SQL.
+
+<ArchDiagram
+  title="Reserve synchronously, confirm through the outbox"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "orders", label: "orders", kind: "service", col: 2, row: 2, note: "timeouts 500ms / 2s" },
+    { id: "ordersdb", label: "orders DB", kind: "database", col: 2, row: 3, note: "orders + outbox" },
+    { id: "relay", label: "Outbox relay", kind: "worker", col: 3, row: 3, note: "every 500 ms" },
+    { id: "inventory", label: "inventory", kind: "service", col: 4, row: 2 },
+    { id: "invdb", label: "inventory DB", kind: "database", col: 4, row: 3, note: "stock, reservations" },
+  ]}
+  edges={[
+    { from: "client", to: "orders", label: "POST", both: true },
+    { from: "orders", to: "inventory", label: "PUT reservation", both: true },
+    { from: "orders", to: "ordersdb", label: "one tx", both: true },
+    { from: "relay", to: "ordersdb", label: "poll", both: true },
+    { from: "relay", to: "inventory", label: "OrderPlaced", via: "v", style: "async" },
+    { from: "inventory", to: "invdb", label: "SQL", both: true },
+  ]}
+  steps={[
+    { title: "Place an order", text: "orders generates the order id, reserves stock over HTTP, then inserts the order and its outbox row in one transaction and answers 201.", path: ["client", "orders", "inventory", "invdb", "inventory", "orders", "ordersdb", "orders", "client"] },
+    { title: "Relay the event", text: "The relay locks unpublished rows, posts each event to inventory's inbox, and marks the row published only after a 2xx. A crash between the two means a resend, never a loss.", path: ["relay", "ordersdb", "relay", "inventory", "invdb"] },
+    { title: "Inventory down", text: "The reserve call fails on connect or read timeout before any transaction opens, so the client gets 503 and the orders database is untouched.", path: ["client", "orders", "inventory", "orders", "client"] },
+  ]}
+  caption="The synchronous call protects the stock level; the outbox makes the follow-up durable. Neither service touches the other's database."
+/>
+
+### Two databases, two schemas
+
+In orders, `src/main/resources/db/migration/V1__orders_and_outbox.sql`:
+
+```sql
+create table orders (
+    id          uuid primary key,
+    customer_id varchar(64) not null,
+    sku         varchar(32) not null,
+    quantity    integer     not null check (quantity > 0),
+    status      varchar(16) not null,
+    created_at  timestamptz not null
+);
+
+create table outbox (
+    id           bigserial primary key,
+    event_id     uuid        not null unique,
+    aggregate_id uuid        not null,
+    type         varchar(64) not null,
+    payload      jsonb       not null,
+    created_at   timestamptz not null default now(),
+    published_at timestamptz
+);
+
+create index outbox_unpublished_idx on outbox (id) where published_at is null;
+```
+
+The partial index keeps the relay's query cheap however many published rows accumulate. Inventory's migration creates `stock (sku, on_hand, reserved)` with `check (reserved <= on_hand)`, `reservations (order_id uuid primary key, sku, quantity, status, created_at)` and `processed_events (event_id uuid primary key)`. The order's SKU and quantity are copied, not referenced: there is no foreign key across services, so each side keeps what it needs.
+
+### Reserve first, then one local transaction
+
+In orders, `OrderService.java`:
+
+```java
+    public UUID place(PlaceOrderRequest request) {
+        UUID orderId = UUID.randomUUID();
+        inventory.reserve(orderId, request.sku(), request.quantity());
+
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var event = new OrderPlaced(UUID.randomUUID(), orderId, request.sku(), request.quantity(), now);
+        tx.executeWithoutResult(status -> {
+            db.sql("""
+                    insert into orders (id, customer_id, sku, quantity, status, created_at)
+                    values (:id, :customerId, :sku, :quantity, 'PLACED', :createdAt)""")
+                    .param("id", orderId).param("customerId", request.customerId())
+                    .param("sku", request.sku()).param("quantity", request.quantity())
+                    .param("createdAt", now.atOffset(ZoneOffset.UTC))
+                    .update();
+            db.sql("""
+                    insert into outbox (event_id, aggregate_id, type, payload)
+                    values (:eventId, :orderId, 'order-placed', cast(:payload as jsonb))""")
+                    .param("eventId", event.eventId()).param("orderId", orderId)
+                    .param("payload", json.writeValueAsString(event))
+                    .update();
+        });
+        return orderId;
+    }
+```
+
+Three decisions. The order id is generated before the call, so it doubles as the reservation's idempotency key: a retried `PUT /reservations/{orderId}` finds the existing row. The HTTP call happens before the transaction opens, so a slow inventory never holds a pooled database connection. And a `TransactionTemplate` makes the transaction boundary visible in the method instead of relying on a proxy; `tx`, `db` and `json` (Boot's Jackson 3 `JsonMapper`) are constructor-injected.
+
+The timeouts are two properties in orders' `application.properties`, applied to the `RestClient.Builder` that `InventoryClient` is built from:
+
+```properties
+inventory.base-url=http://localhost:8081
+spring.http.clients.connect-timeout=500ms
+spring.http.clients.read-timeout=2s
+```
+
+`InventoryClient.reserve` maps a 409 to `OutOfStockException`, and a 5xx or a `ResourceAccessException` (refused connection, timeout) to `InventoryUnavailableException`; an `@ExceptionHandler` turns them into 409 and 503 problem bodies.
+
+### Inventory: reserve once, consume once
+
+Reserving inserts first and lets the primary key decide. In inventory, the body of `Reservations.reserve`, inside `@Transactional`:
+
+```java
+        int inserted = db.sql("""
+                insert into reservations (order_id, sku, quantity, status)
+                values (:orderId, :sku, :quantity, 'RESERVED')
+                on conflict (order_id) do nothing""")
+                .param("orderId", orderId).param("sku", sku).param("quantity", quantity)
+                .update();
+        if (inserted == 0) {
+            return Outcome.ALREADY_RESERVED;
+        }
+        int updated = db.sql("""
+                update stock set reserved = reserved + :quantity
+                where sku = :sku and on_hand - reserved >= :quantity""")
+                .param("sku", sku).param("quantity", quantity)
+                .update();
+        if (updated == 0) {
+            throw new OutOfStockException(sku, quantity);
+        }
+        return Outcome.CREATED;
+```
+
+The conditional `update` is the stock check and the reservation in one statement, so two concurrent orders for the last copy cannot both win. Throwing rolls back the reservation insert, which is why a 409 leaves no row.
+
+The consumer, in `OrderPlacedConsumer.java`, records the event id in the same transaction as its effect:
+
+```java
+    @Transactional
+    public void handle(OrderPlaced event) {
+        int fresh = db.sql("insert into processed_events (event_id) values (:id) on conflict do nothing")
+                .param("id", event.eventId())
+                .update();
+        if (fresh == 0) {
+            log.info("Duplicate OrderPlaced {} for order {}, skipped", event.eventId(), event.orderId());
+            return;
+        }
+        db.sql("""
+                with confirmed as (
+                    update reservations set status = 'CONFIRMED'
+                    where order_id = :orderId and status = 'RESERVED'
+                    returning sku, quantity)
+                update stock s set on_hand = s.on_hand - c.quantity, reserved = s.reserved - c.quantity
+                from confirmed c where s.sku = c.sku""")
+                .param("orderId", event.orderId())
+                .update();
+    }
+```
+
+If the effect fails, the dedupe row rolls back with it and a redelivery tries again. Recording the id in a separate transaction, or in memory, is the classic bug: a crash between the two loses the event or applies it twice.
+
+### The relay
+
+In orders, `OutboxRelay.java` (the class has `@Component`; the application has `@EnableScheduling`):
+
+```java
+    @Scheduled(fixedDelay = 500)
+    @Transactional
+    public void relay() {
+        var batch = db.sql("""
+                select id, type, payload::text as payload from outbox
+                where published_at is null order by id limit 20
+                for update skip locked""")
+                .query(Pending.class).list();
+        for (Pending row : batch) {
+            try {
+                inventory.deliver(row.type(), row.payload());
+            } catch (RuntimeException e) {
+                log.warn("Outbox row {} not delivered, will retry: {}", row.id(), e.getMessage());
+                return;
+            }
+            db.sql("update outbox set published_at = now() where id = :id").param("id", row.id()).update();
+        }
+    }
+```
+
+`deliver` posts to `/events/{type}`. `SKIP LOCKED` lets several orders instances run the relay without sending the same rows at once. Stopping at the first failure preserves order per batch. The cost of this simple form is that the HTTP call runs inside the relay's transaction; with batches of 20 and a 2-second read timeout that is bounded, and it never touches request threads.
+
+### What the run showed
+
+One order for 3 of 10 `BOOK-1` returned 201, its outbox row was published within the relay interval, and `GET /stock/BOOK-1` on inventory read `{"sku":"BOOK-1","onHand":7,"reserved":0}`. Then the redelivery:
+
+```bash
+docker exec orders-db psql -U orders -d orders -c "update outbox set published_at = null"
+```
+
+Inventory's log showed the original and the redelivery (ids shortened), and stock stayed at 7:
+
+```text
+Applied OrderPlaced 46c558c5-... for order e8a13d80-...
+Duplicate OrderPlaced 46c558c5-... for order e8a13d80-..., skipped
+```
+
+With the inventory process paused by `kill -STOP`, `POST /orders` returned 503 in 2.01 s (the read timeout); with it stopped, 503 in 0.01 s (connection refused), and the orders table did not grow. The paused case also exposed the gap this design must close: inventory processed the reserve once it was resumed, so it held a `RESERVED` row for an order that never existed. A scheduled job in inventory releases `RESERVED` rows older than a time limit (10 minutes here), moving them to `EXPIRED` and subtracting their quantity from `reserved` in one statement. Run with a 5 second limit, it logged `Released expired reservations on 1 SKUs` and `reserved` went back to 0.
+
+### The boundary test
+
+In orders, `InventoryClientContractTest` is a `@RestClientTest(components = InventoryClient.class, properties = "inventory.base-url=http://inventory")` slice with `MockRestServiceServer`:
+
+```java
+    @Test
+    void reserveSendsTheAgreedRequest() {
+        server.expect(requestTo("http://inventory/reservations/" + ORDER))
+                .andExpect(method(HttpMethod.PUT))
+                .andExpect(content().json("{\"sku\":\"BOOK-1\",\"quantity\":2}", JsonCompareMode.STRICT))
+                .andRespond(withStatus(HttpStatus.CREATED));
+        client.reserve(ORDER, "BOOK-1", 2);
+        server.verify();
+    }
+```
+
+Two more tests map 409 and 503 to their exceptions. On the inventory side a Testcontainers test reserves twice and handles the same event twice, asserting `on_hand` 7 and `reserved` 0. This is a consumer-side pin, not a full consumer-driven contract: nothing yet fails inventory's build if it renames `quantity`. Spring Cloud Contract or Pact closes that gap once the warehouse team owns the service and releases on its own.
+
+### Where reasonable engineers differ
+
+With Kafka the relay publishes to a topic keyed by order id and the consumer becomes a `@KafkaListener`; the dedupe table stays, because Kafka redelivers after a rebalance too. Change data capture (Debezium reading the outbox table from the WAL) replaces the polling relay at the cost of running Kafka Connect. And some teams drop the synchronous reserve altogether, accept every order and reject it asynchronously when stock runs out: higher availability, but the customer learns later.
+
+</ModelAnswer>

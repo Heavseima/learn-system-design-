@@ -139,11 +139,11 @@ A retry budget limits extra calls. A circuit breaker stops the calls altogether 
 <ArchDiagram
   title="A circuit breaker in front of recommendations"
   nodes={[
-    { id: "client", label: "Browser", kind: "client", col: 1, row: 2 },
-    { id: "page", label: "Product page", kind: "service", col: 2, row: 2 },
-    { id: "breaker", label: "Breaker", kind: "gateway", col: 3, row: 2, note: "opens at 50% fail" },
-    { id: "recs", label: "Recommendations", kind: "service", col: 4, row: 2, note: "p99 8 s, degraded" },
-    { id: "fallback", label: "Bestsellers cache", kind: "cache", col: 2, row: 4, note: "refreshed hourly" },
+    { id: "client", label: "Browser", kind: "client", col: 1, row: 1 },
+    { id: "page", label: "Product page", kind: "service", col: 2, row: 1 },
+    { id: "breaker", label: "Breaker", kind: "gateway", col: 3, row: 1, note: "opens at 50% fail" },
+    { id: "recs", label: "Recommendations", kind: "service", col: 4, row: 1, note: "p99 8 s, degraded" },
+    { id: "fallback", label: "Bestsellers cache", kind: "cache", col: 2, row: 3, note: "refreshed hourly" },
   ]}
   edges={[
     { from: "client", to: "page", label: "GET", both: true },
@@ -226,11 +226,11 @@ Health checks that call dependencies turn a slow database into every instance fa
       q: "A service handles 300 requests a second, each calling a dependency once. The dependency's latency rises from 50 ms to 5 s. The service has 150 worker threads and no timeout on that call. What happens?",
       options: [
         "Latency rises but the service keeps up, since 150 threads is plenty",
-        "All threads are soon waiting on the dependency and the whole service stops answering",
-        "Only requests that use the dependency slow down",
         "The dependency's own timeouts protect the caller",
+        "Only requests that use the dependency slow down",
+        "All threads are soon waiting on the dependency and the whole service stops answering",
       ],
-      answer: 1,
+      answer: 3,
       why: "In flight equals rate times latency: 300 times 5 s is 1,500 concurrent calls against 150 threads. Every request needs a thread, so unrelated endpoints starve too. A timeout and a bulkhead on that call are what isolate it.",
     },
     {
@@ -253,12 +253,12 @@ Health checks that call dependencies turn a slow database into every instance fa
     {
       q: "A circuit breaker opens every night at 3 a.m. though the dependency is healthy. Traffic is 2 requests a second then. What is the likely cause?",
       options: [
-        "The wait period is too short",
         "The failure-rate threshold applies over a window with too few calls, so one or two errors cross it",
+        "The wait period is too short",
         "The breaker should be moved to the gateway",
         "Retries should be added inside the breaker",
       ],
-      answer: 1,
+      answer: 0,
       why: "With a handful of calls in the window, a single error can be 50%. A minimum-calls setting keeps the breaker closed until there is enough data to judge. The wait period only affects how long it stays open.",
     },
   ]}

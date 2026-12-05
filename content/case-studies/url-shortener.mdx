@@ -118,10 +118,10 @@ The rejected alternative is Postgres, and it is a close call. The [datastore les
 <ArchDiagram
   title="Short link service: redirect, create and analytics"
   nodes={[
-    { id: "cache", label: "Link cache", kind: "cache", col: 3, row: 1, note: "about 4 GB hot" },
+    { id: "cache", label: "Link cache", kind: "cache", col: 3, row: 1 },
     { id: "redirect", label: "Redirect service", kind: "service", col: 3, row: 2, note: "p99 under 20 ms" },
     { id: "client", label: "Browser or app", kind: "client", col: 1, row: 3 },
-    { id: "cdn", label: "CDN edge", kind: "balancer", col: 2, row: 3, note: "redirects cached 60 s" },
+    { id: "cdn", label: "CDN edge cache", kind: "balancer", col: 2, row: 3 },
     { id: "store", label: "Link store", kind: "database", col: 4, row: 3, note: "partition key: key" },
     { id: "api", label: "Link API", kind: "service", col: 3, row: 4 },
     { id: "agg", label: "Click aggregator", kind: "worker", col: 1, row: 5 },
@@ -147,7 +147,7 @@ The rejected alternative is Postgres, and it is a close call. The [datastore les
     { title: "Create a link", text: "The API generates a random key and writes it with a conditional put, retrying with a new key on the rare collision. It returns at once and queues the destination for a reputation check; a bad verdict comes back to the API, which flags the link.", path: ["client", "cdn", "api", "store", "api", "scanner", "risk"] },
     { title: "Cache cluster lost", text: "With the cache down, every origin redirect reads the store. Peak load on the store rises from about 2,400 to 12,000 reads a second, which it is provisioned to absorb.", path: ["client", "cdn", "redirect", "store"] },
   ]}
-  caption="The store is the only place a link is true. Everything between it and the browser is a copy that may be up to a minute stale."
+  caption="The store is the only place a link is true. Everything between it and the browser is a copy that may be up to a minute stale while the origin is healthy."
 />
 
 The redirect path has three layers that can answer, each with a different freshness. The CDN holds a redirect for up to 60 seconds. The link cache holds an entry until it is evicted or deleted on disable. The store is the record. A link disabled for phishing therefore keeps redirecting for up to a minute at some edges unless the takedown also purges the CDN, which it does.
@@ -220,10 +220,10 @@ RFC 9110 lists 301 and 308 among the status codes that are heuristically cacheab
 HTTP/1.1 302 Found
 Location: https://shop.example.com/campaigns/2026/winter?utm_source=newsletter
 Cache-Control: private, max-age=0
-CDN-Cache-Control: max-age=60
+CDN-Cache-Control: max-age=60, stale-if-error=86400
 ```
 
-`Cache-Control: private` keeps browsers and intermediate shared caches from storing it. `CDN-Cache-Control`, defined in RFC 9213, is read by CDNs that implement it and takes precedence over `Cache-Control` for them, so the edge keeps the redirect for 60 seconds. A viral link reaching 50,000 requests a second then costs the origin on the order of one request a minute per edge location, more if the CDN does not collapse concurrent misses into one origin fetch. The [CDN lesson](/learn/scaling/cdn-and-edge) covers cache keys and purging; here the cache key is the path alone, with query strings and cookies stripped.
+`Cache-Control: private` keeps browsers and intermediate shared caches from storing it. `CDN-Cache-Control`, defined in RFC 9213, is read by CDNs that implement it and takes precedence over `Cache-Control` for them, so the edge keeps the redirect for 60 seconds and may serve it stale for a day if the origin fails (`stale-if-error`, from RFC 5861). A viral link reaching 50,000 requests a second then costs the origin on the order of one request a minute per edge location, more if the CDN does not collapse concurrent misses into one origin fetch. The [CDN lesson](/learn/scaling/cdn-and-edge) covers cache keys and purging; here the cache key is the path alone, with query strings and cookies stripped.
 
 Behind the edge, the redirect service runs cache-aside against the link cache with the defaults from the [caching lesson](/learn/scaling/caching-strategies): a TTL with jitter on every entry, negative caching of unknown keys for a short time (which also blunts enumeration), and request coalescing so a viral link's first miss produces one store read per instance, not thousands.
 
@@ -245,7 +245,7 @@ The cost of this design is freshness and precision. CDN log delivery adds a dela
 
 **Cache cluster lost.** Every origin redirect falls to the store. The store is provisioned for the full 12,000 reads a second, not the 2,400 it sees on a normal day, and that capacity is tested. Users see slightly slower redirects; nobody sees errors.
 
-**Store partition unavailable.** Redirects for keys in that partition miss the cache and fail. The CDN is configured to serve its stale copy on origin error (the `stale-if-error` behaviour), and the cache keeps serving what it holds, so popular links keep working and the failures concentrate on rarely clicked ones. Creates retry against a fresh key, which usually lands on another partition.
+**Store partition unavailable.** Redirects for keys in that partition miss the cache and fail. The CDN serves its stale copy on origin error (the `stale-if-error` directive in the redirect's `CDN-Cache-Control`), and the cache keeps serving what it holds, so popular links keep working and the failures concentrate on rarely clicked ones. Creates retry against a fresh key, which usually lands on another partition.
 
 **Viral link.** A single key at tens of thousands of requests a second is a hot partition in the cache and the store. The 60-second edge cache and per-instance request coalescing reduce it to a handful of origin reads a minute.
 

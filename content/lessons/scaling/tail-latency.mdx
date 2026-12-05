@@ -66,7 +66,7 @@ Sending both copies immediately doubles the load. The paper's refinement is to w
   nodes={[
     { id: "client", label: "Client", kind: "client", col: 1, row: 3 },
     { id: "agg", label: "Search aggregator", kind: "service", col: 3, row: 3, note: "waits for all 50" },
-    { id: "others", label: "Shards 1 to 49", kind: "service", col: 3, row: 1, note: "p50 8 ms" },
+    { id: "others", label: "Shards 1 to 49 (p50 8 ms)", kind: "service", col: 3, row: 1 },
     { id: "c1", label: "Shard 50 replica 1", kind: "service", col: 5, row: 3, note: "GC pause 1 s" },
     { id: "c2", label: "Shard 50 replica 2", kind: "service", col: 5, row: 5, note: "healthy" },
   ]}

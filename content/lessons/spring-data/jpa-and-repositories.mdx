@@ -36,10 +36,9 @@ The driver is `runtime` scope because your code only ever sees JDBC and JPA inte
 docker run -d --name orders-db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders -p 5432:5432 postgres:18
 ```
 
-Then replace `src/main/resources/application.properties`:
+Then add these lines to `src/main/resources/application.properties`, keeping what is already there (the `orders.*` settings from [configuration and profiles](/learn/spring-core/configuration-and-profiles) are still bound and validated at startup):
 
 ```properties
-spring.application.name=orders
 spring.datasource.url=jdbc:postgresql://localhost:5432/orders
 spring.datasource.username=orders
 spring.datasource.password=orders
@@ -138,6 +137,9 @@ The constructors and the record-style accessors, next in `Order.java`:
     }
 
     public void cancel() {
+        if (status == Status.SHIPPED || status == Status.CANCELLED) {
+            throw new IllegalOrderStateException(id, status, Status.CANCELLED);
+        }
         status = Status.CANCELLED;
     }
 
@@ -158,7 +160,7 @@ The constructors and the record-style accessors, next in `Order.java`:
     }
 ```
 
-The protected constructor is for Hibernate only. `addLineItem` sets both ends of the link, because the line item's `order` field is what Hibernate writes to the `order_id` column. Line items stay a nested class so `CreateOrderRequest` can still call `new Order.LineItem(...)`; Jakarta Persistence allows a static nested entity class. The end of `Order.java`:
+The protected constructor is for Hibernate only. `cancel` now carries the state rule that [validation and error handling](/learn/spring-core/validation-and-error-handling) put in the service, because the entity can change itself. `addLineItem` sets both ends of the link, because the line item's `order` field is what Hibernate writes to the `order_id` column. Line items stay a nested class so `CreateOrderRequest` can still call `new Order.LineItem(...)`; Jakarta Persistence allows a static nested entity class. The end of `Order.java`:
 
 ```java
     @Entity
@@ -303,11 +305,10 @@ The rest of the class:
     }
 
     @Transactional
-    public Optional<OrderResponse> cancel(long id) {
-        return orders.findById(id).map(order -> {
-            order.cancel();
-            return OrderResponse.from(order);
-        });
+    public OrderResponse cancel(long id) {
+        Order order = orders.findById(id).orElseThrow(() -> new OrderNotFoundException(id));
+        order.cancel();
+        return OrderResponse.from(order);
     }
 
     @Transactional
@@ -321,7 +322,7 @@ The rest of the class:
 }
 ```
 
-The service now returns response records instead of entities. Mapping happens inside the transaction, while the line items can still be loaded; the open-in-view section below explains why that matters.
+The service now returns response records instead of entities, and keeps throwing the domain exceptions from the validation lesson, so `ApiExceptionHandler` still turns them into 404 and 409. Mapping happens inside the transaction, while the line items can still be loaded; the open-in-view section below explains why that matters.
 
 ## Repositories and what Spring generates
 
@@ -377,13 +378,19 @@ Start from the finished project of [REST controllers](/learn/spring-core/rest-co
 
 2. Replace `Order.java` (its four blocks in order), `OrderRepository.java` and `OrderService.java` (two blocks), and delete `InMemoryOrderRepository.java`. Leave `CreateOrderRequest.java`, `OrderResponse.java` and `OrderPage.java` exactly as they are.
 
-3. The service now returns records, so the controller gets simpler. Replace `OrderController.java`; the imports and the first two methods:
+3. The service now returns records, so the controller gets simpler. It keeps every constraint from the validation lesson. Replace `OrderController.java`; the imports and the first two methods:
 
 ```java
 package com.example.orders;
 
 import java.net.URI;
 import java.util.List;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.PositiveOrZero;
 
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -407,12 +414,12 @@ public class OrderController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<OrderResponse> get(@PathVariable long id) {
-        return ResponseEntity.of(orders.find(id));
+    public OrderResponse get(@PathVariable @Positive long id) {
+        return orders.find(id).orElseThrow(() -> new OrderNotFoundException(id));
     }
 
     @PostMapping
-    public ResponseEntity<OrderResponse> create(@RequestBody CreateOrderRequest request,
+    public ResponseEntity<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request,
                                                 UriComponentsBuilder uris) {
         OrderResponse order = orders.place(request.customerId(), request.toLineItems());
         URI location = uris.path("/orders/{id}").buildAndExpand(order.id()).toUri();
@@ -424,9 +431,9 @@ The rest of the class, including a cancel endpoint and the customer's recent ord
 
 ```java
     @GetMapping
-    public OrderPage list(@RequestParam(defaultValue = "0") int page,
-                          @RequestParam(defaultValue = "20") int size) {
-        return orders.list(Math.max(page, 0), Math.clamp(size, 1, 100));
+    public OrderPage list(@RequestParam(defaultValue = "0") @PositiveOrZero int page,
+                          @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        return orders.list(page, size);
     }
 
     @GetMapping(params = "customerId")
@@ -435,15 +442,16 @@ The rest of the class, including a cancel endpoint and the customer's recent ord
     }
 
     @PostMapping("/{id}/cancel")
-    public ResponseEntity<OrderResponse> cancel(@PathVariable long id) {
-        return ResponseEntity.of(orders.cancel(id));
+    public OrderResponse cancel(@PathVariable long id) {
+        return orders.cancel(id);
     }
 
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> delete(@PathVariable long id) {
-        return orders.delete(id)
-                ? ResponseEntity.noContent().build()
-                : ResponseEntity.notFound().build();
+        if (!orders.delete(id)) {
+            throw new OrderNotFoundException(id);
+        }
+        return ResponseEntity.noContent().build();
     }
 }
 ```

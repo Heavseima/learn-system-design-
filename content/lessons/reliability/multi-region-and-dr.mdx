@@ -42,7 +42,7 @@ Measure RTO, do not estimate it. The time to restore a 2 TB database in a region
 
 ## The strategy ladder
 
-AWS's published disaster recovery guidance (the whitepaper *Disaster Recovery of Workloads on AWS* and the Well-Architected reliability best practice REL13-BP02) describes four strategies in increasing order of cost and decreasing RPO and RTO. Its distinction between pilot light and warm standby is readiness: a pilot light cannot serve requests until you start compute, a warm standby already serves at reduced capacity. A warm standby scaled to full production size is a hot standby, which is what most teams mean by active-passive. The ladder is not AWS-specific; the same rungs apply on any cloud or in your own data centres.
+AWS's published disaster recovery guidance (the whitepaper *Disaster Recovery of Workloads on AWS* and the Well-Architected reliability best practice REL13-BP02) describes four strategies in increasing order of cost and decreasing RPO and RTO: backup and restore, pilot light, warm standby and multi-site active-active. Its distinction between pilot light and warm standby is readiness: a pilot light cannot serve requests until you start compute, a warm standby already serves at reduced capacity. A warm standby scaled to full production size is a hot standby, which is what most teams mean by active-passive. The ladder is not AWS-specific; the same rungs apply on any cloud or in your own data centres.
 
 | Strategy | What runs in the recovery region | RPO and RTO (AWS's characterisation) | Standing cost | What failover involves |
 | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ AWS's published disaster recovery guidance (the whitepaper *Disaster Recovery of
 | Pilot light | Live replicated data, compute switched off | RPO minutes, RTO tens of minutes | Data tier | Start and scale compute, promote database |
 | Warm standby | Full stack, scaled down, serving nothing or test traffic | RPO seconds, RTO minutes | Data tier plus a small fleet | Scale up, promote, shift traffic |
 | Hot standby (active-passive) | Full stack at production size, idle | As warm standby, without the scale-up | Close to double | Promote, shift traffic |
-| Active-active | Full stack serving real users in every region | Toward zero for a region loss | Double or more, plus engineering | Stop sending traffic to the failed region |
+| Multi-site active-active | Full stack serving real users in every region | Toward zero for a region loss | Double or more, plus engineering | Stop sending traffic to the failed region |
 
 Two lessons from the same guidance are worth taking even if you are not on AWS. First, replication protects you from losing a region but not from losing data: a bad `DELETE` replicates as faithfully as a good `INSERT`. Every rung still needs point-in-time backups. Second, failover should depend only on data plane operations (routing changes, promoting a replica), not on control plane operations such as creating resources, which have lower availability and may be the thing that is broken.
 
@@ -64,7 +64,7 @@ Compute is easy to duplicate. Data decides your RPO, your latency and your compl
 
 **Multiple writers** (active-active writes) remove the single primary and introduce conflicts: two regions update the same row during the replication delay. The options are all trade-offs.
 
-- **Last writer wins** by timestamp. Simple, and silently drops one update. AWS documents this as the reconciliation for DynamoDB global tables. See [time and ordering](/learn/distributed/time-and-ordering) for why timestamps make poor judges.
+- **Last writer wins** by timestamp. Simple, and silently drops one update. AWS documents this as the reconciliation for DynamoDB global tables in their default multi-Region eventual consistency mode. See [time and ordering](/learn/distributed/time-and-ordering) for why timestamps make poor judges.
 - **Partition writes by home region.** Each user, tenant or account has one home region that accepts its writes, and other regions forward. No conflicts, at the price of a routing table and a migration process for moving a user's home.
 - **Merge** with data types designed to converge (counters, sets, CRDTs). Works for a narrow class of data.
 
@@ -88,10 +88,10 @@ Whichever you use, decide who pulls the trigger. Automatic failover on a health 
   title="Warm standby across two regions"
   nodes={[
     { id: "users", label: "Users", kind: "client", col: 1, row: 3 },
-    { id: "router", label: "Global routing", kind: "balancer", col: 2, row: 3, note: "health-checked" },
+    { id: "router", label: "Health-checked routing", kind: "balancer", col: 2, row: 3 },
     { id: "appA", label: "Orders API", kind: "service", col: 3, row: 1 },
     { id: "dbA", label: "Postgres primary", kind: "database", col: 4, row: 1 },
-    { id: "idp", label: "Auth service", kind: "service", col: 3, row: 2, note: "Region A only" },
+    { id: "idp", label: "Auth service", kind: "service", col: 3, row: 2 },
     { id: "appB", label: "Orders API", kind: "service", col: 3, row: 4, note: "scaled down" },
     { id: "dbB", label: "Postgres replica", kind: "database", col: 4, row: 4 },
     { id: "backup", label: "Snapshots and WAL", kind: "storage", col: 5, row: 4 },
@@ -109,7 +109,7 @@ Whichever you use, decide who pulls the trigger. Automatic failover on a health 
   ]}
   groups={[
     { label: "Region A", col: 3, row: 1, cols: 3, rows: 2 },
-    { label: "Region B", col: 3, row: 4, cols: 3, rows: 2 },
+    { label: "Region B", col: 3, row: 4, cols: 3, rows: 1 },
   ]}
   steps={[
     { title: "Normal traffic", text: "Routing sends every user to Region A. The primary streams changes to the replica in Region B, and the replica trails by the replication lag.", path: ["users", "router", "appA", "dbA", "dbB"] },
@@ -140,7 +140,7 @@ A standby that has never served production traffic is a hypothesis. Configuratio
 
 **Game days.** Planned exercises where you fail a component or a whole region on purpose, during working hours, with the team watching. Start in staging, then move a small share of production traffic, then do a full failover and failback. Each game day produces a list of things that did not work, which is its point.
 
-**Data residency.** Laws and contracts can restrict where personal data may be stored or processed; the EU's GDPR, for example, restricts transfers of personal data outside the European Economic Area. A recovery region in another jurisdiction may not be allowed, and the restriction covers backups, replicas and logs, not just the primary. Choose region pairs inside the permitted area, and record the residency rules per dataset alongside its RPO and RTO.
+**Data residency.** Laws and contracts can restrict where personal data may be stored or processed; the EU's GDPR, for example, permits transfers of personal data outside the European Economic Area only under the conditions in its Chapter V (an adequacy decision or safeguards such as standard contractual clauses). A recovery region in another jurisdiction may therefore need legal sign-off or be ruled out, and the question covers backups, replicas and logs, not just the primary. This is engineering guidance, not legal advice: your privacy or legal team decides what is permitted. Choose region pairs inside the permitted area, and record the residency rules per dataset alongside its RPO and RTO.
 
 ## Failure modes
 
@@ -203,7 +203,7 @@ A standby that has never served production traffic is a hypothesis. Configuratio
         "It is impossible on any architecture",
       ],
       answer: 1,
-      why: "Zero RPO for a region loss means waiting for the remote region before acknowledging: at least one round trip per commit, 4 x 70 ms. Asynchronous replication always loses its lag. Multi-writer setups replicate asynchronously too.",
+      why: "Zero RPO for a region loss means waiting for the remote region before acknowledging: at least one round trip per commit, 4 x 70 ms. Asynchronous replication always loses its lag. Multi-writer setups that avoid the round trip replicate asynchronously too, so they lose their lag.",
     },
     {
       q: "During a game day, failover to Region B completes and health checks are green, but users cannot sign in. What is the most likely cause?",
@@ -236,4 +236,4 @@ A standby that has never served production traffic is a hypothesis. Configuratio
 - [REL13-BP02 Use defined recovery strategies to meet the recovery objectives](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel13-bp02.html), AWS Well-Architected Framework. The four strategies with RPO and RTO ranges, and guidance on failback.
 - [Static stability using Availability Zones](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/), Amazon Builders' Library. Why pre-provisioned capacity beats scaling up during a failure.
 - [Testing for Reliability](https://sre.google/sre-book/testing-reliability/), Google SRE book, chapter 17. Includes testing disaster recovery tooling and testing at scale.
-- [Designing Data-Intensive Applications](https://dataintensive.net/) (Martin Kleppmann). Chapter 5 on replication covers leader failover, replication lag and multi-leader conflict handling.
+- [Designing Data-Intensive Applications](https://dataintensive.net/) (Martin Kleppmann). The replication chapter covers leader failover, replication lag and multi-leader conflict handling.

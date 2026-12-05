@@ -137,9 +137,9 @@ CREATE CONSTRAINT TRIGGER entries_balanced
 REVOKE UPDATE, DELETE, TRUNCATE ON entries, ledger_transactions FROM payments_app;
 ```
 
-The last line makes immutability a property of the database, not a convention. The application role can only insert. A wrong entry is corrected by a new transaction that reverses it (`reverses_id`) and, if needed, another that posts the right amounts. The history shows the mistake, the reversal and who made both, which is what an auditor wants and what you want during an incident.
+The last line makes immutability a property of the database, not a convention, provided the application role does not own the tables (an owner keeps every privilege). The application role can only insert. A wrong entry is corrected by a new transaction that reverses it (`reverses_id`) and, if needed, another that posts the right amounts. The history shows the mistake, the reversal and who made both, which is what an auditor wants and what you want during an incident.
 
-**Balances, derived or maintained.** A balance is by definition the sum of an account's entries. For a seller's available balance we also maintain `balance_minor` in the same transaction that inserts the entries, because a payout or refund must check it and a `SUM` over years of entries on every check is too slow. The platform fee account and the provider clearing account have no floor, so we never maintain their balance: their entries are append-only inserts that take no row lock, and their balance is derived from a nightly snapshot plus the entries since. That single decision removes the hot row from the estimate.
+**Balances, derived or maintained.** A balance is by definition the sum of an account's entries. For a seller's available balance we also maintain `balance_minor` in the same transaction that inserts the entries, because a payout or refund must check it and a `SUM` over years of entries on every check is too slow. The platform fee account and the provider clearing account have no floor, so we never maintain their balance: their entries are append-only inserts that take only a `FOR KEY SHARE` lock on the account row (from the foreign key), which never blocks another insert, and their balance is derived from a nightly snapshot plus the entries since. That single decision removes the hot row from the estimate.
 
 **Store.** Postgres, one primary with a synchronous standby in another zone. The reasons are the ones in [choosing a datastore](/learn/data/choosing-a-datastore): multi-row ACID transactions, deferred constraints, row locks with well-defined semantics, and a write rate that fits one node. The payment state machine lives in a `payments` table in the same database, so a state change and its ledger entries commit together.
 
@@ -148,15 +148,15 @@ The last line makes immutability a property of the database, not a convention. T
 <ArchDiagram
   title="Payments ledger with a provider in the loop"
   nodes={[
-    { id: "client", label: "Checkout", kind: "client", col: 1, row: 2 },
-    { id: "api", label: "Payments API", kind: "service", col: 2, row: 2, note: "idempotency keys" },
-    { id: "provider", label: "Card provider", kind: "external", col: 4, row: 2 },
-    { id: "hooks", label: "Webhook receiver", kind: "service", col: 5, row: 2 },
-    { id: "recon", label: "Reconciler", kind: "worker", col: 1, row: 4 },
-    { id: "db", label: "Ledger Postgres", kind: "database", col: 2, row: 4, note: "sync standby" },
+    { id: "client", label: "Checkout", kind: "client", col: 1, row: 1 },
+    { id: "api", label: "Payments API", kind: "service", col: 2, row: 1 },
+    { id: "provider", label: "Card provider", kind: "external", col: 4, row: 1 },
+    { id: "hooks", label: "Webhook receiver", kind: "service", col: 5, row: 1 },
+    { id: "resolver", label: "Outcome resolver", kind: "worker", col: 3, row: 2 },
+    { id: "recon", label: "Reconciler", kind: "worker", col: 1, row: 3 },
+    { id: "db", label: "Ledger Postgres", kind: "database", col: 2, row: 3 },
+    { id: "reports", label: "Provider reports", kind: "storage", col: 1, row: 4, note: "daily" },
     { id: "processor", label: "Event processor", kind: "worker", col: 5, row: 4 },
-    { id: "reports", label: "Provider reports", kind: "storage", col: 1, row: 5, note: "daily" },
-    { id: "resolver", label: "Unknown-outcome resolver", kind: "worker", col: 3, row: 5 },
   ]}
   edges={[
     { from: "client", to: "api", label: "pay", both: true },
@@ -165,7 +165,7 @@ The last line makes immutability a property of the database, not a convention. T
     { from: "provider", to: "hooks", label: "events", style: "async" },
     { from: "hooks", to: "processor", label: "inbox", style: "async" },
     { from: "processor", to: "db", label: "apply transition" },
-    { from: "resolver", to: "db", label: "find unknown", both: true },
+    { from: "resolver", to: "db", label: "find unknown", via: "v", both: true },
     { from: "resolver", to: "provider", label: "retry same key", both: true },
     { from: "recon", to: "db", label: "match", both: true },
     { from: "reports", to: "recon", label: "settled" },
@@ -203,11 +203,11 @@ WHERE id = $1 AND status IN ('capturing', 'capture_unknown');
 -- zero rows: someone else already moved it; read the row and do nothing
 ```
 
-Authorisation and capture are separate because the provider treats them separately: Stripe's documentation describes placing a hold that is typically valid for seven days for an online card payment, after which the funds are released and the payment is cancelled. A scheduled job therefore captures or voids every `authorised` payment well before its expiry, and an `authorised` payment older than five days is an alert.
+Authorisation and capture are separate because the provider treats them separately: Stripe's documentation (checked December 2026) gives seven days for most online card authorisations but 4 days and 18 hours for Visa merchant-initiated ones, after which the funds are released and the payment is cancelled. A scheduled job therefore captures or voids every `authorised` payment well before the expiry the provider reports for that charge (`capture_before` at Stripe), and an `authorised` payment within a day of its expiry is an alert.
 
 **The unknown outcome.** The capture call times out after the [timeout you derived from the provider's latency](/learn/reliability/timeouts-retries-breakers). You do not know whether the buyer was charged. There are three tempting wrong answers. Treating it as a failure and telling the buyer to try again risks a double charge. Treating it as a success posts entries for money that may never arrive. Retrying with a fresh request is the duplicate-charge bug itself.
 
-The right answer is to record `capture_unknown`, tell the client the payment is processing, and resolve it with the same key. Every provider call carries an idempotency key derived from our own (`cap:` plus the payment id), and Stripe's API documentation says a repeated request with the same key returns the original result, including the original error. The resolver picks up unknown payments with exponential backoff and repeats the call; whatever comes back is the truth. If a webhook resolves it first, the resolver's conditional update affects zero rows and it moves on. This is the pattern Airbnb describes in its write-up on avoiding double payments, which splits each request into pre-RPC, RPC and post-RPC phases around the call to the external system.
+The right answer is to record `capture_unknown`, tell the client the payment is processing, and resolve it with the same key. Every provider call carries an idempotency key derived from our own (`cap:` plus the payment id), and Stripe's API documentation says a repeated request with the same key returns the original result, including the original error. The resolver picks up unknown payments with exponential backoff and repeats the call; whatever comes back is the truth. If a webhook resolves it first, the resolver's conditional update affects zero rows and it moves on. Airbnb's write-up on avoiding double payments describes a related structure in its Orpheus idempotency library: each request is split into pre-RPC, RPC and post-RPC phases around the call to the external system, so a retry with the same key is safe.
 
 <Callout kind="rule">
 A timeout is a third outcome, not a failure. Any money movement whose call can time out needs a state that means "we asked and do not know", a job that resolves it, and an alert on how old the oldest one is.
@@ -279,7 +279,7 @@ Breaks go to a queue owned by the finance operations team. Small, well-understoo
 
 **Hot account contention.** If someone adds a floor check to the fee account, lock waits climb at every sale. The monitor on lock wait time per account catches it; the fix is the derived balance, or splitting the account into several sub-accounts chosen at random.
 
-**Authorisation expiry.** A capture job falls behind and holds expire; the payments become uncollectable. The alert on the oldest `authorised` payment fires days before the window closes.
+**Authorisation expiry.** A capture job falls behind and holds expire; the payments become uncollectable. The alert on `authorised` payments near their expiry fires a day before the window closes.
 
 ## Growing the system
 

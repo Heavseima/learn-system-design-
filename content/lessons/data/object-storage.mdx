@@ -21,7 +21,7 @@ An object store is a very large, very durable map from a key to an immutable blo
 
 The consistency row changed on 1 December 2020, when AWS announced that S3 delivers strong read-after-write consistency for all objects, at no extra cost. Before that, overwrites and listings were eventually consistent, and older code and blog posts still work around it. The S3 documentation is also explicit about what remains weak: concurrent PUTs to the same key resolve by last-writer-wins, there are no atomic updates across keys, and bucket configuration changes are eventually consistent.
 
-Use unique keys per upload (a UUID, never the user's filename) and you sidestep the concurrent-writer problem entirely.
+Use unique keys per upload (a UUID, never the user's filename) and you sidestep the concurrent-writer problem entirely. When you must write a shared key, S3 has supported conditional writes since 2024: a PUT with `If-None-Match: *` fails if the key already exists, and one with `If-Match` and an ETag fails if the object changed since you read it, so a lost update becomes a `412 Precondition Failed` you can handle.
 
 ### Durability is not availability
 

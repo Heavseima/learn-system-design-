@@ -1,0 +1,718 @@
+export const reviewed = "2026-12";
+
+Orders now calls inventory before it accepts an order, and the team's only test of that is a shared staging environment where both services run. The suite takes 40 minutes, fails one run in five for reasons nobody can reproduce, and every release of orders waits for a green run that also depends on whatever inventory deployed that morning. You have been asked to replace it with tests that let each service ship on its own.
+
+By the end you will have, for the order service, an integration test that runs against a real Postgres in Docker with inventory stubbed over HTTP, and a consumer-driven contract that inventory verifies in its own build; you will break the contract on purpose and read the failure. Written against Spring Boot 4.2, Java 25, Testcontainers 2.0, WireMock 3.13 through `wiremock-spring-boot` 4.4, and Pact JVM 4.7. It starts from [the order service](/learn/spring-core/rest-controllers).
+
+## Why the shared end-to-end suite fails you
+
+An end-to-end test across services needs every service, every database and the network between them to be up and at compatible versions at once. Each extra moving part is one more way to fail for a reason unrelated to the change under test, which is what makes such suites flaky. They are slow because they pay startup and data setup for the whole system. And they couple releases: if the orders pipeline needs inventory's latest build to go green, the two services deploy together, which removes most of the reason you split them.
+
+The alternative puts most of the confidence inside each service's own build:
+
+- **Unit and slice tests** for logic and for one layer (a controller with MockMvc, a repository against a real database). [Testing Spring applications](/learn/spring-core/testing-spring-applications) covers these.
+- **Service integration tests**: one service started for real, with its own infrastructure (Postgres, Kafka) in containers and its HTTP neighbours replaced by stubs.
+- **Contract tests**: the stubs are kept honest by checking them against the real provider, in the provider's build.
+- **A thin end-to-end smoke suite** on a deployed environment, plus synthetic checks in production.
+
+<ArchDiagram
+  title="Which boundary each kind of test exercises"
+  nodes={[
+    { id: "kafka", label: "Kafka container", kind: "queue", col: 1, row: 1 },
+    { id: "tests", label: "Test or user", kind: "client", col: 1, row: 2 },
+    { id: "orders", label: "Orders", kind: "service", col: 2, row: 2 },
+    { id: "pg", label: "Postgres container", kind: "database", col: 2, row: 3 },
+    { id: "stub", label: "WireMock stub", kind: "external", col: 3, row: 1, note: "inventory's API" },
+    { id: "pact", label: "Pact file", kind: "storage", col: 3, row: 3, note: "the contract" },
+    { id: "inventory", label: "Inventory", kind: "service", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "tests", to: "orders", label: "HTTP", both: true },
+    { from: "orders", to: "pg", label: "SQL", both: true },
+    { from: "orders", to: "kafka", label: "OrderPlaced", via: "v", style: "async" },
+    { from: "orders", to: "stub", label: "GET /stock", via: "v", both: true },
+    { from: "orders", to: "pact", label: "records", style: "async" },
+    { from: "pact", to: "inventory", label: "verify" },
+    { from: "orders", to: "inventory", label: "real call", both: true },
+  ]}
+  steps={[
+    { title: "Integration test", text: "Orders runs for real against Postgres and Kafka in containers. Inventory is a WireMock stub, so the test controls every answer, including the 0-in-stock case that is hard to set up in a shared environment.", path: ["tests", "orders", "pg", "orders", "stub", "orders", "kafka"] },
+    { title: "Contract, consumer side", text: "In the orders build, a Pact mock server plays inventory and records exactly what orders sent and needed back. The test writes that down as a pact file.", path: ["orders", "pact"] },
+    { title: "Contract, provider side", text: "In the inventory build, Pact replays each recorded request against the real inventory controller and checks the response matches what orders relies on.", path: ["pact", "inventory"] },
+    { title: "End-to-end smoke", text: "A handful of journeys against deployed services prove the wiring: DNS, credentials, configuration. Not business rules: those were proven earlier and faster.", path: ["tests", "orders", "inventory"] },
+  ]}
+  caption="Each boundary is tested once, in the cheapest place that can see it."
+/>
+
+## One service, real infrastructure: Testcontainers
+
+Mocking the repository proves nothing about your SQL. Testcontainers starts real containers from JUnit through the Docker API, and Spring Boot's `@ServiceConnection` reads the container's host, port and credentials and creates the matching connection details bean, so `spring.datasource.url` is never hard-coded in a test. Testcontainers also starts a small `testcontainers/ryuk` container that removes everything when the JVM exits, even after a crash.
+
+For this lesson orders needs a real database. The [JPA lesson](/learn/spring-data/jpa-and-repositories) builds the full version; the minimum here is a `JdbcClient` implementation of the exemplar's `OrderRepository`. The schema, in `src/main/resources/schema.sql`, which Boot runs at startup when `spring.sql.init.mode=always`:
+
+```sql
+CREATE SEQUENCE IF NOT EXISTS order_ids;
+
+CREATE TABLE IF NOT EXISTS orders (
+    id          BIGINT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS order_lines (
+    order_id   BIGINT NOT NULL REFERENCES orders (id) ON DELETE CASCADE,
+    sku        TEXT NOT NULL,
+    quantity   INT NOT NULL,
+    unit_price NUMERIC(10, 2) NOT NULL
+);
+```
+
+The repository, in `JdbcOrderRepository.java` (delete `InMemoryOrderRepository.java` so there is one `OrderRepository` bean):
+
+```java
+package com.example.orders;
+
+import java.sql.Timestamp;
+import java.util.List;
+import java.util.Optional;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+@Repository
+class JdbcOrderRepository implements OrderRepository {
+
+    private final JdbcClient jdbc;
+
+    JdbcOrderRepository(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @Override
+    public long nextId() {
+        return jdbc.sql("SELECT nextval('order_ids')").query(Long.class).single();
+    }
+
+    @Override
+    @Transactional
+    public Order save(Order order) {
+        jdbc.sql("INSERT INTO orders (id, customer_id, status, created_at) VALUES (?, ?, ?, ?)")
+                .params(order.id(), order.customerId(), order.status().name(),
+                        Timestamp.from(order.createdAt()))
+                .update();
+        for (Order.LineItem line : order.lineItems()) {
+            jdbc.sql("INSERT INTO order_lines (order_id, sku, quantity, unit_price) VALUES (?, ?, ?, ?)")
+                    .params(order.id(), line.sku(), line.quantity(), line.unitPrice())
+                    .update();
+        }
+        return order;
+    }
+```
+
+The rest of the class:
+
+```java
+    @Override
+    public Optional<Order> findById(long id) {
+        List<Order.LineItem> lines = jdbc.sql(
+                        "SELECT sku, quantity, unit_price FROM order_lines WHERE order_id = ?")
+                .param(id)
+                .query((rs, n) -> new Order.LineItem(rs.getString("sku"),
+                        rs.getInt("quantity"), rs.getBigDecimal("unit_price")))
+                .list();
+        return jdbc.sql("SELECT id, customer_id, status, created_at FROM orders WHERE id = ?")
+                .param(id)
+                .query((rs, n) -> new Order(rs.getLong("id"), rs.getString("customer_id"), lines,
+                        Order.Status.valueOf(rs.getString("status")),
+                        rs.getTimestamp("created_at").toInstant()))
+                .optional();
+    }
+
+    @Override
+    public List<Order> findPage(long offset, int limit) {
+        return jdbc.sql("SELECT id FROM orders ORDER BY id LIMIT ? OFFSET ?")
+                .params(limit, offset)
+                .query(Long.class).list().stream()
+                .flatMap(id -> findById(id).stream())
+                .toList();
+    }
+
+    @Override
+    public long count() {
+        return jdbc.sql("SELECT count(*) FROM orders").query(Long.class).single();
+    }
+
+    @Override
+    public boolean deleteById(long id) {
+        return jdbc.sql("DELETE FROM orders WHERE id = ?").param(id).update() == 1;
+    }
+}
+```
+
+## The downstream call, and how to stub it
+
+Orders asks inventory how many units are available before accepting an order. In `InventoryClient.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+
+@Component
+public class InventoryClient {
+
+    public record Stock(String sku, int available) {}
+
+    private final RestClient http;
+
+    public InventoryClient(RestClient.Builder builder,
+                           @Value("${inventory.base-url}") String baseUrl) {
+        this.http = builder.baseUrl(baseUrl).build();
+    }
+
+    public int available(String sku) {
+        Stock stock = http.get().uri("/stock/{sku}", sku).retrieve().body(Stock.class);
+        return stock.available();
+    }
+}
+```
+
+In Spring Boot 4 the auto-configured `RestClient.Builder` comes from `spring-boot-starter-restclient`; with only the web starter, startup fails with `required a bean of type 'org.springframework.web.client.RestClient$Builder' that could not be found`. Production timeouts and retries belong on this client too; [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience) covers them.
+
+The rule, in `OutOfStockException.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ResponseStatus;
+
+@ResponseStatus(HttpStatus.CONFLICT)
+public class OutOfStockException extends RuntimeException {
+
+    public OutOfStockException(String sku) {
+        super("Not enough stock for " + sku);
+    }
+}
+```
+
+And in `OrderService.java`, replace the field, the constructor and `place` with:
+
+```java
+    private final OrderRepository orders;
+    private final InventoryClient inventory;
+
+    public OrderService(OrderRepository orders, InventoryClient inventory) {
+        this.orders = orders;
+        this.inventory = inventory;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        for (Order.LineItem line : lineItems) {
+            if (inventory.available(line.sku()) < line.quantity()) {
+                throw new OutOfStockException(line.sku());
+            }
+        }
+        Order order = new Order(orders.nextId(), customerId, lineItems,
+                Order.Status.NEW, Instant.now());
+        return orders.save(order);
+    }
+```
+
+There are two ways to replace inventory in a test:
+
+| Option | What it is | Use when |
+| --- | --- | --- |
+| `MockRestServiceServer` | Spring's mock bound to one `RestClient.Builder`; no socket | A `@RestClientTest` of the client class alone |
+| WireMock | A real HTTP server on a random port, with stubbed responses | A full `@SpringBootTest`, where the real HTTP stack, timeouts and error mapping should run |
+
+WireMock's Spring Boot integration (`org.wiremock.integrations:wiremock-spring-boot`) starts a server per test class and writes its URL into the property you name, so the application under test calls it without knowing. The integration test, in `src/test/java/com/example/orders/PlaceOrderIntegrationTest.java`:
+
+```java
+package com.example.orders;
+
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
+import static com.github.tomakehurst.wiremock.client.WireMock.stubFor;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.web.servlet.client.RestTestClient;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.wiremock.spring.ConfigureWireMock;
+import org.wiremock.spring.EnableWireMock;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@AutoConfigureRestTestClient
+@Testcontainers
+@EnableWireMock(@ConfigureWireMock(name = "inventory", baseUrlProperties = "inventory.base-url"))
+class PlaceOrderIntegrationTest {
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:18-alpine");
+
+    @Autowired
+    RestTestClient http;
+
+    @Autowired
+    JdbcClient jdbc;
+```
+
+The container field is `static`, so one Postgres serves every test in the class; `@Testcontainers` starts it before Spring builds the context. `RestTestClient` is the Spring Framework 7 test client that calls the running server over real HTTP. The tests, which close the class:
+
+```java
+    @Test
+    void placesOrderWhenInventoryHasStock() {
+        stubFor(get("/stock/BOOK-1").willReturn(okJson("""
+                {"sku":"BOOK-1","available":12}""")));
+
+        http.post().uri("/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("""
+                        {"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}""")
+                .exchange()
+                .expectStatus().isCreated()
+                .expectBody().jsonPath("$.status").isEqualTo("NEW");
+
+        long rows = jdbc.sql("SELECT count(*) FROM order_lines WHERE sku = 'BOOK-1'")
+                .query(Long.class).single();
+        assertThat(rows).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsOrderWhenInventoryIsShort() {
+        stubFor(get("/stock/MUG-3").willReturn(okJson("""
+                {"sku":"MUG-3","available":0}""")));
+
+        http.post().uri("/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("""
+                        {"customerId":"c-7","items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}]}""")
+                .exchange()
+                .expectStatus().isEqualTo(409);
+    }
+}
+```
+
+<Callout kind="failure">
+A stub is a claim about another team's API, written by you. Nothing stops inventory renaming `available` to `quantity` next week: this test stays green, production returns 500s. That gap is what contract tests close.
+</Callout>
+
+## Consumer-driven contracts with Pact
+
+A contract is the set of requests a consumer makes and the parts of each response it relies on, written as data. In the consumer-driven style the **consumer writes it**, as a by-product of its own tests, and the **provider verifies it** in its build: a provider change that breaks a consumer fails the provider's build, before deploy.
+
+Two JVM tools do this. Spring Cloud Contract's maintenance passed to its original author in July 2026 as Stubborn Contract, and the Spring team removed it from future Spring Cloud release trains; as of December 2026, Spring Initializr offers the Stubborn modules only for Boot versions below 4.2. Pact JVM 4.7 ships a provider module for Spring Framework 7 and Boot 4, so this lesson uses Pact.
+
+The consumer test, in orders' `src/test/java/com/example/orders/InventoryClientPactTest.java`:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import au.com.dius.pact.consumer.MockServer;
+import au.com.dius.pact.consumer.dsl.PactDslJsonBody;
+import au.com.dius.pact.consumer.dsl.PactDslWithProvider;
+import au.com.dius.pact.consumer.junit5.PactConsumerTestExt;
+import au.com.dius.pact.consumer.junit5.PactTestFor;
+import au.com.dius.pact.core.model.V4Pact;
+import au.com.dius.pact.core.model.annotations.Pact;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.web.client.RestClient;
+
+@ExtendWith(PactConsumerTestExt.class)
+@PactTestFor(providerName = "inventory")
+class InventoryClientPactTest {
+
+    @Pact(consumer = "orders")
+    V4Pact bookInStock(PactDslWithProvider builder) {
+        return builder
+                .given("BOOK-1 has 12 in stock")
+                .uponReceiving("a stock query for BOOK-1")
+                .path("/stock/BOOK-1")
+                .method("GET")
+                .willRespondWith()
+                .status(200)
+                .body(new PactDslJsonBody()
+                        .stringType("sku", "BOOK-1")
+                        .integerType("available", 12))
+                .toPact(V4Pact.class);
+    }
+
+    @Test
+    void readsAvailableStock(MockServer inventory) {
+        var client = new InventoryClient(RestClient.builder(), inventory.getUrl());
+        assertThat(client.available("BOOK-1")).isEqualTo(12);
+    }
+}
+```
+
+Pact starts a mock server that answers only the declared interaction, runs your real `InventoryClient` against it, and fails if the client sends anything else. On success it writes `target/pacts/orders-inventory.json`. `stringType` and `integerType` are matchers: the provider may return any string and any integer, so the contract pins the shape orders depends on, not the sample values. `given` names a **provider state**, a setup the provider must perform before replaying the request.
+
+The provider side lives in inventory. Its endpoint, in inventory's `StockController.java`:
+
+```java
+package com.example.inventory;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class StockController {
+
+    record StockResponse(String sku, int available) {}
+
+    private final Map<String, Integer> stock = new ConcurrentHashMap<>();
+
+    @GetMapping("/stock/{sku}")
+    ResponseEntity<StockResponse> stock(@PathVariable String sku) {
+        Integer available = stock.get(sku);
+        return available == null
+                ? ResponseEntity.notFound().build()
+                : ResponseEntity.ok(new StockResponse(sku, available));
+    }
+
+    void set(String sku, int available) {
+        stock.put(sku, available);
+    }
+}
+```
+
+The verification, in inventory's `src/test/java/com/example/inventory/OrdersContractTest.java`:
+
+```java
+package com.example.inventory;
+
+import au.com.dius.pact.provider.junit5.PactVerificationContext;
+import au.com.dius.pact.provider.junitsupport.Provider;
+import au.com.dius.pact.provider.junitsupport.State;
+import au.com.dius.pact.provider.junitsupport.loader.PactFolder;
+import au.com.dius.pact.provider.spring.spring7.PactVerificationSpring7Provider;
+import au.com.dius.pact.provider.spring.spring7.Spring7MockMvcTestTarget;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.TestTemplate;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.test.web.servlet.MockMvc;
+
+@WebMvcTest(StockController.class)
+@Provider("inventory")
+@PactFolder("../orders/target/pacts")
+class OrdersContractTest {
+
+    @Autowired
+    MockMvc mockMvc;
+
+    @Autowired
+    StockController stock;
+
+    @BeforeEach
+    void target(PactVerificationContext context) {
+        context.setTarget(new Spring7MockMvcTestTarget(mockMvc));
+    }
+
+    @TestTemplate
+    @ExtendWith(PactVerificationSpring7Provider.class)
+    void verifiesOrdersExpectations(PactVerificationContext context) {
+        context.verifyInteraction();
+    }
+
+    @State("BOOK-1 has 12 in stock")
+    void bookInStock() {
+        stock.set("BOOK-1", 12);
+    }
+}
+```
+
+`@TestTemplate` runs once per interaction in every pact for provider `inventory`; the `@State` method sets up the named state first. `Spring7MockMvcTestTarget` replays requests through MockMvc, so no port is opened. `@PactFolder` reads files from disk, which works for two sibling projects on your machine. Across teams, the consumer's CI publishes pacts to a Pact Broker (or the hosted PactFlow), the provider uses `@PactBroker` instead, and the broker's `can-i-deploy` check answers whether this version of orders is verified against the version of inventory in production.
+
+Messages get contracts too. Pact's message pacts record the event a consumer expects (for example the `OrderPlaced` JSON from [the Kafka lesson](/learn/spring-microservices/event-driven-with-kafka)) and the provider verifies with a method that builds the real event, with no broker involved.
+
+## Event flows, smoke tests and determinism
+
+A test of an asynchronous flow cannot assert on the next line, because the effect happens on another thread later. Poll until the condition holds or a deadline passes; never `Thread.sleep`. In the Kafka lesson's orders project, with `spring-boot-testcontainers`, `testcontainers-junit-jupiter`, `testcontainers-kafka` and `awaitility` as test dependencies, `OrderPlacedPublishingTest.java`:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.kafka.core.ConsumerFactory;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+
+@SpringBootTest(properties = "spring.kafka.consumer.auto-offset-reset=earliest")
+@Testcontainers
+class OrderPlacedPublishingTest {
+
+    @Container
+    @ServiceConnection
+    static KafkaContainer kafka = new KafkaContainer("apache/kafka-native:4.4.0");
+
+    @Autowired
+    OrderService orders;
+
+    @Autowired
+    ConsumerFactory<String, String> consumers;
+```
+
+The test, which closes the class:
+
+```java
+    @Test
+    void placingAnOrderPublishesOrderPlaced() {
+        List<String> received = new CopyOnWriteArrayList<>();
+        try (var consumer = consumers.createConsumer("publishing-test", null)) {
+            consumer.subscribe(List.of(OrderEvents.ORDER_PLACED));
+            Order order = orders.place("c-42",
+                    List.of(new Order.LineItem("BOOK-1", 2, new BigDecimal("12.50"))));
+
+            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
+                consumer.poll(Duration.ofMillis(250)).forEach(r -> received.add(r.key()));
+                assertThat(received).contains(String.valueOf(order.id()));
+            });
+        }
+    }
+}
+```
+
+`untilAsserted` reruns the block until the assertion passes, so the test takes as long as the event takes and no longer. The `apache/kafka-native` image starts in under a second; the run above logged `Container apache/kafka-native:4.4.0 started in PT0.863045816S`.
+
+Above all this sits a **thin end-to-end smoke suite**: five to ten journeys against a deployed environment after each deploy, proving wiring (DNS, credentials, configuration), not rules. In production, **synthetic checks** run one or two of those journeys every minute with a test account, so you learn a journey broke before a customer does.
+
+**Determinism** is what makes all of it trustworthy. Each test creates the data it reads, with unique ids, rather than depending on rows another test left behind. Inject a `Clock` instead of calling `Instant.now()` where time matters to the assertion. Pin image tags (`postgres:18-alpine`, not `latest`) so the build does not change under you.
+
+| Test type | What it proves | Cost | Who runs it, when |
+| --- | --- | --- | --- |
+| Unit and slice | Logic and one layer | Milliseconds to a second each | Developer and CI, every commit |
+| Service integration (Testcontainers, WireMock) | The service works with its real database and broker, and handles every downstream answer you stub | Seconds per class, Docker in CI | CI, every commit |
+| Consumer contract | The client sends what it says and copes with the agreed response | Seconds | Consumer's CI, every commit; publishes the pact |
+| Provider verification | The provider still honours every consumer's pact | Seconds | Provider's CI, every commit and when a pact changes |
+| End-to-end smoke | Deployed services are wired together | Minutes, and the flakiest | Pipeline, after each deploy |
+| Synthetic checks | A key journey works in production now | Continuous, small | Monitoring, every minute |
+
+## Hands-on
+
+Start from the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need a JDK 25 and a running Docker daemon. Allow 30 minutes.
+
+1. Generate a fresh orders project with the extra dependencies, then copy the exemplar's classes into `src/main/java/com/example/orders/` (all except `InMemoryOrderRepository.java`):
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,jdbc,postgresql,testcontainers,spring-restclient -o orders.zip
+unzip orders.zip -d orders
+```
+
+2. Add the test dependencies to orders' `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.wiremock.integrations</groupId>
+    <artifactId>wiremock-spring-boot</artifactId>
+    <version>4.4.3</version>
+    <scope>test</scope>
+</dependency>
+<dependency>
+    <groupId>au.com.dius.pact.consumer</groupId>
+    <artifactId>junit5</artifactId>
+    <version>4.7.7</version>
+    <scope>test</scope>
+</dependency>
+```
+
+3. Add `schema.sql`, `JdbcOrderRepository.java`, `InventoryClient.java`, `OutOfStockException.java`, the `OrderService.java` change, and both test classes. Set `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+spring.sql.init.mode=always
+spring.datasource.url=jdbc:postgresql://localhost:5432/orders
+spring.datasource.username=orders
+spring.datasource.password=orders
+inventory.base-url=http://localhost:8081
+```
+
+The test never uses the datasource values: `@ServiceConnection` overrides them. Initializr also generated `TestcontainersConfiguration.java` and `TestOrdersApplication.java` for running the app locally with `./mvnw spring-boot:test-run`; leave them or delete them.
+
+4. Run the orders suite:
+
+```bash
+./mvnw test
+```
+
+```text
+INFO tc.testcontainers/ryuk:0.14.0 -- Container testcontainers/ryuk:0.14.0 started in PT2.302706696S
+INFO tc.postgres:18-alpine -- Container postgres:18-alpine started in PT8.653136431S
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 37.54 s -- in com.example.orders.PlaceOrderIntegrationTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.110 s -- in com.example.orders.InventoryClientPactTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+Open `target/pacts/orders-inventory.json`: one interaction, its provider state, and `matchingRules` saying `$.available` must be an integer.
+
+5. Generate inventory beside orders, with the web dependency, and add Pact's provider module to its `pom.xml`:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=inventory -d name=inventory -d packageName=com.example.inventory -d dependencies=web -o inventory.zip
+unzip inventory.zip -d inventory
+```
+
+```xml
+<dependency>
+    <groupId>au.com.dius.pact.provider</groupId>
+    <artifactId>spring7</artifactId>
+    <version>4.7.7</version>
+    <scope>test</scope>
+</dependency>
+```
+
+6. Add `StockController.java` and `OrdersContractTest.java`, then run `./mvnw test` in `inventory/`:
+
+```text
+Verifying a pact between orders and inventory
+  [Using File ../orders/target/pacts/orders-inventory.json]
+  Given BOOK-1 has 12 in stock
+  a stock query for BOOK-1
+    returns a response which
+      has status code 200 (OK)
+      has a matching body (OK)
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0
+```
+
+7. Break the contract the way a well-meaning refactor would. In `StockController.java`, rename the record component: `record StockResponse(String sku, int quantity) {}`. Run `./mvnw test` in `inventory/` again:
+
+```text
+      has status code 200 (OK)
+      has a matching body (FAILED)
+
+Failures:
+
+1) Verifying a pact between orders and inventory - a stock query for BOOK-1 has a matching body
+    1.1) body: $ Actual map is missing the following keys: available
+
+        {
+        -  "available": 12,
+        +  "quantity": 12,
+          "sku": "BOOK-1"
+        }
+```
+
+The build fails with `BUILD FAILURE` in inventory's pipeline, before the change reaches orders. Rename it back and the build is green again.
+
+## Common mistakes
+
+**Docker not reachable from the test JVM.** Symptom: `Could not find a valid Docker environment`. Fix: start the Docker daemon, or point `DOCKER_HOST` at it; in CI use a runner with Docker available.
+
+**`RestClient.Builder` missing in Boot 4.** Symptom: `required a bean of type 'org.springframework.web.client.RestClient$Builder' that could not be found`. Fix: add `spring-boot-starter-restclient` (Initializr's `spring-restclient`).
+
+**A new container per test method.** Symptom: a suite that takes minutes, with `Container postgres:18-alpine started` before every test. A non-static `@Container` field restarts per method. Fix: `static` fields, or one shared base class or `@TestConfiguration`.
+
+**Tests that depend on each other's rows.** Symptom: green alone, red in the full suite, or red only in CI's order. Fix: unique data per test, assertions scoped to that data, and no shared fixtures that tests mutate.
+
+**Contracts that pin values.** Symptom: provider verification fails because inventory returned 11 instead of 12. Fix: matchers (`integerType`, `stringType`) for anything the consumer does not depend on exactly.
+
+**Pacts nobody verifies.** Symptom: the consumer publishes pacts, the provider pipeline never runs them, and breakage reaches production anyway. Fix: provider verification in the provider's build, and `can-i-deploy` as a deploy gate.
+
+**`Thread.sleep` in async tests.** Symptom: slow on fast machines, failing on slow ones. Fix: Awaitility with a deadline.
+
+## Checklist
+
+- [ ] Every service's integration tests start their own database and broker with Testcontainers and pinned image tags.
+- [ ] No test reads connection details from a shared environment; `@ServiceConnection` supplies them.
+- [ ] Downstream HTTP services are stubbed in integration tests, including error and empty responses.
+- [ ] Every stubbed provider has a consumer contract, and the provider verifies it in its own build.
+- [ ] Pacts are published to a broker and `can-i-deploy` gates production deploys.
+- [ ] Asynchronous flows are asserted with Awaitility, never fixed sleeps.
+- [ ] The end-to-end suite is a handful of smoke journeys that runs after each deploy, and no service waits on it to merge.
+- [ ] Synthetic checks cover the two or three journeys that make money, in production.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Inventory renames available to quantity in its stock response. Orders has a WireMock-based integration test and no contract test. What happens?",
+      options: [
+        "Orders' build fails because WireMock validates against inventory's API",
+        "Both builds pass, inventory deploys, and orders fails in production",
+        "Inventory's build fails because orders depends on the field",
+        "Orders' integration test fails the next time it runs",
+      ],
+      answer: 1,
+      why: "The WireMock stub is orders' own copy of inventory's response, so it keeps returning available. Only a contract verified in inventory's build connects the two; without it nothing fails until real traffic arrives.",
+    },
+    {
+      q: "A test class declares @Container @ServiceConnection PostgreSQLContainer postgres = new PostgreSQLContainer(\"postgres:18-alpine\") without static, and has 12 test methods. What do you expect?",
+      options: [
+        "One container shared by all 12 tests",
+        "A compile error, because @ServiceConnection requires static",
+        "Up to 12 containers started one after another, and a much slower class",
+        "No container, because Spring ignores instance fields",
+      ],
+      answer: 2,
+      why: "The Testcontainers JUnit extension starts instance-field containers per test method and static ones once per class. Making the field static is the usual fix.",
+    },
+    {
+      q: "The consumer pact uses integerType(\"available\", 12). Inventory's provider state sets BOOK-1 to 7. Does verification pass?",
+      options: [
+        "No, the body must equal 12",
+        "Yes, the matcher accepts any integer",
+        "Only if the provider state is renamed",
+        "No, provider states must reproduce example values exactly",
+      ],
+      answer: 1,
+      why: "Matchers turn example values into shape rules. 12 is only the example the mock server returned to orders; the provider must return an integer there.",
+    },
+    {
+      q: "A test publishes an event and asserts on the consumer's side effect with Thread.sleep(2000). It passes locally and fails one CI run in ten. What is the fix?",
+      options: [
+        "Raise the sleep to 10 seconds",
+        "Retry the failed test in CI",
+        "Poll with Awaitility until the assertion holds or a deadline passes",
+        "Mark the test as flaky and move it to the end-to-end suite",
+      ],
+      answer: 2,
+      why: "Delivery time varies; a fixed sleep is always either too long or sometimes too short. Awaitility waits exactly as long as needed up to a bound, so the test is both fast and stable.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Testcontainers in Spring Boot](https://docs.spring.io/spring-boot/reference/testing/testcontainers.html), Spring Boot reference. `@ServiceConnection`, static containers and running the app locally with containers.
+- [Testing](https://docs.spring.io/spring-boot/reference/testing/index.html), Spring Boot reference. Test slices, `RestTestClient` and the test starters in Boot 4.
+- [Pact JVM provider support for Spring 7](https://github.com/pact-foundation/pact-jvm/tree/master/provider/spring7), Pact Foundation. The Spring 7 and Boot 4 verification module used here.
+- [Pact documentation](https://docs.pact.io/), Pact Foundation. Consumer-driven contracts, provider states, the broker and `can-i-deploy`.
+- [WireMock Spring Boot integration](https://wiremock.org/docs/spring-boot/), WireMock. `@EnableWireMock`, `@ConfigureWireMock` and base URL properties.
+- [A new home for Spring Cloud Contract](https://spring.io/blog/2026/07/06/spring-cloud-contract-transition-to-stubbornsh/), Spring blog. The move of Spring Cloud Contract to Stubborn and out of the release train.

@@ -102,7 +102,7 @@ The unique constraint makes fan-out idempotent: if the fan-out worker crashes an
     { id: "app", label: "Invoicing API", kind: "service", col: 1, row: 1, note: "writes outbox row" },
     { id: "stream", label: "Event stream", kind: "queue", col: 2, row: 1 },
     { id: "fanout", label: "Fan-out worker", kind: "worker", col: 3, row: 1 },
-    { id: "db", label: "Deliveries DB", kind: "database", col: 3, row: 2, note: "next_attempt_at" },
+    { id: "db", label: "Deliveries DB", kind: "database", col: 3, row: 2 },
     { id: "dash", label: "Dashboard", kind: "client", col: 2, row: 2 },
     { id: "workers", label: "Delivery workers", kind: "worker", col: 3, row: 3, note: "10 s timeout" },
     { id: "proxy", label: "Egress proxy", kind: "gateway", col: 4, row: 3, note: "blocks private IPs" },
@@ -139,7 +139,7 @@ delay     0    1m   5m    30m    2h    5h    10h each
 elapsed   0    1m   6m    36m    2h36  7h36  67h36 at attempt 12
 ```
 
-Twelve attempts span about 2.8 days, inside the three-day window. If the twelfth fails, the delivery ends as `failed` and the account owner gets an email. Only a 2xx response counts as success. A 410 Gone disables the endpoint at once.
+Twelve attempts span about 2.8 days before jitter. Positive jitter of up to 20% could stretch that to about 81 hours, so the scheduler clamps every `next_attempt_at` to at most 72 hours after the event, which keeps the last attempt inside the three-day window. If the twelfth fails, the delivery ends as `failed` and the account owner gets an email. Only a 2xx response counts as success. A 410 Gone disables the endpoint at once.
 
 ### Isolating bad endpoints
 

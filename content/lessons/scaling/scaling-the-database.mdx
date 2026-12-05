@@ -67,7 +67,7 @@ PgBouncer has three modes. In **session** mode a client keeps its server connect
 - temporary tables that outlive a transaction;
 - session-level advisory locks (use transaction-level `pg_advisory_xact_lock`).
 
-Protocol-level prepared statements, which most drivers use, are supported when `max_prepared_statements` is set to a non-zero value. The worst failures are silent: a `SET search_path` on one client's transaction can remain on the server connection and apply to the next client that borrows it. Keep a direct, unpooled connection for migrations, `LISTEN` consumers and anything that needs a real session. The Spring track covers sizing the application pool itself in [connection pools and database performance](/learn/spring-data/connection-pools-and-performance).
+Protocol-level prepared statements, which most drivers use, have been supported since PgBouncer 1.21 through `max_prepared_statements`, which defaults to 200 from 1.24 onwards; on an older PgBouncer, or with it set to 0, they fail. The worst failures are silent: a `SET search_path` on one client's transaction can remain on the server connection and apply to the next client that borrows it. Keep a direct, unpooled connection for migrations, `LISTEN` consumers and anything that needs a real session. The Spring track covers sizing the application pool itself in [connection pools and database performance](/learn/spring-data/connection-pools-and-performance).
 
 ## A bigger machine, then a cache
 

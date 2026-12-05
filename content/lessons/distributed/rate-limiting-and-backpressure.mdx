@@ -123,7 +123,7 @@ A limited request should be cheap for you and unambiguous for the caller.
 - **503 Service Unavailable** means the server cannot handle anyone right now. Stripe's 2017 write-up on its rate limiters describes its fleet-wide load shedder answering 503. Keep 429 and 503 distinct, because callers should react differently: one should slow itself down, the other should back off and perhaps fail over.
 - **`Retry-After`**, defined in RFC 9110, carries either a number of seconds or an HTTP date. Send it on both.
 
-Many APIs also report quota state on every response, historically with non-standard `X-RateLimit-*` headers. The IETF HTTPAPI working group's draft `draft-ietf-httpapi-ratelimit-headers` standardises this. As of December 2026 it is at version 12, an active working-group Internet-Draft, not yet an RFC, so field names may still change. Version 12 defines `RateLimit-Policy` for the quota and `RateLimit` for current state. Two examples from that version:
+Many APIs also report quota state on every response, historically with non-standard `X-RateLimit-*` headers. The IETF HTTPAPI working group's draft `draft-ietf-httpapi-ratelimit-headers` standardises this. As of December 2026 it is at version 12 (20 November 2026), an active working-group Internet-Draft that has not yet gone to the IESG, not an RFC, so field names may still change. Version 12 defines `RateLimit-Policy` for the quota and `RateLimit` for current state, plus a newer `RateLimit-Partition` field that names what a quota is counted per. Two examples from that version:
 
 ```text
 RateLimit-Policy: burst;q=100;w=60,"daily";q=1000;w=86400
@@ -264,6 +264,6 @@ If callers time out after 2 seconds, every job that waits more than that is fini
 - [Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters) (Stripe, 2017). Four limiters and shedders in production, including concurrency limits and reserving capacity for critical traffic.
 - [How we built rate limiting capable of scaling to millions of domains](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/) (Cloudflare, 2017). The sliding window counter and its measured accuracy.
 - [Handling Overload](https://sre.google/sre-book/handling-overload/), Google SRE book. Per-customer limits, criticality, client-side adaptive throttling and retry budgets.
-- [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/), Amazon Builders' Library. Goodput, prioritisation, deadlines and the cost of rejection.
+- [Using load shedding to avoid overload](https://builder.aws.com/content/3Eun1EEyX6p2e3VYNyRLSJzLuMV/using-load-shedding-to-avoid-overload), Amazon Builders' Library. Goodput, prioritisation, deadlines and the cost of rejection.
 - [RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/), IETF HTTPAPI working group draft. The current state of the standard `RateLimit` and `RateLimit-Policy` fields.
 - [Netflix concurrency-limits](https://github.com/Netflix/concurrency-limits). Adaptive concurrency limits based on TCP congestion control, with the algorithms explained.

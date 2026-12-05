@@ -104,7 +104,7 @@ Cost per request
 
 Three conclusions fall out. If your provider limit for this model were 2 million input tokens a minute, you would be rate limited at peak by input, not output, and the fix is a shorter prompt or prompt caching rather than a shorter answer. Your API must hold over a hundred open streaming connections, which matters for thread pools, load balancer idle timeouts and deploys. And the 1,800 tokens of documents are 60% of the input cost, so retrieval precision is a cost lever as well as a quality one.
 
-<Lab id="llm-cost">Model this workload, then add prompt caching and a cheaper route for short requests and watch token spend and latency move.</Lab>
+<Lab id="llm-cost">Enter this workload (800 prefix, 1,800 documents, 400 user and history, 300 output, at $3 and $15), then add prompt caching and a cheaper route and watch token spend and latency move.</Lab>
 
 ## Structured output: constrain, then validate anyway
 

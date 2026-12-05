@@ -19,7 +19,7 @@ A consistency model is a promise about which values a read may return. Stronger 
 | Monotonic reads | A client never sees a value older than one it already saw | No time travel on refresh; the data can still be minutes old | Yes |
 | Eventual | If writes stop, replicas converge eventually | Anything that was ever true, in any order, for an unbounded time | Yes |
 
-The last column follows Jepsen's map of consistency models: nothing at or above sequential can stay available on both sides of a partition, and read your writes and causal can only if each client keeps talking to replicas that have its writes ("sticky"). Read your writes and monotonic reads are session guarantees, from Terry and colleagues' 1994 Bayou work: they promise nothing about other users, only that one user's own view is not absurd.
+The last column follows Jepsen's map of consistency models, which draws on Bailis and colleagues' "Highly Available Transactions" (VLDB 2014): nothing at or above sequential can stay available on both sides of a partition, and read your writes and causal can only if each client keeps talking to replicas that have its writes ("sticky"). Read your writes and monotonic reads are session guarantees, from Terry and colleagues' 1994 Bayou work: they promise nothing about other users, only that one user's own view is not absurd.
 
 The delivery-address bug is a read-your-writes violation, and fixing it does not need a linearizable database. And "eventual" says nothing about how long: a replica 400 ms behind and one six hours behind both satisfy it. Ask for the lag distribution, not the label.
 

@@ -124,7 +124,7 @@ The check belongs in the resource, as a conditional write:
 UPDATE billing_runs
 SET    status = 'charging', fence = :token
 WHERE  run_date = '2026-12-05'
-  AND  fence < :token;   -- 0 rows: a newer holder exists, stop now
+  AND  fence <= :token;  -- 0 rows: a newer holder exists, stop now
 ```
 
 An etcd revision or a ZooKeeper zxid from the moment you acquired the lock makes a suitable token, because the cluster only ever increases them. The hard part is the other end: the storage must check it. A payment provider's API or a third-party email service will not, which is why an external side effect also needs an idempotency key that the other side does honour.
@@ -155,7 +155,7 @@ The first three rows cover most of what teams reach for a distributed lock to do
 
 **Two leaders acting at once.** A paused or partitioned holder acts after its lease expired. It looks like duplicate charges, duplicate emails or interleaved writes, always around a GC pause, deploy or network blip. Add fencing tokens checked by the resource, and make external calls idempotent.
 
-**Even or two-node clusters.** A two-node cluster loses writes when either node fails, and four nodes tolerate no more than three. It looks like a full outage from one node failing. Run three or five.
+**Even or two-node clusters.** A two-node cluster loses writes when either node fails, and four nodes tolerate one failure, no more than three nodes do. It looks like a full outage from one node failing in a two-node cluster, or a four-node cluster that is down after two failures when five nodes would have kept going. Run three or five.
 
 **Quorum across distant regions.** Every write waits for the round trip to a majority, so lease renewals and leader elections slow down with distance. It looks like coordination latency tracking cross-region round trips. Keep the quorum inside one region unless you need it to survive the loss of a region, and price the latency if you do.
 

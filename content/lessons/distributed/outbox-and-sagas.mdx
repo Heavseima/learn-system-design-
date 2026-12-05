@@ -180,16 +180,16 @@ Three details make this work in production.
 
 ## Living without isolation
 
-A saga commits each step as it goes, so other transactions see its intermediate states. That is the lack of the I in ACID, and it allows the anomalies Richardson lists: **lost updates** (one saga overwrites a change another made), **dirty reads** (a reader sees a step that is later compensated) and **fuzzy reads** (two steps of one saga read different versions of the same data).
+A saga commits each step as it goes, so other transactions see its intermediate states. That is the lack of the I in ACID, and it allows the anomalies Richardson lists in chapter 4 of *Microservices Patterns*, drawing on Lars Frank and Torben Zahle's 1998 work on semantic ACID properties: **lost updates** (one saga overwrites a change another made), **dirty reads** (a reader sees a step that is later compensated) and **fuzzy reads** (two steps of one saga read different versions of the same data).
 
 Concrete version: saga A reserves the last unit of SKU-17. Customer B sees "out of stock" and leaves. A's payment is declined and it releases the unit. B saw a state that never became real and lost a sale.
 
-The countermeasures are design choices, not settings.
+The countermeasures, under the names Richardson gives them, are design choices, not settings.
 
 - **Semantic lock.** A `PENDING` status is an application-level lock. Other operations check it: a cancel request for a `PENDING` order waits or is refused, and a report excludes pending orders.
 - **Commutative updates.** Design steps so order does not matter. `available = available - 2` and its compensation `available = available + 2` commute with other sagas' changes; `available = 7` does not.
-- **Pessimistic ordering.** Put steps that can fail before steps that publish effects others will read, as the table above does with payment and email.
-- **Reread before writing.** Before applying a step, check the record is still in the state the saga expects, using a version column, and fail the step if not.
+- **Pessimistic view.** Reorder steps so that updates others will read happen in retriable steps after the pivot, as the table above does with confirmation and email, which reduces the window for dirty reads.
+- **Reread value.** Before applying a step, check the record is still in the state the saga expects, using a version column, and fail the step if not.
 
 <Callout kind="failure">
 A compensation that can fail is the worst bug in a saga. If "release reservation" throws because the reservation expired, the saga is stuck half-undone. Write compensations that succeed when the thing they undo is already gone, retry them forever with backoff, and alert a human when one has been retrying for too long.

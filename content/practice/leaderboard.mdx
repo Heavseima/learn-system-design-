@@ -58,6 +58,7 @@ views:  15,000/s * (1 rank lookup + 1 range read) = 30,000 reads/s
 memory: assume ~100 bytes per member (id, score, set overhead)
         20,000,000 * 100 B = 2 GB for the all-time board
         the weekly board holds only that week's players, so it is smaller
+durable: 6,000 conditional upserts/s into Postgres (one per board per match)
 ```
 
 Two gigabytes fits in one Redis instance. The operation rate is moderate, but reads go to replicas so the primary only takes writes. Check the 100-byte assumption with `MEMORY USAGE` on a sample before you buy memory.
@@ -103,7 +104,7 @@ A higher score always wins; on an equal score, the earlier time gives the larger
 
 ### Weekly reset
 
-Each week is its own key, `lb:weekly:2026-W49`, chosen from the match's finish time. On Monday at 00:00 UTC writes start landing in a new, empty key. Nothing is deleted at the reset; each weekly key gets an expiry of 21 days on first write so the last few weeks stay viewable.
+Each week is its own key, `lb:weekly:2026-W49`, chosen from the match's finish time. On Monday at 00:00 UTC writes start landing in a new, empty key. Nothing is deleted at the reset; each weekly key gets an expiry of 21 days on first write (`EXPIRE key 1814400 NX`, Redis 7.0 or later) so the last few weeks stay viewable.
 
 ### Architecture
 
@@ -112,8 +113,8 @@ Each week is its own key, `lb:weekly:2026-W49`, chosen from the match's finish t
   nodes={[
     { id: "match", label: "Match servers", kind: "service", col: 2, row: 1 },
     { id: "client", label: "Game client", kind: "client", col: 1, row: 2 },
-    { id: "api", label: "Leaderboard API", kind: "service", col: 2, row: 2, note: "top 100 cached 1 s" },
-    { id: "redis", label: "Redis sorted sets", kind: "cache", col: 3, row: 2, note: "primary + replicas" },
+    { id: "api", label: "Leaderboard API", kind: "service", col: 2, row: 2 },
+    { id: "redis", label: "Redis primary + replicas", kind: "cache", col: 3, row: 2 },
     { id: "pg", label: "Postgres", kind: "database", col: 2, row: 3, note: "best_scores" },
     { id: "rebuild", label: "Rebuild job", kind: "worker", col: 3, row: 3 },
   ]}
@@ -135,7 +136,7 @@ Each week is its own key, `lb:weekly:2026-W49`, chosen from the match's finish t
 
 ### The durable copy
 
-Postgres holds `best_scores (board, player_id, score, achieved_at)` with the primary key `(board, player_id)`, updated with `INSERT ... ON CONFLICT (board, player_id) DO UPDATE ... WHERE excluded.score > best_scores.score`. The same conditional logic as Redis, so the two agree. If the Redis write fails after the Postgres commit, the API retries it; because `ZADD GT` is idempotent the retry cannot do harm, and a nightly job compares counts per board to catch anything missed.
+Postgres holds `best_scores (board, player_id, score, achieved_at)` with the primary key `(board, player_id)`, updated with `INSERT ... ON CONFLICT (board, player_id) DO UPDATE ... WHERE excluded.score > best_scores.score`. The same conditional logic as Redis, so the two agree. If the Redis write fails after the Postgres commit, the API retries it; because `ZADD GT` is idempotent the retry cannot do harm. If the API dies between the two writes, a reconciler that re-sends `ZADD GT` every minute for rows whose `achieved_at` falls in the last few minutes repairs it. Comparing member counts would not: a missed improvement leaves the count unchanged.
 
 Rebuild time, assuming (measure it) 200,000 pipelined `ZADD`s a second: 20 million members take about 100 s. That is the outage a lost Redis costs, which is why it also runs with a replica and persistence on.
 

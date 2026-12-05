@@ -140,7 +140,7 @@ Once a client is deployed, especially a mobile app nobody updates, every field y
 | Add an optional request field or a response field | Yes | Old clients do not send or read it |
 | Add a new endpoint or resource | Yes | Nothing calls it yet |
 | Add a value to an enum in a response | Risky | A client with an exhaustive `switch` breaks; document that enums are open |
-| Make an optional request field required | No | Old clients stop validating |
+| Make an optional request field required | No | Old clients do not send it, so their requests start failing validation |
 | Rename or remove a field, or change its type or units | No | Old clients read nothing, or the wrong thing |
 | Change the default sort, page size or error code | No | Clients depend on behaviour, not just shape |
 

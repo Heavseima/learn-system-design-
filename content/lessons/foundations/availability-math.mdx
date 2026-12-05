@@ -57,7 +57,7 @@ Two replicas at 99.9% each: 1 - 0.001^2 = 0.999999, six nines
 
 That jump is why redundancy is the standard answer. It is also the most over-trusted formula in system design, because it assumes the replicas fail **independently**. Real replicas share things: a zone, a power feed, a network path, a deploy pipeline, a configuration push, a certificate that expires on both at the same minute, and a bug that crashes both on the same input.
 
-Model the shared part as a serial component. Two replicas at 99.9% that both sit in one zone you assume to be 99.95% available give `0.9995 * 0.999999`, which is about 99.95%. The pair is capped by what it shares. The same paper makes the point with three copies at 99.9%: theoretically nine nines, but since correlation is never zero, in practice "nowhere close".
+Model the shared part as a serial component. Two replicas at 99.9% that both sit in one zone you assume to be 99.95% available give `0.9995 * 0.999999`, which is about 99.95%. The pair is capped by what it shares. The same paper makes the point with three copies at 99.9%: theoretically nine nines, but since correlation is never zero, in practice "nowhere close" to nine nines, though still well above three.
 
 <Callout kind="rule">
 Before you count a redundant pair as two nines better, list what the two copies share: zone, region, deploy, config, dependency, code. Each shared item is a serial component in front of the pair. Rolling deploys and staged config pushes exist to stop your own changes being the correlated failure.
@@ -101,8 +101,8 @@ The payment provider is the worst link, so add a second provider behind a small 
   nodes={[
     { id: "client", label: "Client", kind: "client", col: 1, row: 3 },
     { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 3, note: "99.99%" },
-    { id: "checkout", label: "Checkout", kind: "service", col: 3, row: 3, note: "99.95%" },
-    { id: "auth", label: "Auth", kind: "service", col: 3, row: 1, note: "99.95%" },
+    { id: "checkout", label: "Checkout 99.95%", kind: "service", col: 3, row: 3 },
+    { id: "auth", label: "Auth 99.95%", kind: "service", col: 3, row: 1 },
     { id: "db", label: "Postgres", kind: "database", col: 3, row: 5, note: "99.95%" },
     { id: "router", label: "Payment router", kind: "service", col: 4, row: 3, note: "99.99%" },
     { id: "pa", label: "Provider A", kind: "external", col: 5, row: 2, note: "99.9%" },

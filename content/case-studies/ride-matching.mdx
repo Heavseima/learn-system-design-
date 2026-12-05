@@ -109,8 +109,8 @@ location history  log partitioned by region, then object storage by day
     { id: "stream", label: "Location stream", kind: "queue", col: 2, row: 1 },
     { id: "surge", label: "Demand estimator", kind: "worker", col: 3, row: 1 },
     { id: "driver", label: "Driver app", kind: "client", col: 1, row: 2 },
-    { id: "gw", label: "Driver gateway", kind: "gateway", col: 2, row: 2, note: "persistent sockets" },
-    { id: "index", label: "Geo index", kind: "cache", col: 3, row: 2, note: "in memory, H3 res 8" },
+    { id: "gw", label: "Driver gateway", kind: "gateway", col: 2, row: 2 },
+    { id: "index", label: "Geo index", kind: "cache", col: 3, row: 2 },
     { id: "rider", label: "Rider app", kind: "client", col: 1, row: 4 },
     { id: "trip", label: "Trip service", kind: "service", col: 2, row: 4 },
     { id: "matcher", label: "Matcher", kind: "service", col: 3, row: 4 },
@@ -210,7 +210,7 @@ The trip moves through a fixed set of states, and every transition names the sta
 | `ACCEPTED` | `ARRIVED`, then `STARTED`, then `COMPLETED` | Driver app |
 | Any state before `STARTED` | `CANCELLED` | Rider, driver, or no driver found |
 
-Two conditional writes make the whole thing safe under retries and races.
+Three conditional writes make the whole thing safe under retries and races.
 
 ```sql
 -- Claim a driver: succeeds for exactly one matcher.
@@ -225,11 +225,17 @@ WHERE driver_id = $driver
 UPDATE trips
 SET state = 'ACCEPTED', driver_id = $driver, version = version + 1
 WHERE trip_id = $trip AND state = 'OFFERED' AND offer_id = $offer;
+
+-- Same transaction: move the driver only if they still hold this offer.
+UPDATE driver_state
+SET status = 'on_trip', version = version + 1
+WHERE driver_id = $driver AND offer_id = $offer AND status = 'offered';
+-- Zero rows from either accept statement: roll back, the offer is gone.
 ```
 
 The claim is a lock with an expiry, and `offer_id` is its fencing token, the pattern from the [consensus lesson](/learn/distributed/consensus-and-coordination). Two matchers racing for the same driver (two batches overlapping, or a matcher retrying after a timeout) both run the claim; one updates a row, the other updates none and moves to its next candidate. A driver who taps accept on an offer that already expired presents an old `offer_id`, the accept matches no row, and the app shows "this trip is no longer available".
 
-Idempotency falls out of the same statements. If the accept updates no row, the service reads the trip: if it is already `ACCEPTED` with this driver and this `offer_id`, the call was a retry of a request that succeeded, and it returns success. Accepting the trip and moving the driver to `on_trip` happen in one transaction in the regional database, so there is no moment where one is true and the other is not. Every transition also appends to `trip_events`, which gives support and billing an audit trail. For longer-running flows (payment authorisation, receipts) the trip service hands off to a workflow, as in the [durable workflows lesson](/learn/distributed/durable-workflows).
+Idempotency falls out of the same statements. If the accept updates no row, the service reads the trip: if it is already `ACCEPTED` with this driver and this `offer_id`, the call was a retry of a request that succeeded, and it returns success. Accepting the trip and moving the driver to `on_trip` happen in one transaction in the regional database, so there is no moment where one is true and the other is not. The driver update is conditional on the same `offer_id` because the trip check alone is not enough: an offer that expired before any re-match still matches the trip row, while its lapsed claim may already have let another matcher offer the driver a different trip. Every transition also appends to `trip_events`, which gives support and billing an audit trail. For longer-running flows (payment authorisation, receipts) the trip service hands off to a workflow, as in the [durable workflows lesson](/learn/distributed/durable-workflows).
 
 ### Demand estimation is a separate system
 

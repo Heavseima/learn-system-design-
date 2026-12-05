@@ -111,10 +111,10 @@ Summing per-hop p99s is a budgeting convention, not a prediction. It usually ove
   nodes={[
     { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2 },
     { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "budget 5 ms" },
-    { id: "api", label: "Order service", kind: "service", col: 3, row: 2, note: "budget 35 ms" },
+    { id: "api", label: "Order service (35 ms)", kind: "service", col: 3, row: 2 },
     { id: "cache", label: "Redis", kind: "cache", col: 4, row: 1, note: "budget 5 ms" },
     { id: "db", label: "Postgres", kind: "database", col: 4, row: 3, note: "budget 60 ms" },
-    { id: "ship", label: "Shipping service", kind: "service", col: 3, row: 4, note: "timeout 100 ms" },
+    { id: "ship", label: "Shipping service", kind: "service", col: 5, row: 2, note: "timeout 100 ms" },
   ]}
   edges={[
     { from: "client", to: "lb", label: "HTTPS", both: true },
