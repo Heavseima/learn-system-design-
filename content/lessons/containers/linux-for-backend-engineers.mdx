@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service runs on a Linux box, or in a container on one, and something is wrong. Requests time out, the process restarts every few minutes, or the deploy says it stopped cleanly while the supervisor marks it failed. You have a shell and fifteen minutes before someone asks for a status update.
 
-This lesson is the working kit for that shell: processes and signals, permissions, file descriptors, disk, memory, CPU, networking, logs and systemd, each with the command you will type and what its output is telling you. By the end you will have run the order service, found it by port, watched its descriptors and memory, broken it with a file limit, and stopped it with both signals. Written against Ubuntu 26.04 LTS (kernel 7.0, systemd 259, procps-ng 4.0.4, iproute2's `ss`); every command here also works on Debian, RHEL and their derivatives.
+This lesson is the working kit for that shell: processes, signals, permissions, descriptors, disk, memory, CPU, networking, logs and systemd, each with the command and what its output tells you. By the end you will have found the order service by port, watched its descriptors and memory, broken it with a file limit, and stopped it with both signals. Written against Ubuntu 26.04 LTS (kernel 7.0, systemd 259, procps-ng 4.0.4, iproute2's `ss`); every command here also works on Debian, RHEL and their derivatives.
 
 ## Processes, signals and exit codes
 
@@ -19,7 +19,7 @@ ps -o pid,ppid,user,stat,nlwp,rss,vsz,etime,cmd -p 521039
 
 `STAT` `S` is sleeping (waiting on I/O or a timer, which is normal for a server), `R` running, `D` uninterruptible disk wait, `Z` zombie; the `l` means multi-threaded. `NLWP` is the thread count: 59 threads for an idle Spring Boot service, most of them Tomcat and JVM housekeeping. `ps -ef --forest` or `pstree -p` shows the tree, which answers "who started this and who will restart it".
 
-PID 1 is special. On a host it is systemd; in a container it is whatever your `ENTRYPOINT` started. It is the parent of last resort: when a process dies, its children are re-parented to PID 1, which must `wait()` for them when they exit. A child that has exited but whose parent never called `wait()` is a **zombie**: it holds only a PID slot and its exit status. You can make one in a line, because `exec` replaces the parent with a `sleep` that never reaps:
+PID 1 is special: systemd on a host, whatever your `ENTRYPOINT` started in a container. Orphaned children are re-parented to it, and it must `wait()` for them when they exit. A child that has exited but whose parent never called `wait()` is a **zombie**: it holds only a PID slot and its exit status. You can make one in a line, because `exec` replaces the parent with a `sleep` that never reaps:
 
 ```bash
 bash -c 'sleep 1 & exec sleep 6' &
@@ -87,7 +87,7 @@ cat: /etc/shadow: Permission denied
 
 `-rw-r-----` is mode `640`: root reads and writes, members of `shadow` read, everyone else gets nothing. The kernel checks the process's user and groups against these bits on every `open()`, so "Permission denied" from a service means the user it runs as, not the user you are logged in as. Check with `ps -o user` and `id <user>`.
 
-Services run as their own unprivileged user because a bug becomes whatever that user can do. A compromised process running as root can read every secret on the box, replace binaries and load kernel modules; one running as `orders` can read the order service's files. Unprivileged users also cannot bind ports below 1024 by default (`/proc/sys/net/ipv4/ip_unprivileged_port_start` is 1024 here), which is why Java services listen on 8080 behind a load balancer.
+Services run as their own unprivileged user because a bug can do whatever that user can. A compromised root process can read every secret, replace binaries and load kernel modules; one running as `orders` can read the order service's files. Unprivileged users also cannot bind ports below 1024 by default (`/proc/sys/net/ipv4/ip_unprivileged_port_start` is 1024 here), which is why Java services listen on 8080 behind a load balancer.
 
 ## File descriptors and ulimit
 
@@ -108,7 +108,7 @@ l-wx------  1 franklin franklin 64 Dec  6 01:02 2 -> .../orders/orders.log
 Max open files            524288               524288               files
 ```
 
-Descriptors 0, 1 and 2 are stdin, stdout and stderr; here stdout and stderr go to a log file (path trimmed). The limit is per process and set by whoever starts it: `ulimit -n` in a shell, `LimitNOFILE=` in a systemd unit, `--ulimit nofile=` for Docker. At the limit, `accept()` and `open()` fail with `EMFILE`, which Java reports as `java.io.IOException: Too many open files`. The service stays up but stops accepting connections, so health checks fail while the process looks alive. The hands-on reproduces this with a limit of 64.
+Descriptors 0, 1 and 2 are stdin, stdout and stderr, here going to a log file (path trimmed). The limit is per process, set by whoever starts it: `ulimit -n` in a shell, `LimitNOFILE=` in a systemd unit, `--ulimit nofile=` for Docker. At the limit, `accept()` and `open()` fail with `EMFILE`, which Java reports as `java.io.IOException: Too many open files`. The service stays up but stops accepting connections, so health checks fail while the process looks alive. The hands-on reproduces this with a limit of 64.
 
 A count that only grows (`ls /proc/<pid>/fd | wc -l` once a minute) is a leak: unclosed HTTP clients, streams or JDBC connections.
 
@@ -139,7 +139,7 @@ Mem:            30Gi        20Gi       853Mi       2.0Gi        11Gi         9Gi
 Swap:          8.0Gi       4.6Gi       3.4Gi
 ```
 
-Low `free` is normal. Linux uses spare memory as page cache (`buff/cache`) for recently read files and gives it back on demand, so `available` is the number that predicts trouble. For a process, `VSZ` is virtual address space reserved and `RSS` is physical memory actually resident. The order service above has a 13 GB `VSZ` and a 253 MB `RSS`: the JVM reserves address space for a maximum heap of a quarter of the machine's RAM up front, and touches pages only as it uses them. Alert on RSS, never on VSZ.
+Low `free` is normal: Linux uses spare memory as page cache (`buff/cache`) and gives it back on demand, so `available` is the number that predicts trouble. For a process, `VSZ` is virtual address space reserved and `RSS` is physical memory actually resident. The order service above has a 13 GB `VSZ` and a 253 MB `RSS`: the JVM reserves address space for a maximum heap of a quarter of the machine's RAM up front, and touches pages only as it uses them. Alert on RSS, never on VSZ.
 
 When memory runs out, either for the whole machine or inside a cgroup limit (which is what a container memory limit is), the kernel's OOM killer picks a process and sends it `SIGKILL`. Your process gets exit status 137 and writes nothing, because it never ran again. The evidence is in the kernel log. You can trigger one safely inside a 100 MB transient cgroup:
 
@@ -192,11 +192,11 @@ The second command counts live connections to the port (`-H` drops the header li
 | `Connection timed out after 3003 milliseconds` | 28 | No answer at all: packets dropped | Firewall, security group, routing, wrong IP |
 | `Empty reply from server` | 52 | Connected, then the process closed the socket | The service's own logs |
 
-Refused is good news: the machine is reachable and you know the port is wrong or the process is down. Timed out means something between you and it is silently dropping packets.
+Refused is good news: the machine is reachable, and the port is wrong or the process is down. Timed out means something in between is silently dropping packets.
 
 ## Logs and systemd
 
-A service's output goes one of three places. Under systemd it lands in the journal: `journalctl -u orders -f` follows it, `--since "10 min ago"` bounds it, `-p err` filters by priority, and `journalctl -k` is the kernel log. Applications that write their own files are read with `tail -F`, which, unlike `-f`, follows the file across rotation. In a container the contract is stdout and stderr: the runtime captures both, and `docker logs` and `kubectl logs` read them. A container app that logs to a file inside the container hides its logs from every tool you have.
+Under systemd, a service's output lands in the journal: `journalctl -u orders -f` follows it, `--since "10 min ago"` bounds it, `-p err` filters by priority, and `journalctl -k` is the kernel log. Files an application writes itself are read with `tail -F`, which, unlike `-f`, follows rotation. In a container the contract is stdout and stderr, which `docker logs` and `kubectl logs` read; logging to a file inside the container hides the logs from every tool you have.
 
 A minimal unit for the order service, in `/etc/systemd/system/orders.service`:
 
@@ -222,7 +222,7 @@ MemoryMax=1G
 WantedBy=multi-user.target
 ```
 
-`User` and `Group` drop root. `TimeoutStopSec` is the grace period between `SIGTERM` and `SIGKILL`. `Restart=on-failure` restarts on a non-zero exit or a signal. `LimitNOFILE` and `MemoryMax` are the descriptor ceiling and a cgroup memory limit. `SuccessExitStatus=143` matters for Java: without it, a routine `systemctl stop` is logged as a failure, because the JVM exits with 143 rather than dying from the signal. Started as a transient unit without it (`systemd-run --user --unit=orders java -jar ...`), `systemctl --user stop orders` logs this:
+`User` and `Group` drop root, `TimeoutStopSec` is the grace period before `SIGKILL`, `Restart=on-failure` restarts on a non-zero exit or a signal, and `LimitNOFILE` and `MemoryMax` set the descriptor ceiling and a cgroup memory limit. `SuccessExitStatus=143` matters for Java: without it, a routine `systemctl stop` is logged as a failure, because the JVM exits with 143 rather than dying from the signal. Started as a transient unit without it (`systemd-run --user --unit=orders java -jar ...`), `systemctl --user stop orders` logs this:
 
 ```text
 orders.service: Main process exited, code=exited, status=143/n/a

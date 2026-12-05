@@ -1,8 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Suspense } from "react";
-import { Page, PageSkeleton } from "@/components/shell/AppShell";
+import { Page } from "@/components/shell/AppShell";
 import { getLab, labs } from "@/content/catalog";
 import { allLessons, lessonHref } from "@/content/curriculum";
 import { labComponents } from "@/labs";
@@ -50,13 +49,13 @@ async function LabContent({ params }: Pick<PageProps<"/labs/[lab]">, "params">) 
 }
 
 /**
- * The page itself never reads params: the read happens inside the Suspense
- * boundary, so every link to this route shares one prefetched shell.
+ * Content pages are fully static, one prerendered document per URL. Reading
+ * params at the top (no Suspense fallback) keeps the whole lesson in the HTML,
+ * so it is readable with scripting off; `instant = false` tells Next that a
+ * navigation here waits for that document instead of showing a shared shell.
  */
+export const instant = false;
+
 export default function LabPage({ params }: PageProps<"/labs/[lab]">) {
-  return (
-    <Suspense fallback={<PageSkeleton />}>
-      <LabContent params={params} />
-    </Suspense>
-  );
+  return <LabContent params={params} />;
 }

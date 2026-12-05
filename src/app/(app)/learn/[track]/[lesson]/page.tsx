@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { Suspense } from "react";
-import { Neighbours, Reader, ReaderSkeleton } from "@/components/lesson";
+import { Neighbours, Reader } from "@/components/lesson";
 import { Outline } from "@/components/lesson/client";
 import { allLessons, getLesson, getPath, lessonHref, neighbours } from "@/content/curriculum";
 import { lessonId } from "@/content/types";
@@ -59,13 +58,13 @@ async function LessonContent({ params }: Pick<PageProps<"/learn/[track]/[lesson]
 }
 
 /**
- * The page itself never reads params: the read happens inside the Suspense
- * boundary, so every link to this route shares one prefetched shell.
+ * Content pages are fully static, one prerendered document per URL. Reading
+ * params at the top (no Suspense fallback) keeps the whole lesson in the HTML,
+ * so it is readable with scripting off; `instant = false` tells Next that a
+ * navigation here waits for that document instead of showing a shared shell.
  */
+export const instant = false;
+
 export default function LessonPage({ params }: PageProps<"/learn/[track]/[lesson]">) {
-  return (
-    <Suspense fallback={<ReaderSkeleton outline />}>
-      <LessonContent params={params} />
-    </Suspense>
-  );
+  return <LessonContent params={params} />;
 }

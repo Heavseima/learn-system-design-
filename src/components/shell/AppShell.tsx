@@ -10,6 +10,27 @@ import { SheetToggle } from "./SheetToggle";
 import styles from "./shell.module.css";
 
 /**
+ * The section links as plain anchors: what the bar shows before the client
+ * navigation hydrates, and all it shows with scripting off. No current-page
+ * mark and no menu button; on narrow screens the footer carries the same links.
+ */
+function StaticNav() {
+  return (
+    <nav className={styles.nav} aria-label="Sections">
+      <ul className={styles.navList} data-open="false">
+        {sections.map((section) => (
+          <li key={section.href}>
+            <Link href={section.href} className={styles.navLink}>
+              {section.label}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  );
+}
+
+/**
  * The frame every app screen sits in: a top bar, the page, a footer.
  * The `.app` class switches the type scale to the fixed app scale (tokens.css).
  */
@@ -24,7 +45,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Link href="/" className={styles.wordmark} aria-label={`${site.name} home`}>
             {site.name}
           </Link>
-          <Suspense fallback={null}>
+          <Suspense fallback={<StaticNav />}>
             <MainNav
               extras={
                 <>

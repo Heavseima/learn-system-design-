@@ -6,13 +6,13 @@ By the end you will have found a secret in an image layer and removed it properl
 
 ## The image is your supply chain
 
-An image is everything your service runs on: a base distribution with hundreds of packages, a JVM, your dependencies, your jar. Every one of those can carry a known vulnerability, and every step that produced them (the base image publisher, the build machine, the registry, the tag you deploy) is a place where something can be swapped. The controls in this lesson each close one of those gaps; [securing the pipeline](/learn/cicd/pipeline-security) covers the CI side of the same chain.
+An image is everything your service runs on: a base distribution with hundreds of packages, a JVM, your dependencies, your jar. Any of them can carry a known vulnerability, and every step that produced them (base image publisher, build machine, registry, tag) is a place where something can be swapped. Each control in this lesson closes one of those gaps; [securing the pipeline](/learn/cicd/pipeline-security) covers the CI side.
 
-Tags make the point. In March 2026 an attacker with stolen credentials published a malicious Trivy release, pushed compromised images to Docker Hub under new version tags, and force-pushed most of the `trivy-action` tags to malicious commits; the project's advisory (GHSA-69fq-xp46-6x23) lists images referenced by digest among the things that were not affected. Even your security scanner is part of your supply chain.
+In March 2026 an attacker with stolen credentials published a malicious Trivy release, pushed compromised images to Docker Hub under new version tags, and force-pushed most of the `trivy-action` tags to malicious commits; the project's advisory (GHSA-69fq-xp46-6x23) lists images referenced by digest as not affected. Your scanner is part of your supply chain too.
 
 ## Run with the least privilege the process needs
 
-A container is a process on the host kernel with namespaces and cgroups around it ([how containers work](/learn/containers/how-containers-work)). If that process is compromised, what it can do next depends on four settings:
+A container is a host process inside namespaces and cgroups ([how containers work](/learn/containers/how-containers-work)). If it is compromised, what it can do next depends on four settings:
 
 | Flag | Default | Hardened | What it stops |
 | --- | --- | --- | --- |
@@ -21,28 +21,28 @@ A container is a process on the host kernel with namespaces and cgroups around i
 | `--cap-drop ALL` | A default set of Linux capabilities | None, add back only what is needed | Raw sockets, changing file ownership, binding low ports |
 | `--security-opt no-new-privileges` | Off | On | Gaining privileges through setuid binaries |
 
-Capabilities split root's powers into pieces. Even a default container holds some: `grep CapEff /proc/1/status` in a plain `alpine` container shows `00000000a80425fb`, a non-zero mask. With `--cap-drop ALL` it is `0000000000000000`. A Spring Boot service on port 8080 needs none of them.
+Capabilities split root's powers into pieces. In a plain `alpine` container, `grep CapEff /proc/1/status` shows `00000000a80425fb`; with `--cap-drop ALL` it is `0000000000000000`. A Spring Boot service on port 8080 needs none.
 
-A read-only root filesystem surfaces every place the application writes. The order service fails to start with it on its own:
+A read-only root filesystem surfaces every place the application writes. Alone, it stops the order service starting:
 
 ```text
 Caused by: org.springframework.boot.web.server.WebServerException: Unable to create tempDir. java.io.tmpdir is set to /tmp
 Caused by: java.nio.file.FileSystemException: /tmp/tomcat.8080.14400201354943781043: Read-only file system
 ```
 
-Tomcat needs a scratch directory. Give it a sized in-memory one with `--tmpfs /tmp:size=64m` and it starts. The same four settings appear in Kubernetes as the pod's `securityContext` (`runAsNonRoot`, `readOnlyRootFilesystem`, `capabilities.drop`, `allowPrivilegeEscalation: false`), and the restricted Pod Security Standard requires most of them; [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security) takes it from there.
+Tomcat needs a scratch directory: `--tmpfs /tmp:size=64m` gives it a sized in-memory one. The same four settings appear in Kubernetes as the pod's `securityContext` (`runAsNonRoot`, `readOnlyRootFilesystem`, `capabilities.drop`, `allowPrivilegeEscalation: false`), and the restricted Pod Security Standard requires most of them; [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security) takes it from there.
 
 ## Fewer packages, fewer findings
 
-Most findings in a typical image come from the base, not your code. A vulnerability scanner matches every package it can identify (OS packages from the package database, Java jars, npm modules) against vulnerability databases. A package you do not ship cannot be vulnerable. The levers, in order of effect:
+Most findings come from the base, not your code. A scanner matches every package it can identify (OS packages, Java jars, npm modules) against vulnerability databases, and a package you do not ship cannot be vulnerable. The levers, in order of effect:
 
-- **Rebuild often on a current base.** Distributions publish fixed packages continually; an image built a year ago keeps last year's packages forever.
+- **Rebuild often on a current base.** An image built a year ago keeps last year's packages forever.
 - **Use a runtime-only base.** A JRE image instead of a JDK, no build tools in the final stage ([writing good Dockerfiles](/learn/containers/writing-dockerfiles) covers multi-stage builds).
-- **Use a minimal base**, such as an Alpine variant or a distroless image with no shell or package manager. Fewer packages means fewer findings and less for an attacker to use, at the price of debugging tools.
+- **Use a minimal base**, such as an Alpine variant or a distroless image with no shell or package manager. Fewer packages, less for an attacker to use, fewer debugging tools.
 
 ## Never bake secrets into layers
 
-Every instruction in a Dockerfile produces history, and every `RUN`, `COPY` and `ADD` produces a layer. Deleting a file in a later instruction hides it from the final filesystem, but the earlier layer still contains it and anyone who can pull the image can extract it. Build arguments are worse: their values are recorded in the image history. In `Dockerfile`, a pattern that looks harmless:
+Deleting a file in a later instruction hides it from the final filesystem, but the earlier layer still contains it, and anyone who can pull the image can extract it. Build arguments are worse: their values are recorded in the image history. In `Dockerfile`, a pattern that looks harmless:
 
 ```dockerfile
 FROM alpine:3.25
@@ -60,7 +60,7 @@ RUN |1 NPM_TOKEN=npm_DUMMY0123456789abcdef /bin/sh -c echo "//registry.npmjs.org
 ARG NPM_TOKEN=npm_DUMMY0123456789abcdef
 ```
 
-A BuildKit secret mount makes the value available to one `RUN` instruction, as a file or an environment variable, without writing it to any layer or to the history. The Docker documentation adds that secret mounts "are never included in provenance attestations", whereas `mode=max` provenance records build-argument values. The fixed `Dockerfile`:
+A BuildKit secret mount gives one `RUN` instruction the value, as a file or an environment variable, without writing it to any layer or the history. The Docker documentation adds that secret mounts "are never included in provenance attestations", whereas `mode=max` provenance records build-argument values. The fixed `Dockerfile`:
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -72,15 +72,15 @@ RUN --mount=type=secret,id=npm_token,env=NPM_TOKEN \
 CMD ["sh"]
 ```
 
-Build it with `--secret id=npm_token,env=NPM_TOKEN`, which reads the value from your shell's `NPM_TOKEN`. The history now shows the command with `${NPM_TOKEN}` unexpanded. The `rm` is still needed: the mounted secret disappears after the instruction, but a file you write from it does not. If a token ever reached a pushed image, removing the image is not enough: anyone may have pulled it. Revoke the token.
+Build it with `--secret id=npm_token,env=NPM_TOKEN`, which reads your shell's `NPM_TOKEN`. The history now shows `${NPM_TOKEN}` unexpanded. The `rm` is still needed: the mount disappears after the instruction, a file written from it does not. If a token ever reached a pushed image, deleting the image is not enough. Revoke the token.
 
 ## Scan, and act on what you find
 
-Trivy (Aqua Security, Apache 2.0) and Docker Scout are the common choices; this lesson uses Trivy because its official image runs without an account. Its documentation shows it run from `aquasec/trivy` with the Docker socket mounted so it can read local images, and a persistent cache so the vulnerability database is not downloaded on every run. Mounting the socket gives the container control of the Docker daemon, so do it only with an image you trust, pinned to a version.
+This lesson uses Trivy (Aqua Security, Apache 2.0) because its official image runs without an account; Docker Scout is the common alternative. Trivy's documentation runs `aquasec/trivy` with the Docker socket mounted, to read local images, and a cache volume for its database. The socket gives the container control of the daemon, so mount it only for an image you trust, pinned to a version.
 
 A scan lists each finding with its package, installed version, fixed version and severity. What to do with it:
 
-- **A fix exists in the base.** Rebuild on the current base image (`docker build --pull`) and redeploy. This clears most findings and is the normal weekly routine.
+- **A fix exists in the base.** Rebuild with `docker build --pull` and redeploy. This clears most findings.
 - **A fix exists in your dependency.** Upgrade it in `pom.xml` and rebuild.
 - **No fix yet.** Decide whether the vulnerable code is reachable, record the decision with an expiry date (Trivy reads a `.trivyignore` file of CVE ids), and revisit. An ignore without an expiry is how a finding becomes permanent.
 
@@ -88,18 +88,18 @@ Fail the pipeline on new critical and high findings with a fix available (`--sev
 
 ## SBOMs, provenance and signatures
 
-**A software bill of materials** (SBOM) is the list of every package in the image, with versions. BuildKit generates one with `--sbom=true`, using a Syft-based scanner image, and attaches it to the image index as an in-toto attestation. When the next widely exploited library vulnerability is announced, the question "which of our images contain it" becomes a query instead of a week of rebuilds.
+**A software bill of materials** (SBOM) is the list of every package in the image, with versions. BuildKit generates one with `--sbom=true`, using a Syft-based scanner image, and attaches it to the image index as an in-toto attestation. When the next widely exploited library vulnerability lands, "which images contain it" becomes a query.
 
 **Provenance** records how the image was built: the source, the Dockerfile, the builder and its parameters, in SLSA format. BuildKit adds minimal provenance by default; `--provenance=mode=max` records more. Both attestations need the containerd image store (the default for new Engine 29 installs) or a `docker-container` builder, and they travel with the image when you push.
 
-**A signature** proves that an image digest was approved by a known identity. Sigstore's cosign signs in keyless mode: it creates a throwaway key pair, obtains an OpenID Connect token (in CI, the workflow's own token), and Sigstore's Fulcio certificate authority issues a certificate binding that identity to the key, valid for 10 minutes according to the Fulcio documentation. The signing event is recorded in Rekor, a public transparency log, so a verifier can check it long after the certificate expires. Your identity (an email address or a workflow path) is public in that log; for private software, check that is acceptable. These commands were not run for this lesson, because they publish to the public log:
+**A signature** proves that a known identity approved an image digest. In keyless mode, cosign creates a throwaway key pair and obtains an OpenID Connect token (in CI, the workflow's own), and Sigstore's Fulcio certificate authority issues a certificate binding that identity to the key, valid for 10 minutes according to the Fulcio documentation. The signing is recorded in Rekor, a public transparency log, so it can be verified after the certificate expires; your identity (an email address or workflow path) is public there. These commands were not run for this lesson, because they publish to the public log:
 
 ```bash
 cosign sign --yes ghcr.io/example/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e
 cosign verify ghcr.io/example/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e --certificate-identity-regexp '^https://github.com/example/orders/\.github/workflows/release\.yml@refs/heads/main$' --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Sign the digest, not a tag. `verify` checks the signature, that the certificate chains to Fulcio, and that its identity and issuer match what you require. A signature is only useful if something checks it at deploy time: in Kubernetes, an admission controller such as Sigstore's policy-controller or Kyverno rejects pods whose image is unsigned or signed by the wrong identity.
+Sign the digest, not a tag. `verify` checks the signature, the chain to Fulcio, and that identity and issuer match. A signature only helps if something checks it at deploy time: in Kubernetes, an admission controller such as Sigstore's policy-controller or Kyverno rejects pods whose image is unsigned or signed by the wrong identity.
 
 <ArchDiagram
   title="From build to a verified deploy"
@@ -132,14 +132,14 @@ Sign the digest, not a tag. `verify` checks the signature, that the certificate 
 
 A tag is a mutable pointer; a digest is the SHA-256 of the manifest and cannot change. Push a different image under `orders:1.0.0` and every later pull of the tag gets the new one, while a pull of the old digest still returns exactly the old bytes. The hands-on shows it.
 
-A tagging scheme that makes deploys traceable gives every image two tags at build time: the semantic version (`1.0.0`) for humans and the commit (`sha-3f9c2e1`) for machines, then deploys by digest. In GitHub Container Registry the order service is `ghcr.io/<owner>/orders`; the local registry below stands in for it. The digest goes into the manifest or Helm values, so what runs can be traced to a commit and cannot be changed under you. Never deploy `latest`. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning) develops the promotion side.
+A traceable scheme gives every image two tags at build time, the semantic version (`1.0.0`) for humans and the commit (`sha-3f9c2e1`) for machines, and deploys by digest, so what runs traces to a commit and cannot change under you. Never deploy `latest`. In GitHub Container Registry the order service is `ghcr.io/<owner>/orders`; the local registry in the hands-on stands in for it. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning) develops the promotion side.
 
 Registry settings worth turning on:
 
-- **Tag immutability.** Amazon ECR, Harbor and others can reject a push that would overwrite an existing tag. Turn it on for release repositories.
+- **Tag immutability.** Amazon ECR, Harbor and others can reject a push that overwrites an existing tag. Turn it on for release repositories.
 - **Retention.** Expire untagged manifests and old commit tags after a period, but keep anything currently deployed.
 - **Pull-through cache.** A cache in front of Docker Hub keeps builds working through an upstream outage and under its rate limits, which as of December 2026 are 100 pulls per 6 hours per IPv4 address or IPv6 /64 for unauthenticated clients and 200 for authenticated Personal accounts, per Docker's documentation. The Distribution registry, ECR and Harbor can all act as one.
-- **Private authentication.** `docker login` stores credentials in a credential helper or in `~/.docker/config.json` (base64, not encrypted, if no helper is configured). In CI, use the platform's short-lived token or workload identity instead of a long-lived password.
+- **Authentication.** Without a credential helper, `docker login` stores credentials base64-encoded, not encrypted, in `~/.docker/config.json`. In CI, use short-lived tokens or workload identity.
 
 | Control | What it prevents | Where it is enforced |
 | --- | --- | --- |
@@ -208,7 +208,7 @@ Each prints a table per target with a `Total:` line by severity. These scans wer
 | `eclipse-temurin:25-jre` (Ubuntu 26.04) | 119 | 0 | 0 | 114 | 5 |
 | `eclipse-temurin:25-jre-alpine` (Alpine 3.24) | 28 | 0 | 9 | 10 | 9 |
 
-Your numbers will differ by the day; the gap is the point. Rebuilding on a current base removed nearly nine findings in ten. Note the third row: the minimal Alpine image has a quarter of the findings of the Ubuntu one but, on this day, more high-severity ones. Fewer packages lowers the count and the attack surface; it does not guarantee a lower severity, which is why you scan the image you ship rather than choose a base once and trust it.
+Your numbers will differ by the day; the gap is the point. Rebuilding on a current base removed nearly nine findings in ten. The Alpine image had a quarter of the Ubuntu one's findings but, that day, more high-severity ones: fewer packages lowers the count, not necessarily the severity, which is why you scan the image you ship.
 
 5. Start a local registry, bound to loopback, with a volume for its storage:
 
@@ -281,7 +281,7 @@ Those are the first lines; the list goes on through the rest of the Alpine packa
 **Unauthenticated pulls in CI.** Symptom: `toomanyrequests: You have reached your unauthenticated pull rate limit` on shared runners. Fix: authenticate, or pull through a cache.
 
 <Callout kind="production">
-The fastest win in most organisations is not a new tool: it is a scheduled rebuild of every service on its current base image, plus a scan gate on fixable critical findings. That alone removes most of a typical findings report, and it exercises the pipeline you will need on the day a critical CVE is announced.
+The fastest win is not a new tool: it is a scheduled rebuild of every service on its current base, plus a scan gate on fixable critical findings. That removes most of a typical report and exercises the pipeline you will need on the day a critical CVE is announced.
 </Callout>
 
 ## Checklist

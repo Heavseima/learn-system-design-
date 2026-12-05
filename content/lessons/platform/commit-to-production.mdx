@@ -33,7 +33,7 @@ It goes up as a short-lived branch and a pull request, as in [Git workflows for 
 
 ## CI builds once and promotes the digest
 
-`.github/workflows/ci.yml` is the file the CI/CD track built, unchanged: four blocks from [GitHub Actions in practice](/learn/cicd/github-actions), the `image` job's additions from [securing the pipeline](/learn/cicd/pipeline-security), and the `concurrency` block moved into the `build` job as [continuous delivery](/learn/cicd/continuous-delivery) explains. What each job does for this change:
+`.github/workflows/ci.yml` is the file the CI/CD track built, except for its deploy jobs (next section): four blocks from [GitHub Actions in practice](/learn/cicd/github-actions), the `image` job's additions from [securing the pipeline](/learn/cicd/pipeline-security), and the `concurrency` block moved into the `build` job as [continuous delivery](/learn/cicd/continuous-delivery) explains. What each job does for this change:
 
 | Job | Runs on | What it produces |
 | --- | --- | --- |
@@ -54,11 +54,11 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 
 `USER 10001:10001` is numeric so the pod's `runAsNonRoot` check can verify it. [Writing good Dockerfiles](/learn/containers/writing-dockerfiles) covers the multi-stage, layered alternative for repositories where CI does not build the jar first.
 
-Tags are for people; the digest is the identity. A tag can be pushed again, `orders@sha256:...` cannot change, so everything downstream refers to the digest. The scan, attestations and signature all name that digest, and a failed scan fails `image`, so nothing that `needs` it runs. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) covers the tagging scheme.
+Tags are for people; the digest is the identity. A tag can be pushed again, `orders@sha256:...` cannot change, so the scan, attestations, signature and promotion all name the digest, and a failed scan stops every job that `needs` `image`. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) covers the tagging scheme.
 
 ## Promotion is a pull request to the configuration repository
 
-The continuous delivery lesson ends `ci.yml` with deploy jobs that run `kubectl`. With GitOps, the last job instead calls a reusable workflow that changes one line in `orders-config` and opens a pull request. Replace those three jobs with one, at the end of `ci.yml`:
+The continuous delivery lesson ends `ci.yml` with three deploy jobs that run `kubectl`. With GitOps, replace them with one that calls a reusable workflow to change one line in `orders-config` and open a pull request:
 
 ```yaml
   production:
@@ -73,7 +73,7 @@ The continuous delivery lesson ends `ci.yml` with deploy jobs that run `kubectl`
       CONFIG_REPO_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
 ```
 
-Only `main` promotes. A release tag such as `v1.0.1` also runs `image` and adds the `1.0.1` tag, but the `if` keeps it from promoting a second build; production gets the digest built on `main`, which is the one cosign signed with the `ci.yml@refs/heads/main` identity that the admission policy in the pipeline security lesson requires. In `.github/workflows/deploy.yml`:
+Only `main` promotes. A release tag such as `v1.0.1` also runs `image`, but the `if` keeps that second build out of production, which gets the digest built on `main`: the one signed with the `ci.yml@refs/heads/main` identity that the pipeline security lesson's admission policy requires. In `.github/workflows/deploy.yml`:
 
 ```yaml
 name: deploy
@@ -119,7 +119,7 @@ jobs:
           gh pr create --fill --base main
 ```
 
-The job holds a fine-grained token for `orders-config` only and no cluster credentials; its `GITHUB_TOKEN` has no permissions at all. Values reach the script through `env`, not `${{ }}` inside `run`, so nothing from the event can inject shell. `IMAGE` uses `github.repository`, so the repository must be named `orders` with a lowercase owner, as in the track. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 in its image of late November 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
+The job holds a fine-grained token for `orders-config` only, no cluster credentials, and a `GITHUB_TOKEN` with no permissions. Values reach the script through `env`, not `${{ }}` inside `run`, so nothing can inject shell. `IMAGE` uses `github.repository`, so the repository must be named `orders` with a lowercase owner, as in the track. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 in its image of late November 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
 
 ```yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -380,7 +380,7 @@ spec:
               value: "0"
 ```
 
-The author meant zero as "no limit". `Math.clamp(size, 1, 0)` throws `IllegalArgumentException: 1 > 0`, so every list request returns 500. Every new pod starts, passes its readiness probe and takes traffic, because readiness asks whether the process can serve, not whether its business logic is right. The rollout completes, Argo CD shows `Synced` and `Healthy`, and the only thing that notices is the alert. Tier one reproduces exactly this: in our run the alert went pending 28 seconds after the bad configuration started serving and fired two minutes after that.
+The author meant zero as "no limit". `Math.clamp(size, 1, 0)` throws `IllegalArgumentException: 1 > 0`, so every list request returns 500. Every new pod starts, passes its readiness probe and takes traffic, because readiness asks whether the process can serve, not whether its business logic is right. The rollout completes, Argo CD shows `Synced` and `Healthy`, and the only thing that notices is the alert. Tier one reproduces exactly this: in two runs on one machine the alert went pending within 30 seconds of the bad configuration serving and fired about two minutes after that.
 
 The rollback is one command in a checkout of `orders-config`, reviewed like any other change:
 
@@ -389,7 +389,7 @@ git revert --no-edit HEAD
 git push origin main
 ```
 
-Reverting rather than resetting keeps the bad release in the history; the next sync restores the previous overlay. Argo CD's own rollback button is refused for an Application with automated sync, which is one more reason to roll back through Git. [Safe deploys](/learn/reliability/safe-deploys) covers canaries that would have caught this on one pod instead of four, and [debugging workloads](/learn/kubernetes/debugging-kubernetes) the case where the rollout stalls instead.
+Reverting rather than resetting keeps the bad release in the history; the next sync restores the previous overlay. Argo CD refuses its own rollback button for an automatically synced Application anyway. [Safe deploys](/learn/reliability/safe-deploys) covers canaries that would have caught this on one pod instead of four, and [debugging workloads](/learn/kubernetes/debugging-kubernetes) the case where the rollout stalls instead.
 
 ### Where it can fail and where the time goes
 
@@ -402,35 +402,42 @@ Reverting rather than resetting keeps the bad release in the history; the next s
 | Rollout | Deployment controller | Crash loop, failed readiness, image pull | Rollout stalls; `Degraded` after `progressDeadlineSeconds` (default 600) |
 | Running | Prometheus and Alertmanager | Logic bugs readiness cannot see | Burn-rate page |
 
-Time from merge to pods running is the sum of the build, the review of the promotion PR, Argo CD's poll (up to about three minutes without a webhook), and the rollout, which for four pods with surge one is four pod start-ups plus readiness each. Time from a bad release to a page is at least the `for` duration plus one or two evaluation intervals. The human steps (two reviews) usually dominate, and that is where teams buy speed with auto-merge for low-risk promotions.
+Time from merge to pods running is the build, the promotion review, Argo CD's poll (up to about three minutes without a webhook), and four pod start-ups with surge one. Time from a bad release to a page is at least the `for` duration plus an evaluation interval or two. The two human reviews usually dominate, which is where teams buy speed with auto-merge for low-risk promotions.
 
 ## Hands-on
 
 ### Tier one: build, scan, run and fire the alert (run with Docker)
 
-You need Docker, `git` and the order service from the first section with the change committed. Allow 20 minutes.
+You need Docker, a JDK 25, `git` and the order service from the first section with the change committed. Allow 20 minutes, more if Trivy's databases are not cached yet.
 
-1. Add `Dockerfile` (both blocks, in order) and a `.dockerignore` containing `target/`, then build and tag the image as CI would, by version and by commit:
+1. Add the `Dockerfile` from the CI section. Build the jar as the `build` job does, build the image and tag it by version and by commit as `metadata-action` would, then save it to an archive and scan the archive, which keeps the Docker socket out of the scanner's container as [securing the pipeline](/learn/cicd/pipeline-security) recommends:
 
 ```bash
-docker build -t orders:1.0.1 -t orders:$(git rev-parse HEAD) .
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --timeout 15m --scanners vuln --severity HIGH,CRITICAL --exit-code 1 orders:1.0.1
+./mvnw -B -q package
+docker build -t orders:1.0.1 -t "orders:sha-$(git rev-parse --short=7 HEAD)" .
+docker save orders:1.0.1 -o orders.tar
+docker run --rm -v "$PWD":/work -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --input /work/orders.tar --timeout 15m --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1
 ```
+
+The gate matches the pipeline's: fail on a critical finding that has a fix. In our run in December 2026 the summary was clean:
 
 ```text
 Report Summary
 
-┌──────────────────────────────────────────────────────────────┬────────┬─────────────────┐
-│                            Target                            │  Type  │ Vulnerabilities │
-├──────────────────────────────────────────────────────────────┼────────┼─────────────────┤
-│ orders:1.0.1 (ubuntu 24.04)                                  │ ubuntu │        0        │
-├──────────────────────────────────────────────────────────────┼────────┼─────────────────┤
-│ app/application.jar                                          │  jar   │        0        │
+┌─────────────────────────────────┬──────────┬─────────────────┐
+│             Target              │   Type   │ Vulnerabilities │
+├─────────────────────────────────┼──────────┼─────────────────┤
+│ /work/orders.tar (ubuntu 26.04) │  ubuntu  │        0        │
+├─────────────────────────────────┼──────────┼─────────────────┤
+│ app/app.jar                     │   jar    │        0        │
+├─────────────────────────────────┼──────────┼─────────────────┤
+│ usr/bin/pebble                  │ gobinary │        0        │
+└─────────────────────────────────┴──────────┴─────────────────┘
 ```
 
-The table continues with one row per jar, all 0 in our run in December 2026; your counts depend on the day's vulnerability database.
+Your counts depend on the day's vulnerability database and on the base image behind the `25-jre` tag.
 
-2. Unit-test the alert rule before any cluster sees it. Extract the rule groups from `prometheusrule.yaml` into a plain rule file, the same way the config repository's CI should:
+2. Unit-test the alert rule before any cluster sees it. In a checkout of `orders-config` (or a scratch directory holding `apps/orders/base/prometheusrule.yaml` from the cluster section), extract the rule groups into a plain rule file, the same way the config repository's CI should, and do the remaining steps there:
 
 ```bash
 sed -n '/^spec:/,$p' apps/orders/base/prometheusrule.yaml | tail -n +2 | sed 's/^  //' > orders-slo.rules.yml
@@ -544,7 +551,7 @@ ALERTS{alertname="OrdersErrorBudgetFastBurn", alertstate="firing", severity="pag
 
 The two lines come from two runs of the command, about two minutes apart. There is no `job` label on the alert because `sum` without `by` drops it; add `by (job)` if your routing needs it.
 
-5. Roll back with `docker compose up -d orders` (the default of 100 again) and leave the loop running. The alert clears once the 5-minute window no longer exceeds the threshold: in our run, five minutes after the rollback. Then stop the loop and run `docker compose down -v`.
+5. Roll back with `docker compose up -d orders` (the default of 100 again) and leave the loop running. The alert clears once the 5-minute window no longer exceeds the threshold: in our run on one machine, about five minutes after the rollback. Then stop the loop and run `docker compose down -v`.
 
 ### Tier two: the full path on GitHub and kind (verified by reading, not executed)
 
@@ -566,7 +573,7 @@ We could not run this tier here: it needs a GitHub account and a Kubernetes clus
 
 **`runAsNonRoot` with a named user.** Symptom: `CreateContainerConfigError` with `container has runAsNonRoot and image has non-numeric user`. Fix: `USER 10001:10001` in the Dockerfile.
 
-**Trivy timing out on the first run.** Symptom: `FATAL ... context deadline exceeded` while it analyses the jar layer, and a failed job with no findings. This happened to us with the default 5-minute timeout. Fix: `--timeout 15m` and a persistent cache.
+**Trivy timing out on the first run.** Symptom: `FATAL ... context deadline exceeded` while it analyses the jar layer, and a failed job with no findings. This happened to us with the default 5-minute timeout, when the first run's database download took most of it. Fix: `--timeout 15m` and a persistent cache.
 
 **Cluster credentials in CI.** Symptom: a leaked CI token can change production directly. Fix: CI writes to `orders-config` only; Argo CD pulls.
 

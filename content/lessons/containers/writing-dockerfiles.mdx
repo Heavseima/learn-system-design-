@@ -8,7 +8,7 @@ The application is the order service from [Building REST controllers](/learn/spr
 
 ## The build is a stack of cached layers
 
-BuildKit runs a Dockerfile one instruction at a time. Each `RUN`, `COPY` and `ADD` produces a filesystem layer; `ENV`, `USER`, `EXPOSE` and the rest only change the image config. Before running an instruction, BuildKit checks whether it has already built that exact instruction on top of that exact parent. If so, it reuses the result and prints `CACHED`.
+Each `RUN`, `COPY` and `ADD` produces a filesystem layer; `ENV`, `USER`, `EXPOSE` and the rest only change the image config. Before running an instruction, BuildKit checks whether it has built that exact instruction on that exact parent before; if so, it reuses the result and prints `CACHED`.
 
 What counts as "exact" decides your rebuild times:
 
@@ -27,11 +27,11 @@ EXPOSE 8080
 CMD java -jar target/orders-0.0.1-SNAPSHOT.jar
 ```
 
-`COPY . .` copies the source and the `pom.xml` together, so any change to any file invalidates it, and the `RUN` after it downloads Maven and the whole dependency tree from scratch into a layer that ships in the image. The fix is to order instructions from least to most frequently changing: the build files first, dependencies resolved from them alone, then the source.
+`COPY . .` copies source and `pom.xml` together, so any change invalidates it, and the `RUN` after it downloads Maven and every dependency again, into a layer that ships. The fix is to order instructions from least to most frequently changing: build files, dependencies resolved from them alone, then source.
 
 ## A multi-stage Dockerfile for the order service
 
-A multi-stage build uses one image with the full toolchain to compile, and copies only the result into a second, smaller image. Everything in the first stage, including the JDK, Maven's repository and your source, is thrown away.
+A multi-stage build compiles in an image with the full toolchain and copies only the result into a second, smaller one. The JDK, Maven's repository and your source stay behind.
 
 The build stage, at the top of `Dockerfile`:
 
@@ -49,7 +49,7 @@ RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
  && java -Djarmode=tools -jar application.jar extract --layers --destination /extracted
 ```
 
-The first line pins the Dockerfile syntax to the latest 1.x frontend, which BuildKit fetches at build time. The base image is pinned by tag and by digest: the tag says what you meant, the digest says exactly which bytes. These digests are where `25-jdk` and `25-jre` pointed on 6 December 2026; take today's from `docker buildx imagetools inspect eclipse-temurin:25-jre`. `dependency:go-offline` resolves the dependency tree from `pom.xml` alone, so its layer stays cached until the POM changes. `--mount=type=cache` keeps Maven's repository in a cache owned by the builder rather than in a layer: it survives between builds, is never part of the image, and makes even a POM change download only what is new.
+The first line pins the Dockerfile syntax to the latest 1.x frontend, which BuildKit fetches at build time. The base image is pinned by tag and by digest: the tag says what you meant, the digest says exactly which bytes. These digests are where `25-jdk` and `25-jre` pointed on 6 December 2026; take today's from `docker buildx imagetools inspect eclipse-temurin:25-jre`. `dependency:go-offline` resolves dependencies from `pom.xml` alone, so its layer stays cached until the POM changes. `--mount=type=cache` keeps Maven's repository in a builder-owned cache rather than a layer: it survives between builds, never ships, and makes a POM change download only what is new.
 
 The last `RUN` uses Spring Boot's `jarmode=tools` to split the fat jar into four directories ordered by how often they change: `dependencies`, `spring-boot-loader`, `snapshot-dependencies` and `application`. [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers) covers the layer index, buildpacks and AOT caches in depth.
 
@@ -78,9 +78,9 @@ What each line buys:
 
 - **A JRE, not a JDK.** The runtime needs no compiler. The JRE base is 480 MB on disk against 593 MB for the JDK.
 - **A dedicated user with a fixed UID.** `USER 10001:10001` is numeric so Kubernetes' `runAsNonRoot` can verify it without reading `/etc/passwd`.
-- **`COPY --chown` and `--chmod`.** Files are owned by root and readable by the `orders` group only, so the service can read its jars and cannot overwrite them; the image check in the hands-on shows `Permission denied`. Setting ownership in the `COPY` matters: a later `RUN chown -R` would copy every file into a second layer and ship both. Symbolic `--chmod` needs Dockerfile syntax 1.14 or later.
+- **`COPY --chown` and `--chmod`.** Files are owned by root and readable by the `orders` group, so the service reads its jars and cannot overwrite them. A later `RUN chown -R` instead would store every file twice. Symbolic `--chmod` needs Dockerfile syntax 1.14 or later.
 - **Four `COPY` instructions.** Each is a layer, ordered by how often it changes. A code change replaces a 28.7 kB layer and leaves the 22.2 MB dependency layer alone, so a registry push and every node's pull move kilobytes.
-- **Exec-form `ENTRYPOINT`.** The JSON array runs `java` directly as PID 1, so `docker stop`'s `SIGTERM` reaches the JVM and Spring Boot's graceful shutdown runs. [How containers work](/learn/containers/how-containers-work) explains why a shell in between loses the signal.
+- **Exec-form `ENTRYPOINT`.** `java` runs as PID 1, so `docker stop`'s `SIGTERM` reaches the JVM and graceful shutdown runs ([how containers work](/learn/containers/how-containers-work) explains why a shell in between loses it).
 - **`-XX:MaxRAMPercentage=75`.** The heap follows the container's memory limit and leaves a quarter for non-heap memory.
 
 `HEALTHCHECK` makes Docker run the command every 10 s and mark the container `healthy` or `unhealthy`; the `start-period` gives Spring time to start before failures count. Exit 0 is healthy, 1 unhealthy, and 2 is reserved, hence `|| exit 1`. It probes readiness, so the container turns `healthy` only once Spring says it can take traffic. The JRE image has no HTTP client, so the runtime stage installs `curl`, an 11.5 MB layer here. Docker and Compose act on it; Kubernetes ignores it and uses its own probes, covered in [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
@@ -130,11 +130,11 @@ Dockerfile*
 .dockerignore
 ```
 
-Excluding `target/` stops a stale local jar from leaking into an image; excluding `.git/` and `.env` keeps history and local secrets out of any layer a broad `COPY` might create.
+Excluding `target/` keeps a stale local jar out; excluding `.git/` and `.env` keeps history and local secrets out of any broad `COPY`.
 
 ## Secrets, arguments and the instructions people mix up
 
-A build that pulls from a private Maven repository needs credentials. `ARG` and `ENV` are the wrong place for them: `docker history` prints build arguments, and `ENV` persists into the running container. A secret mount exposes a file only for the duration of one `RUN`:
+A build that pulls from a private Maven repository needs credentials. `ARG` and `ENV` are the wrong place: `docker history` prints build arguments, and `ENV` persists into the container. A secret mount exposes a file for one `RUN` only:
 
 ```dockerfile
 RUN --mount=type=cache,target=/root/.m2 \
@@ -192,14 +192,14 @@ Built from a 15-line HTTP service with Go 1.27.4, the final image is 15 MB on di
 
 ## Reproducible images and linting
 
-`latest` is a tag like any other: whatever was pushed last. `FROM eclipse-temurin:latest` gives a different JDK whenever the maintainers move it, so the same commit builds a different image next month. Pin a version tag that means something (`25-jre`, or `25.0.5.1_2-jre-resolute` for one exact build) and a digest, and let a dependency bot such as Renovate or Dependabot open a pull request when the digest moves, so updates are deliberate and reviewed. For your own images, tag with something traceable, such as the commit SHA; [image security and registries](/learn/containers/image-security-and-registries) covers tagging, scanning and signing.
+`latest` is whatever was pushed last, so `FROM eclipse-temurin:latest` builds the same commit into a different image next month. Pin a version tag that means something (`25-jre`, or `25.0.5.1_2-jre-resolute` for one exact build) and a digest, and let a dependency bot such as Renovate or Dependabot open a pull request when the digest moves, so updates are reviewed. Tag your own images with a semantic version and the commit SHA; [image security and registries](/learn/containers/image-security-and-registries) covers tagging, scanning and signing.
 
-Pinning covers the inputs you name. `apt-get install curl` still installs whatever version the archive has that day; Spring Boot's Maven plugin already writes jar entries with a fixed timestamp (they show as `Feb 1 1980`), which is why a comment-only change produced an identical application layer.
+Pinning covers the inputs you name: `apt-get install curl` still installs whatever the archive has that day. Spring Boot's Maven plugin writes jar entries with a fixed timestamp (`Feb 1 1980`), which is why a comment-only change produces an identical application layer.
 
 hadolint parses a Dockerfile and checks it against rules such as `DL3025` (use JSON notation for `CMD` and `ENTRYPOINT`) and `DL3008` (pin versions in `apt-get install`), and runs ShellCheck over `RUN` lines. Run it as `docker run --rm -i hadolint/hadolint < Dockerfile`; version 2.15.1 flagged the naive file's shell-form `CMD` and, on the multi-stage file, the unpinned `curl` and the shell-form `HEALTHCHECK` command, which is intentional here (`# hadolint ignore=DL3025` above the line records that). Docker's own `docker build --check` runs BuildKit's built-in checks without building and caught the same `CMD`.
 
 <Callout kind="production">
-Cache mounts live in the builder. CI runners that start empty every job lose them, and lose the layer cache too. Export the layer cache to the registry with `--cache-to type=registry,ref=<registry>/orders:buildcache,mode=max` and the matching `--cache-from`, or use your CI provider's Docker cache integration; otherwise every pipeline build is a first build.
+Cache mounts live in the builder, so CI runners that start empty lose them and the layer cache. Export the layer cache to the registry with `--cache-to type=registry,ref=<registry>/orders:buildcache,mode=max` and the matching `--cache-from`, or use your CI provider's Docker cache integration; otherwise every pipeline build is a first build.
 </Callout>
 
 ## Hands-on

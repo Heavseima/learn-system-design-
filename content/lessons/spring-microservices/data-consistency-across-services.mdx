@@ -353,13 +353,13 @@ Inventory keeps its own copy of `OrderPlaced` (the same record in `com.example.i
 
 While orders and inventory are still [modules in one application](/learn/spring-microservices/monolith-to-microservices), Spring Modulith 2.2 gives you most of this for free. Add `spring-modulith-starter-jdbc`, publish an event with `ApplicationEventPublisher.publishEvent(...)` inside a `@Transactional` method, and listen with `@ApplicationModuleListener`, which is shorthand for an `@Async`, `@TransactionalEventListener` running in its own new transaction.
 
-The **event publication registry** writes one row per interested listener to the `event_publication` table as part of the publishing transaction, with the serialised event. When the listener succeeds, the row is marked completed; when it throws, the row stays incomplete. Run against Postgres, after one successful and one failing listener, the table looked like this (the `id`, `listener_id` and date columns omitted):
+The **event publication registry** writes one row per interested listener to the `event_publication` table as part of the publishing transaction, with the serialised event. When the listener succeeds, the row is marked completed; when it throws, the row stays incomplete. Run against Postgres, after one successful and one failing listener, the table looked like this (the `id`, `listener_id` and `publication_date` columns omitted):
 
 ```text
- event_type                           | serialized_event                  | completion_date               | status    | completion_attempts
---------------------------------------+-----------------------------------+-------------------------------+-----------+---------------------
- com.example.orders.order.OrderPlaced | {"orderId":1,"customerId":"c-42"} | 2026-12-05 18:08:09.727354+00 | COMPLETED |                   1
- com.example.orders.order.OrderPlaced | {"orderId":2,"customerId":"fail"} |                               | FAILED    |                   1
+ event_type                           | serialized_event                                                                                                       | completion_date               | status    | completion_attempts
+--------------------------------------+-----------------------------------------------------------------------------------------------------------------------+-------------------------------+-----------+---------------------
+ com.example.orders.order.OrderPlaced | {"orderId":1,"customerId":"c-42","lines":[{"sku":"BOOK-1","quantity":2}],"placedAt":"2026-12-05T19:46:13.900947030Z"} | 2026-12-05 19:46:14.046473+00 | COMPLETED |                   1
+ com.example.orders.order.OrderPlaced | {"orderId":2,"customerId":"fail","lines":[{"sku":"BOOK-1","quantity":2}],"placedAt":"2026-12-05T19:46:14.042326065Z"} |                               | FAILED    |                   1
 ```
 
 Incomplete publications are resubmitted on restart with `spring.modulith.events.republish-outstanding-events-on-restart=true`, or from code through `IncompleteEventPublications` and `FailedEventPublications`. `spring.modulith.events.completion-mode` chooses whether completed rows are kept (`UPDATE`, the default, so purge them), deleted or archived. `@Externalized` on an event type forwards it to Kafka, AMQP or JMS through the same registry. The listener is still at-least-once, so it must still be idempotent, and the Modulith reference itself says the built-in externalization lacks features of a full outbox implementation; since 2.1 it can delegate to the Namastack Outbox or JobRunr instead.

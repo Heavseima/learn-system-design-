@@ -8,19 +8,19 @@ The service is the order service from [building REST controllers](/learn/spring-
 
 ## What Compose is for, and what it is not
 
-Compose reads one YAML file that describes a set of containers (services), the networks between them and the volumes they keep, and makes the running state match it. `docker compose up` creates what is missing, recreates what changed and leaves the rest alone. That makes the file a reproducible environment you can commit: the versions, ports and wiring live in Git instead of in someone's shell history.
+Compose reads one YAML file describing a set of containers (services), their networks and their volumes, and makes the running state match it. `docker compose up` creates what is missing, recreates what changed and leaves the rest alone, so versions, ports and wiring live in Git instead of in someone's shell history.
 
-It is a single-host tool. It does not reschedule containers onto another machine when one dies, roll out a new version without downtime, or scale on load. Those are an orchestrator's jobs, covered in [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services). Use Compose for local development, integration tests in CI and small single-machine tools; do not stretch it into production orchestration.
+It is a single-host tool: it does not reschedule containers when a machine dies, roll out without downtime, or scale on load. Those are an orchestrator's jobs ([pods, Deployments and Services](/learn/kubernetes/pods-deployments-services)). Use Compose for local development, CI integration tests and small single-machine tools.
 
 Three conventions are current as of December 2026, all from the Compose documentation on docs.docker.com:
 
 - **The file is `compose.yaml`.** Compose still finds `docker-compose.yml`, but `compose.yaml` is the preferred name.
 - **No top-level `version:` key.** Compose implements the Compose Specification, treats `version` as obsolete and prints a warning if you keep it.
-- **The command is `docker compose`**, a plugin of the Docker CLI. The old standalone Python `docker-compose` binary is long retired; if a tutorial uses the hyphen, translate it.
+- **The command is `docker compose`**, a Docker CLI plugin. The standalone Python `docker-compose` is long retired.
 
 ## Services, images and build
 
-Each entry under `services:` becomes one or more containers. A service either names an `image` to pull or has a `build` section that builds one from a Dockerfile. Use `image:` for things you consume (Postgres, Redis) and `build:` for the thing you are developing. Giving a built service an `image:` name as well tags the result, so `docker image ls` shows `orders:1.0.0` instead of a generated name.
+Each entry under `services:` becomes one or more containers, from an `image` to pull or a `build` section with a Dockerfile: `image:` for what you consume (Postgres, Redis), `build:` for what you develop. Giving a built service an `image:` name as well tags the result, so `docker image ls` shows `orders:1.0.0` instead of a generated name.
 
 The order service needs an image first. In `Dockerfile`, in the project root (the reasoning behind each line is in [writing good Dockerfiles](/learn/containers/writing-dockerfiles), and layered jars in [packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers)):
 
@@ -80,9 +80,9 @@ services:
 
 What each part does underneath:
 
-- **`ports`** publishes container port 8080 on the host's loopback address only. Without the `127.0.0.1:` prefix it would listen on every interface, reachable from the café Wi-Fi. `${ORDERS_PORT:-8080}` is interpolation: Compose substitutes it from your shell or from a `.env` file next to `compose.yaml` before it does anything else, so a colleague with something on 8080 can set `ORDERS_PORT=8090` without editing the file. [Container networking and storage](/learn/containers/container-networking-and-storage) shows how a published port works.
-- **`environment`** and **`env_file`** both set variables inside the container. `env_file: orders.env` reads `KEY=value` lines from that file; entries under `environment` win when both set the same key. Do not confuse `env_file` with `.env`: the `.env` file feeds interpolation in the YAML, `env_file` feeds the container.
-- **Service-name DNS.** Compose creates a network for the project, named `<project>_default`, and attaches every service to it. Docker's embedded DNS server answers each service name with that container's address, so `db` in the JDBC URL resolves to the Postgres container. Spring Boot maps `SPRING_DATASOURCE_URL` to `spring.datasource.url` through relaxed binding, so no application code changes.
+- **`ports`** publishes container port 8080 on the host's loopback only; without `127.0.0.1:` it would listen on every interface. `${ORDERS_PORT:-8080}` is interpolation from your shell or a `.env` file next to `compose.yaml`, so a colleague with something on 8080 sets `ORDERS_PORT=8090` instead of editing the file. [Container networking and storage](/learn/containers/container-networking-and-storage) shows how a published port works.
+- **`environment`** and **`env_file`** both set variables in the container; `environment` wins on a clash. Do not confuse `env_file` with `.env`: `.env` feeds interpolation in the YAML, `env_file` feeds the container.
+- **Service-name DNS.** Compose attaches every service to a project network, `<project>_default`, where Docker's embedded DNS answers each service name with its container's address, so `db` in the JDBC URL reaches Postgres. Spring Boot's relaxed binding maps `SPRING_DATASOURCE_URL` to `spring.datasource.url`.
 - **`configtree:/run/secrets/`** tells Spring Boot to read every file in that directory as a property named after the file. Mounting the secret with `target: spring.datasource.password` turns the file into exactly that property.
 
 The project name defaults to the directory name. Pass `-p name` or set a top-level `name:` to run two copies side by side.
@@ -97,7 +97,7 @@ psql: error: connection to server at "127.0.0.1", port 5432 failed: Connection r
 127.0.0.1:5432 - no response
 ```
 
-That is `psql` and `pg_isready` run inside a Postgres container less than a second after `docker run`. A health check closes the gap. Docker runs the `test` command inside the container every `interval`; after `retries` consecutive failures the container is `unhealthy`, and failures during `start_period` do not count. `depends_on` with `condition: service_healthy` makes Compose hold the dependent service until the check passes.
+That is `psql` and `pg_isready` inside a Postgres container less than a second after `docker run`. A health check closes the gap. Docker runs the `test` command inside the container every `interval`; after `retries` consecutive failures the container is `unhealthy`, and failures during `start_period` do not count. `depends_on` with `condition: service_healthy` makes Compose hold the dependent service until the check passes.
 
 The second half of `compose.yaml`:
 
@@ -130,7 +130,7 @@ The second half of `compose.yaml`:
 
 The Postgres check uses `-h 127.0.0.1` on purpose. On first start the image runs a temporary server on the Unix socket only while it creates the user and database, then restarts it; a socket check can pass during that window, a TCP check cannot. The [Compose exercise](/practice/containerize-and-compose) works through that trap on a Node service.
 
-The app's own check exists so that `docker compose up --wait` and anything that depends on the app know when it can serve. The `eclipse-temurin` image has neither `curl` nor `wget`, so the check opens a TCP connection with bash's `/dev/tcp`, sends a minimal HTTP request to Actuator's readiness endpoint and looks for `UP`. That avoids installing a package into the image only for a probe.
+The app's own check tells `docker compose up --wait`, and anything depending on the app, when it can serve. The `eclipse-temurin` image has neither `curl` nor `wget`, so the check uses bash's `/dev/tcp` to send a minimal HTTP request to Actuator's readiness endpoint and looks for `UP`, with no package installed just for a probe.
 
 | `depends_on` condition | Waits until | Use for |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ secrets:
 
 **Named volumes.** `db-data` is created once, as `<project>_db-data`, and outlives every container that mounts it. From Postgres 18 the official image expects the volume at `/var/lib/postgresql` (it keeps data in a version-specific subdirectory), not at the old `/var/lib/postgresql/data`. Redis has no volume on purpose: here it is a cache, and starting empty is correct.
 
-**Secrets.** Compose mounts each secret as a file under `/run/secrets/`. The Postgres image reads any variable ending in `_FILE` from that path, and the app reads its copy through the config tree. The password never appears in `compose.yaml`, in `docker inspect`, or in `env` inside the container; the Compose documentation gives the reason: environment variables are visible to every process and easily end up in logs. Add `secrets/` and `.env` to `.gitignore` and `.dockerignore`, and commit a `secrets/README` that says how to generate the file. In CI, write the file from the CI system's secret store before `up`.
+**Secrets.** Compose mounts each secret as a file under `/run/secrets/`. The Postgres image reads variables ending in `_FILE` from such a path, and the app reads its copy through the config tree. The password never appears in `compose.yaml`, `docker inspect` or the container's environment, which the Compose documentation warns is visible to every process and ends up in logs. Ignore `secrets/` and `.env` in Git and Docker, and in CI write the file from the secret store before `up`.
 
 <Callout kind="failure">
 Postgres reads `POSTGRES_PASSWORD_FILE` only when it initialises an empty volume. Change the file later and the database keeps the old password, so the app fails with `password authentication failed for user "orders"`. Locally, `down -v` and start again; anywhere that matters, change it with `ALTER ROLE`.
@@ -222,7 +222,7 @@ services:
       - ./db/init:/docker-entrypoint-initdb.d:ro
 ```
 
-The `db` additions publish Postgres to your IDE and bind-mount a folder of seed scripts, which the image runs on first initialisation. `develop.watch` is Compose's file watcher, started with `docker compose up --watch`. Its main actions are `sync`, which copies changed files into the running container (for interpreters with hot reload), `sync+restart`, which copies and restarts the container, and `rebuild`, which builds a new image and replaces the container; the Compose file reference also lists `restart` and `sync+exec`. A compiled Spring Boot jar needs `rebuild`; expect each save to cost a Maven build. Many Java teams instead run only `db` and `cache` in Compose and the application from the IDE, which keeps the debugger and DevTools.
+The `db` additions publish Postgres to your IDE and bind-mount seed scripts, which the image runs on first initialisation. `develop.watch` is Compose's file watcher, started with `docker compose up --watch`. Its main actions are `sync`, which copies changed files into the running container (for interpreters with hot reload), `sync+restart`, which copies and restarts the container, and `rebuild`, which builds a new image and replaces the container; the Compose file reference also lists `restart` and `sync+exec`. A Spring Boot jar needs `rebuild`, so each save costs a Maven build; many Java teams run only `db` and `cache` in Compose and the application from the IDE, keeping the debugger and DevTools.
 
 **CI** wants the base file only. Naming a file with `-f` replaces the default list, so `docker compose -f compose.yaml up` skips the override: no published database port, no watch, nothing a developer added for comfort.
 
@@ -366,7 +366,7 @@ docker compose -f compose.yaml logs --no-color > compose.log
 docker compose -f compose.yaml down -v
 ```
 
-`--wait-timeout` turns a dependency that never becomes healthy into a failed step instead of a hung job. Run the last two lines even when tests fail (an `if: always()` step in GitHub Actions) so you keep the logs and free the runner. Tests in a Spring project can also start the same images themselves with Testcontainers, covered in [testing Spring applications](/learn/spring-core/testing-spring-applications).
+`--wait-timeout` turns a dependency that never gets healthy into a failed step instead of a hung job. Run the last two lines even when tests fail (`if: always()` in GitHub Actions). Spring tests can also start the same images with Testcontainers ([testing Spring applications](/learn/spring-core/testing-spring-applications)).
 
 ## Common mistakes
 
@@ -385,7 +385,7 @@ docker compose -f compose.yaml down -v
 **Wrong Postgres volume path on 18 and later.** Symptom: a volume at `/var/lib/postgresql/data` makes the container exit with status 1, and the log says the suggested configuration for 18+ is a single mount at `/var/lib/postgresql`. Fix: mount there.
 
 <Callout kind="production">
-A Compose file is a good specification of what a service needs: images, variables, dependencies, health checks. Teams moving to Kubernetes often translate it by hand into manifests. The concepts map (service to Deployment and Service, health check to probes, secret to Secret), but the scheduling, rollout and networking behaviour do not, so treat it as a checklist, not a conversion.
+A Compose file is a good specification of what a service needs. Moving to Kubernetes, the concepts map (service to Deployment and Service, health check to probes, secret to Secret) but scheduling, rollout and networking do not, so treat it as a checklist, not a conversion.
 </Callout>
 
 ## Checklist

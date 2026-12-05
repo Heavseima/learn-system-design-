@@ -17,7 +17,7 @@ Loadbearing is a practical curriculum for working backend engineers: three paths
 
 ## Rules that Next 16.5 enforces
 
-1. **Never read `params`, `searchParams`, `cookies()` or `headers()` outside a `<Suspense>` boundary.** The page component stays synchronous and passes the promise to an async child inside `<Suspense fallback={<a skeleton in the shape of the content/>}>`. See `src/app/(app)/learn/[track]/[lesson]/page.tsx`.
+1. **Per-request data (`searchParams`, `cookies()`, `headers()`) is never read outside a `<Suspense>` boundary.** The page stays synchronous and passes the promise to an async child inside `<Suspense fallback={<a skeleton in the shape of the content/>}>`. **Content pages are the deliberate exception for `params`:** lessons, case studies, labs, exercises and sheets are one prerendered document per URL, so their pages read `params` at the top and export `instant = false`. That keeps the whole lesson in the HTML (readable with scripting off, good for search engines) at the cost of a navigation that waits for the document instead of painting a shared shell. See `src/app/(app)/learn/[track]/[lesson]/page.tsx`. Anything inside a Suspense boundary needs a fallback that is useful on its own, because it is all a reader without scripting gets: the top bar's fallback is the plain section links.
 2. **A `"use client"` module can only export components to the server.** A constant or helper exported from a client file is a reference, not a value, on the server. Shared data goes in a plain module (see `src/components/shell/sections.ts`).
 3. Uncached data access in a server component needs a `<Suspense>` boundary or `"use cache"`. Content pages are fully static; keep them that way. Anything per-user is read on the client or in a suspended child.
 4. Mutations are Server Actions (`"use server"`), validated with zod, and authorise the caller inside the action.
@@ -62,6 +62,10 @@ Fix every `FAIL`; fix every `REFLEX` unless there is a real reason not to, and s
 | `Notice` | Empty, error and info states |
 | `Skeleton` | Loading placeholder |
 | `table` | Class names for tables: `<div className={table.wrap}><table className={table.table}>`, `table.num` for numeric cells |
+
+| `Notice` `level` | Heading level of the notice title (2 when it sits directly under the page `h1`) |
+
+Shared behaviour helpers: `LiveRegion` from `@/components/lab/LiveRegion` (one condensed screen-reader announcement after values settle, instead of a raw `aria-live` block), `useSettled` from `@/lib/use-settled` (run an expensive simulation only once a slider pauses), `useScrollFocus` from `@/lib/use-scroll-focus` (a scrolling box joins the tab order only when it actually overflows).
 
 Also: `Page`, `PageSkeleton`, `AppShell` from `@/components/shell/AppShell`; `LabShell`, `LineChart`, `BarList` from `@/components/lab`; `ArchDiagram`, `SequenceDiagram` from `@/components/diagram/*`; `Rows`, `Section` from `@/components/register`.
 
