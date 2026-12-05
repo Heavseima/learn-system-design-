@@ -147,14 +147,14 @@ Then replace `place` with the observed version; `find`, `list`, `count` and `del
 # TYPE orders_placed_total counter
 orders_placed_total 2.0
 orders_place_seconds_count{error="none",size="small"} 2
-orders_place_seconds_sum{error="none",size="small"} 9.95374E-4
+orders_place_seconds_sum{error="none",size="small"} 0.003313639
 ```
 
 Micrometer converts names for Prometheus: dots become underscores, counters gain `_total`, timers gain `_seconds`.
 
 ## Traces and logs with OpenTelemetry
 
-In Boot 4 the tracing setup is one starter, `spring-boot-starter-opentelemetry`. It brings the Micrometer Tracing bridge to OpenTelemetry, the OpenTelemetry SDK and OTLP exporters for traces, metrics and logs. Boot 3's separate `micrometer-tracing-bridge-otel` plus exporter dependencies, and its `management.otlp.tracing.*` properties, are replaced; since 4.0 the old property names fail at startup with the new name in the error.
+In Boot 4 the tracing setup is one starter, `spring-boot-starter-opentelemetry`. It brings the Micrometer Tracing bridge to OpenTelemetry, the OpenTelemetry SDK and OTLP exporters for traces, metrics and logs. Boot 3's separate `micrometer-tracing-bridge-otel` plus exporter dependencies, and its `management.otlp.tracing.*` properties, are replaced. The old property names are no longer bound, and nothing tells you: in testing, a service with `management.otlp.tracing.endpoint` set started without a warning. Add `spring-boot-properties-migrator` (runtime scope) for the duration of an upgrade and it reports renamed keys at startup.
 
 ```properties
 management.tracing.sampling.probability=1.0
@@ -167,7 +167,7 @@ The default sampling probability is 0.1, so nine requests in ten produce no trac
 With tracing active, Boot adds the trace and span id to the logging MDC, and the default console pattern prints them:
 
 ```text
-INFO 573466 --- [orders] [io-18320-exec-1] [a116c3854fbe4aa1ac24e2191cf113e5-dc0fe6b405b50da1] com.example.orders.OrderService : Placed order 1 for c-42
+INFO 624454 --- [orders] [io-8080-exec-1] [c9a7e050660ee8d98e3151508a159970-2a08b48b03342658] com.example.orders.OrderService : Placed order 1 for c-42
 ```
 
 For log shippers, Boot writes structured JSON with one property, `logging.structured.format.console=ecs` (also `logstash` and `gelf`). The same line becomes an object with `traceId` and `spanId` fields, so the log store can jump from a log line to its trace.
@@ -199,7 +199,7 @@ For log shippers, Boot writes structured JSON with one property, `logging.struct
     { title: "Metrics are pulled", text: "Prometheus calls /actuator/prometheus on its interval and stores whatever counters and timers exist at that moment. The service keeps no history; a crash loses only the increments since the last scrape.", path: ["prom", "app", "prom"] },
     { title: "One request, one trace", text: "The request opens a server span and the orders.place observation a child span. The SDK batches finished spans and posts them over OTLP; the collector forwards them to the trace store.", path: ["client", "app", "collector", "traces"] },
     { title: "From a log line to its trace", text: "The JSON log line carries traceId. In Grafana you search logs for an error, take its traceId, and open the trace that shows which span was slow or failed.", path: ["app", "shipper", "logs", "grafana", "traces"] },
-    { title: "Collector unreachable", text: "Export is asynchronous: requests still succeed, the exporter logs failures, and spans beyond the 2,048-span queue are dropped. Telemetry must never be able to take the service down.", path: ["client", "app", "collector"] },
+    { title: "Collector unreachable", text: "Export is asynchronous: requests still succeed, the exporter logs 'Failed to export' errors, and spans beyond the 2,048-span queue are dropped. Telemetry must never be able to take the service down.", path: ["client", "app", "collector"] },
   ]}
   caption="Metrics are pulled, traces are pushed, logs go to stdout. The trace id is the thread that ties the three together."
 />
@@ -257,8 +257,8 @@ http_server_requests_seconds_count{error="none",exception="none",method="GET",ou
 http_server_requests_seconds_count{error="none",exception="none",method="GET",outcome="SUCCESS",status="200",uri="/orders/{id}"} 1
 http_server_requests_seconds_count{error="none",exception="none",method="POST",outcome="SUCCESS",status="201",uri="/orders"} 2
 orders_place_seconds_count{error="none",size="small"} 2
-orders_place_seconds_sum{error="none",size="small"} 9.95374E-4
-orders_place_seconds_max{error="none",size="small"} 8.73212E-4
+orders_place_seconds_sum{error="none",size="small"} 0.003313639
+orders_place_seconds_max{error="none",size="small"} 0.00293087
 orders_placed_total 2.0
 ```
 
@@ -293,10 +293,10 @@ Within five seconds (the exporter's batch delay) the collector prints two spans 
 
 ```text
 ScopeTraces #0 org.springframework.boot@4.2.0
-orders.place a116c3854fbe4aa1ac24e2191cf113e5 dc0fe6b405b50da1 size=small
+orders.place c9a7e050660ee8d98e3151508a159970 2a08b48b03342658 size=small
 ResourceTraces #1 service.name=orders telemetry.sdk.language=java telemetry.sdk.name=opentelemetry telemetry.sdk.version=1.68.0
 ScopeTraces #0 org.springframework.boot@4.2.0
-http post /orders a116c3854fbe4aa1ac24e2191cf113e5 6326dffe478a031e exception=none http.url=/orders method=POST outcome=SUCCESS status=201 uri=/orders
+http post /orders c9a7e050660ee8d98e3151508a159970 b4560a73b2c91616 exception=none http.url=/orders method=POST outcome=SUCCESS status=201 uri=/orders
 ```
 
 7. Restart once more with `--logging.structured.format.console=ecs` and place an order. The log line is now JSON with `"traceId"` and `"spanId"` fields. Remove the collector with `docker rm -f otel`.
@@ -311,7 +311,7 @@ http post /orders a116c3854fbe4aa1ac24e2191cf113e5 6326dffe478a031e exception=no
 
 **No traces, no error.** Symptom: the starter is present, the collector shows nothing for most requests. Sampling defaults to 0.1. Fix: set `management.tracing.sampling.probability` on purpose, higher in staging than in production.
 
-**Boot 3 property names.** Symptom: startup fails with an `InvalidConfigurationPropertyNameException`-style report naming `management.otlp.tracing.endpoint` and its replacement. Fix: `management.opentelemetry.tracing.export.otlp.endpoint`.
+**Boot 3 property names.** Symptom: after an upgrade, traces stop arriving and the log is clean. `management.otlp.tracing.endpoint` is silently ignored in Boot 4. Fix: `management.opentelemetry.tracing.export.otlp.endpoint`, and run `spring-boot-properties-migrator` during upgrades to list every renamed key.
 
 **Meters built per call.** Symptom: `Counter.builder(...).register(registry)` inside the request path works, but costs a registry lookup on every call and invites per-request tags. Fix: build meters once, in the constructor.
 
@@ -364,15 +364,15 @@ http post /orders a116c3854fbe4aa1ac24e2191cf113e5 6326dffe478a031e exception=no
       why: "Boot samples 10% of traces by default. The exporter batches spans every few seconds, not once a minute, and nothing in the default setup samples by latency.",
     },
     {
-      q: "After an upgrade from Spring Boot 3.5 to 4.2, startup fails with a report naming management.otlp.tracing.endpoint. What changed?",
+      q: "After an upgrade from Spring Boot 3.5 to 4.2, traces stop reaching the collector. The service still sets management.otlp.tracing.endpoint and logs no errors. What changed?",
       options: [
         "OTLP export was removed in Boot 4",
-        "The property moved to management.opentelemetry.tracing.export.otlp.endpoint, and the old name is an error since 4.0",
+        "The property moved to management.opentelemetry.tracing.export.otlp.endpoint, and the old name is silently ignored",
         "The endpoint must now use gRPC",
         "Tracing now needs the Zipkin starter",
       ],
       answer: 1,
-      why: "Boot 4 regrouped the OpenTelemetry properties under management.opentelemetry and marks the old names as errors with a named replacement. HTTP remains the default transport.",
+      why: "Boot 4 regrouped the OpenTelemetry properties under management.opentelemetry. Unknown keys are not an error in Spring Boot, so the old one just stops doing anything; spring-boot-properties-migrator reports such renames. HTTP remains the default transport.",
     },
   ]}
 />

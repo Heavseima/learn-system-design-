@@ -1,0 +1,155 @@
+## The brief
+
+You are on the platform team of a company with about 400 backend services. Teams ship features behind flags stored in a shared Postgres table, which each service queries with a 30 s cache. Last quarter the table's database had a failover, every service's flag query timed out at once, and checkout was down for 12 minutes because the code treated "no answer" as an error. Another team turned a 10% rollout up to 20% and found a different set of users in the new group, so half the original 10% lost the feature. The product manager writes:
+
+> **A feature flag service the whole company can rely on.**
+>
+> - 400 services, 6,000 server processes, 3,000 active flags across three environments.
+> - Peak traffic is 400,000 requests a second, and a request evaluates about 10 flags.
+> - Evaluating a flag must not add measurable latency or a network call to a request.
+> - A change reaches every server within 10 s, and web and mobile apps within a minute. About 2 million browsers and app sessions are open at peak.
+> - Percentage rollouts keep a user in the same group across services, restarts and rollout increases.
+> - Targeting by user attributes (plan, country, app version) and by named lists of accounts.
+> - Kill switches that turn a feature off in seconds during an incident.
+> - Every production change is recorded; changes to flags marked critical need a second person's approval.
+> - If the flag service is down, products keep working.
+> - Teams want to know which flags are dead so they can delete them.
+
+A finished answer contains: where evaluation happens and why, with arithmetic; how changes propagate and how a server knows it is current; the bucketing scheme; the rules model; the split between control plane and data plane and what happens when each fails; audit and approvals; kill switches; what browsers receive; evaluation analytics; flag cleanup; and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "local-eval", text: "Evaluates flags in process from a local copy of the rules, and shows with arithmetic why a network call per evaluation is not viable" },
+    { id: "propagation", text: "Propagates changes by streaming or polling with version numbers, detects a missed version, and recovers from a full snapshot, within the 10 s target" },
+    { id: "hashing", text: "Buckets users with a deterministic hash of the flag key and user id, so groups are stable across services and SDK languages, grow monotonically as a rollout increases, and differ between flags" },
+    { id: "targeting", text: "Defines targeting as ordered rules (individual targets, segments, attribute conditions, then a default rollout) where the first match wins" },
+    { id: "planes", text: "Separates the control plane from the data plane and says what still works when the control plane is down: last known good rules in memory and on disk, no changes possible" },
+    { id: "safe-defaults", text: "Requires a code default on every evaluation, chosen to be the safe existing behaviour, used when a flag is unknown or the SDK has not initialised within a bounded wait" },
+    { id: "audit-approvals", text: "Records every change as an immutable version with who, when, what changed and why, and requires a second approver for critical flags in production" },
+    { id: "kill-switch", text: "Treats kill switches as a flag type with no targeting, a fast path that is not blocked by approvals, an alert when flipped and a regular test" },
+    { id: "client-side", text: "Evaluates browser and mobile flags on the server for the user and sends only resulting values for flags marked client-visible, never rules, segments or other flag names" },
+    { id: "analytics", text: "Collects evaluation analytics as aggregated counts flushed periodically and deduplicated exposure events for experiments, not one event per evaluation" },
+    { id: "lifecycle", text: "Gives each flag an owner, a type and an expiry, and detects stale flags from evaluation data (fully rolled out, or not evaluated for weeks)" },
+    { id: "measure", text: "Names what to measure: propagation lag per process, rules version skew, SDK initialisation failures, defaults served and stale flag count" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+evaluations:  400,000 requests a second * 10 flags = 4,000,000 a second
+rules size:   3,000 flags * assume 1 KB of rules    = 3 MB per environment
+              plus named account lists, assume 2 MB  = about 5 MB snapshot
+startup:      6,000 processes * 5 MB                 = 30 GB if every process restarts at once
+browsers:     2,000,000 sessions refreshing every 60 s = about 33,000 requests a second
+```
+
+Four million remote calls a second, each adding a network round trip to a request that already does ten of them, is the design that took checkout down. Evaluation must be a function call over rules already in memory, a few microseconds at most. The 30 GB line says snapshots are served from a cache or CDN, not the control plane database.
+
+### Evaluation in process
+
+Each service embeds an SDK that holds the current rules for its environment and evaluates `flag(key, context, default)` locally. The rules model, per flag, in order, first match wins:
+
+1. Individual targets: these account ids get variation B.
+2. Segment rules: members of the named list `beta-accounts` get B.
+3. Attribute rules: `plan = enterprise and country in (DE, FR)` gets B; `app_version` below `5.2` gets A.
+4. Default rollout: 10% B, 90% A, by bucket.
+
+### Bucketing that stays put
+
+```text
+bucket = first 32 bits of SHA-256(flag_key + "." + salt + "." + user_id) mod 10,000
+user gets B if bucket is below rollout_percent * 100
+```
+
+The same user and flag always land in the same bucket, in any service, after any restart, with no stored assignment. Raising the rollout from 10% to 20% moves the threshold from 1,000 to 2,000, so everyone in the first 10% stays in. Including the flag key means each flag's 10% is a different set of users, so the same unlucky people are not in every experiment. The SDKs in every language share one specification with test vectors, because two SDKs that hash differently put a user in two groups. The bug in the brief was a random draw per evaluation cached per process.
+
+### Control plane and data plane
+
+The control plane is the console and API, a Postgres database of flag versions, approvals and audit. It is needed only to change flags. The data plane is everything that serves them: snapshot files, a relay tier and the SDKs. It never reads the control plane database.
+
+### Architecture
+
+<ArchDiagram
+  title="Changes flow out; evaluation never calls back"
+  nodes={[
+    { id: "ui", label: "Flag console", kind: "client", col: 1, row: 1 },
+    { id: "cp", label: "Control plane API", kind: "service", col: 2, row: 1, note: "approvals, audit" },
+    { id: "snap", label: "Snapshot store", kind: "storage", col: 3, row: 1, note: "version N" },
+    { id: "pg", label: "Flag config DB", kind: "database", col: 2, row: 2, note: "immutable versions" },
+    { id: "relay", label: "Relay tier", kind: "service", col: 3, row: 2, note: "SSE stream" },
+    { id: "cflags", label: "Client flag API", kind: "service", col: 4, row: 2 },
+    { id: "browser", label: "Browser or app", kind: "client", col: 5, row: 2 },
+    { id: "app", label: "Service with SDK", kind: "service", col: 3, row: 3, note: "rules in memory" },
+    { id: "stats", label: "Flag analytics", kind: "queue", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "ui", to: "cp", label: "change" },
+    { from: "cp", to: "pg", label: "commit v N" },
+    { from: "cp", to: "snap", label: "publish" },
+    { from: "snap", to: "relay", label: "notify, fetch" },
+    { from: "relay", to: "app", label: "stream deltas" },
+    { from: "relay", to: "cflags", label: "stream" },
+    { from: "cflags", to: "browser", label: "values", both: true },
+    { from: "app", to: "stats", label: "counts", style: "async" },
+  ]}
+  steps={[
+    { title: "A change goes out", text: "An approved change commits version N, publishes a snapshot and a delta, and the relays stream the delta to every SDK, which applies it if it holds version N minus 1.", path: ["ui", "cp", "pg", "cp", "snap", "relay", "app"] },
+    { title: "Browser flags", text: "The app asks the client flag API with the user's context. It evaluates on the server and returns values for client-visible flags only.", path: ["browser", "cflags", "relay"] },
+    { title: "Control plane down", text: "The console is unreachable. Relays keep their last snapshot and SDKs keep evaluating from memory; only changes are impossible.", path: ["relay", "app"] },
+    { title: "Analytics", text: "SDKs flush aggregated evaluation counts every 60 s, never one event per evaluation.", path: ["app", "stats"] },
+  ]}
+  caption="The request path depends only on memory inside the process; the control plane can be down for an hour without an outage."
+/>
+
+### Propagation with versions
+
+Every change creates a new environment version N. The control plane writes the full snapshot for N to object storage behind a CDN, then publishes a delta. Relays hold a server-sent events connection to each of the 6,000 SDKs (a few relays per region) and push the delta within a second or two. An SDK applies a delta only if it holds N minus 1; on a gap, or after a reconnect, it fetches the newest snapshot. Each SDK also polls the snapshot version every 30 s as a fallback, so a broken stream costs at most 30 s. That meets 10 s in the normal case and bounds the bad one.
+
+### When things fail
+
+- **Control plane down:** nothing serving changes. Flags cannot be edited, which is the stated cost.
+- **Relays down:** SDKs keep their rules and fall back to polling the CDN snapshot.
+- **A process starts with no connectivity:** the SDK waits at most 2 s, then loads the last snapshot it wrote to local disk; with no disk copy, every call returns its code default.
+
+Defaults matter: every call site passes one, and it must be the existing, safe behaviour (feature off, old code path). Unknown flags return the default and log a warning. The outage in the brief came from code that treated "no answer" as an error.
+
+### Audit, approvals and kill switches
+
+Versions are immutable rows: who, when, the diff and a required reason. The audit view is a query over them; rollback publishes an old version as a new one. Flags tagged critical require a second approver in production. See [authorization](/learn/security/authorization).
+
+Kill switches are a flag type: boolean, no targeting, on by default and named for what they disable (`payments.use_fallback_provider`). They skip approval, because waiting for a reviewer at 03:00 defeats the point, but flipping one pages the owning team and is in the audit. Each is flipped in staging monthly, because an untested kill switch is a guess. See [safe deploys](/learn/reliability/safe-deploys).
+
+### What browsers receive
+
+A browser holding the rules would expose segment lists, unreleased flag names and targeting logic. So the client flag API evaluates for the signed-in user from its own in-memory rules (fed by the relay) and returns only values for flags marked client-visible: `{"new-checkout": true}`. Mobile apps cache the last values for offline use. At 33,000 requests a second with local evaluation, a few instances suffice.
+
+### Analytics and cleanup
+
+SDKs keep counters per flag and variation and flush every 60 s, which is 100 small messages a second from 6,000 processes. For experiments, an exposure event is sent once per user, flag and hour. Every flag has an owner, a type (release, experiment, kill switch, permission) and, for release flags, an expiry date. A flag serving one variation to everyone for 30 days is "ready to remove"; one not evaluated for 30 days is archived after a warning. A CI check lists code references to archived flags.
+
+### What to measure
+
+Propagation lag from commit to applied, per process; version skew across the fleet; SDK initialisation failures and defaults served; relay connections; kill switch flips; open release flags past expiry per team.
+
+### Where reasonable engineers differ
+
+- **Polling only**, from a CDN every 10 s, is simpler than streaming and nearly as fast.
+- **A managed flag service** replaces all of this with a vendor SDK and a vendor on the change path, not the request path.
+- **Evaluating client flags in the browser** with a filtered rule set suits apps without sensitive targeting.
+
+Related: [delivery and idempotency](/learn/distributed/delivery-and-idempotency) for version-ordered updates, and the [availability lab](/labs/availability) for why a dependency on every request multiplies downtime.
+
+</ModelAnswer>

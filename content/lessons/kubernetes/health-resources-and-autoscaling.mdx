@@ -1,0 +1,396 @@
+export const reviewed = "2026-12";
+
+The order service runs on Kubernetes with no probes and no resource settings. Last month the database failed over, which took about 20 seconds. Someone had since added a liveness probe that checks the database, so every order-service pod failed it, every pod was restarted at once, and a 20-second database blip became several minutes of total outage while JVMs warmed up. The week after, a node ran short of memory and the kernel killed the service mid-request with no warning in its logs.
+
+This lesson fixes both. By the end you will have the order service deployed with startup, liveness and readiness probes wired to Spring Boot Actuator, requests and limits sized for the JVM, a HorizontalPodAutoscaler, a PodDisruptionBudget, and a shutdown sequence that does not drop requests. Written against Kubernetes 1.37 and Spring Boot 4.2 on Java 25. The hands-on part needs a free local cluster (`kind` or `minikube`) and the `orders:1.0.0` image: the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), built with the `actuator` dependency added and packaged as in [Writing good Dockerfiles](/learn/containers/writing-dockerfiles).
+
+## Three probes, three questions
+
+The kubelet on each node runs probes against each container. Each probe asks one question, and a failure has one consequence:
+
+| Probe | Question | On failure | What to check |
+| --- | --- | --- | --- |
+| Startup | Has the process finished starting? | Container killed and restarted once `failureThreshold` is exhausted; liveness and readiness do not run until it passes | Something only startup proves: the context is up and the port answers |
+| Liveness | Is this process stuck beyond repair? | Container killed and restarted | Only the process's own state, never a dependency |
+| Readiness | Should this pod receive traffic right now? | Pod marked not Ready and removed from Service endpoints; nothing restarts | Whether this instance can serve: warmed up, not draining, its own critical local resources fine |
+
+Defaults matter because most people never change them: every probe runs every 10 seconds (`periodSeconds`), times out after 1 second (`timeoutSeconds`) and fails after 3 consecutive failures (`failureThreshold`). A failing liveness probe restarts the container 20 to 30 seconds after the problem starts.
+
+Spring Boot Actuator exposes the two health groups Kubernetes needs: `/actuator/health/liveness` and `/actuator/health/readiness`. In Spring Boot 4.2 they are enabled by default (`management.endpoint.health.probes.enabled`). Liveness reflects the application's `LivenessState`, readiness reflects `ReadinessState`, which goes to `REFUSING_TRAFFIC` during graceful shutdown. By default neither group includes checks for the database or other external systems, and the Spring Boot reference explains why: if a shared dependency fails and liveness depends on it, Kubernetes restarts every instance at once. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) covers the groups from the application side.
+
+The mistakes that cause real outages:
+
+- **Liveness that checks dependencies.** The story at the top of this lesson. A database blip fails every pod's liveness probe within the same 30 seconds, and the restarts make it worse.
+- **No readiness probe, or no startup probe.** Without readiness, a pod receives traffic the moment its container starts, while Spring is still building its context, and clients get connection resets. Without a startup probe, the liveness probe has to be slow enough for the worst cold start, which makes it useless for detecting a hang later.
+- **Timeouts shorter than a pause.** A 1-second timeout fails whenever a garbage-collection pause or a CPU-throttled period lasts longer than a second. Three in a row and a healthy, busy pod is restarted under load, when you need it most.
+
+The probe configuration for the order service is part of the Deployment in the hands-on below:
+
+```yaml
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+```
+
+The startup probe allows up to 120 seconds (2 × 60) for a cold start, then hands over. Liveness tolerates three slow answers of up to 3 seconds each. Readiness reacts within about 10 seconds, faster than liveness, so a struggling pod stops receiving traffic before anyone considers restarting it.
+
+## Requests, limits and what each one does
+
+Requests and limits look like a pair but do different jobs.
+
+**Requests drive scheduling.** The scheduler places a pod only on a node whose unreserved capacity covers the sum of its containers' requests. Actual usage plays no part. A CPU request also becomes a weight: under contention, a container with twice the request gets twice the CPU time.
+
+**A CPU limit throttles.** The kernel gives the container a quota of CPU time per period and makes it wait once the quota is spent, even if the node is idle. Nothing is killed; requests just get slower, and a probe with a short timeout may fail.
+
+**A memory limit kills.** When the container's memory goes over its limit, the kernel's OOM killer stops a process in it. Kubernetes reports the container as `Terminated` with reason `OOMKilled` and exit code 137 (128 plus signal 9), and restarts it. There is no Java exception and often no log line, because the JVM never got a chance to write one.
+
+If you set a limit without a request, Kubernetes copies the limit into the request. Together, the settings put each pod in a **QoS class**, which decides eviction order when a node runs short of memory:
+
+| QoS class | When | Evicted under node pressure |
+| --- | --- | --- |
+| Guaranteed | Every container has CPU and memory requests equal to limits | Last |
+| Burstable | At least one request or limit set, but not Guaranteed | After BestEffort, if over its requests |
+| BestEffort | No requests or limits at all | First |
+
+<Callout kind="rule">
+Always set CPU and memory requests. Set the memory limit equal to the memory request, so the pod never relies on memory the scheduler did not reserve. For latency-sensitive services, many teams leave the CPU limit off: throttling an idle node buys nothing, and the request already protects neighbours under contention. Keep CPU limits where you need hard isolation, such as multi-tenant clusters, and accept the throttling.
+</Callout>
+
+**Sizing the JVM.** The JVM reads its container's memory limit and, by default, sizes the maximum heap at 25% of it. In a container with a 512 MiB limit that is a 128 MiB heap, wasting most of the limit. The rest of the limit is not free either: metaspace, the code cache, thread stacks and direct buffers live outside the heap. Run locally against the order service in Docker with `MaxRAMPercentage=75`, a 512 MiB limit gives a 384 MiB heap and the idle process used about 160 MiB; with a 128 MiB limit the kernel killed it during startup with exit code 137, before the heap was anywhere near full. So set `-XX:MaxRAMPercentage` around 75 and leave the remaining quarter for non-heap memory, then check real usage under load. One more interaction: with no CPU limit the JVM sees every core on the node and sizes its thread pools and garbage collector for them; set `-XX:ActiveProcessorCount` if that is wrong for you.
+
+## Scaling on load with the HorizontalPodAutoscaler
+
+The HPA controller runs every 15 seconds. For each metric it computes, from the Kubernetes documentation:
+
+```text
+desiredReplicas = ceil( currentReplicas × currentMetricValue / desiredMetricValue )
+```
+
+For CPU utilisation, `currentMetricValue` is the average across pods of usage as a percentage of the **request**. A pod without a CPU request has no utilisation, and the HPA takes no action for that metric. This is the second reason requests are mandatory.
+
+A worked example, illustrative arithmetic: 4 pods, each requesting `500m`, averaging `600m` of use. Utilisation is 120% against a target of 70%. Desired replicas are `ceil(4 × 120 / 70) = ceil(6.86) = 7`, capped by `maxReplicas`. Later, use falls to an average of `200m` on 6 pods: 40%, so `ceil(6 × 40 / 70) = 4`. The controller skips any change when the ratio is within the tolerance of 1.0, 10% by default: at 75% against 70, the ratio is 1.07 and nothing happens. Pods that are not yet Ready and pods with missing metrics are treated conservatively, so a scale-up is not inflated by pods still warming up.
+
+The HPA for the order service, in `hpa.yaml`:
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orders
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orders
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+```
+
+`behavior` controls the rate. By default, scale-up has no stabilisation window and may add the larger of 100% or 4 pods every 15 seconds; scale-down uses a 300-second window, acting on the highest recommendation of the last five minutes so a brief dip does not remove capacity. The policy above also limits scale-down to one pod a minute. Each direction also accepts a `tolerance` field, stable since Kubernetes 1.37, when 10% is wrong for a metric.
+
+CPU is a lagging signal for a JVM service, and for queue consumers it is the wrong one. `autoscaling/v2` also accepts `Pods` and `Object` metrics from the custom metrics API (requests per second from Prometheus through an adapter) and `External` metrics such as a queue's depth. **KEDA**, a CNCF project, packages this: you declare a `ScaledObject` naming a trigger (a Kafka topic's lag, a queue's length, a cron schedule) and KEDA creates and feeds the HPA for you, including scaling to zero when idle. [Autoscaling and serverless](/learn/scaling/autoscaling-and-serverless) discusses choosing a signal that leads load.
+
+**Vertical scaling** has two pieces with different status. In-place pod resize, changing a running container's CPU and memory through the pod's `resize` subresource, is stable since Kubernetes 1.35. The **VerticalPodAutoscaler** is not part of Kubernetes itself: it is a separately installed add-on (`autoscaling.k8s.io/v1`) that recommends requests from observed usage and, depending on `updateMode`, only records them (`Off`), applies them at pod creation (`Initial`), evicts pods to apply them (`Recreate`), or resizes in place with eviction as a fallback (`InPlaceOrRecreate`). Running it in `Off` mode is a cheap way to learn what your requests should be. Avoid letting the VPA and an HPA act on the same CPU or memory signal, because each undoes the other's change.
+
+**Node autoscaling** (Cluster Autoscaler or Karpenter) adds nodes when pods are `Pending` for lack of room and removes underused ones. Both work from requests, not real usage, so wrong requests mean wrong node counts. [Running production clusters](/learn/kubernetes/running-production-clusters) covers it.
+
+## Surviving maintenance and zone loss
+
+A node drain evicts pods through the eviction API, which honours **PodDisruptionBudgets**. In `pdb.yaml`:
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: orders
+  unhealthyPodEvictionPolicy: AlwaysAllow
+```
+
+A drain now evicts at most one order-service pod at a time and waits for its replacement to be Ready. `AlwaysAllow` lets a drain evict pods that are already unhealthy, so a crash-looping pod cannot block node maintenance. A PDB does nothing against a node crash, and `maxUnavailable: 0` blocks drains forever.
+
+Spreading pods across zones limits what a zone outage takes. Add this under `spec.template.spec` in the Deployment:
+
+```yaml
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: orders
+          matchLabelKeys:
+            - pod-template-hash
+```
+
+`maxSkew: 1` keeps zone counts within one of each other. `ScheduleAnyway` prefers balance but still schedules if a zone is full, which is usually right for a stateless service. `matchLabelKeys` with `pod-template-hash` makes the spread apply per ReplicaSet, so a rollout's new pods are balanced among themselves.
+
+## Shutting down without dropping requests
+
+When a pod is deleted, two things start at the same moment and nothing orders them: the kubelet begins stopping the container, and the control plane removes the pod from the Service's EndpointSlices, after which every node's proxy updates its rules. If the application stops accepting connections before the proxies have caught up, requests in flight to it fail.
+
+<SequenceDiagram
+  title="Deleting an order-service pod"
+  actors={["API server", "Kubelet", "orders container", "EndpointSlices", "kube-proxy"]}
+  messages={[
+    { from: "API server", to: "Kubelet", label: "pod marked Terminating, grace 45 s" },
+    { from: "API server", to: "EndpointSlices", label: "endpoint ready: false" },
+    { from: "Kubelet", to: "orders container", label: "run preStop: sleep 10 s" },
+    { from: "EndpointSlices", to: "kube-proxy", label: "remove pod from rules", kind: "async" },
+    { note: "During the sleep, the app still serves requests that arrive before the proxies update." },
+    { from: "Kubelet", to: "orders container", label: "SIGTERM" },
+    { from: "orders container", to: "orders container", label: "graceful shutdown, finish requests" },
+    { from: "orders container", to: "Kubelet", label: "exits", kind: "reply" },
+    { note: "If still running when 45 s are up (preStop included), the kubelet sends SIGKILL." },
+  ]}
+  caption="The preStop sleep is there to lose the race on purpose: stop accepting traffic only after the rest of the cluster has stopped sending it."
+/>
+
+The order service's half of this is already there: Spring Boot's graceful shutdown is on by default, so on SIGTERM Tomcat stops accepting new requests and waits up to `spring.lifecycle.timeout-per-shutdown-phase` (30 seconds by default) for active ones. Kubernetes' half is a `preStop` hook; the `sleep` action, stable since 1.34, needs no shell in the image. The grace period covers preStop and shutdown together, so `terminationGracePeriodSeconds` must exceed the sleep plus the application's shutdown timeout. With 10 plus 30, that is the 45 used here.
+
+## Hands-on
+
+Start a `kind` cluster, load the image and install metrics-server (needed by the HPA; the patch lets it talk to kind's kubelets, whose certificates it cannot verify):
+
+```bash
+kind create cluster --name health-lab
+kind load docker-image orders:1.0.0 --name health-lab
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+On minikube, use `minikube addons enable metrics-server` instead. Nothing here was run on a live cluster while writing: manifests and commands are checked against the Kubernetes 1.37 documentation and API schema, and the Spring Boot behaviour (probe groups, the disk-space readiness check, the 128 MiB OOM kill) was run against the order service in Docker.
+
+1. Create `deployment.yaml`. The first block holds the container, its JVM setting and resources. The three `MANAGEMENT_` variables add Spring Boot's disk-space check, pointed at a 16 MiB scratch volume, to the readiness group, which gives you something to break from outside:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=75"
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: "readinessState,diskSpace"
+            - name: MANAGEMENT_HEALTH_DISKSPACE_PATH
+              value: /drain
+            - name: MANAGEMENT_HEALTH_DISKSPACE_THRESHOLD
+              value: 8MB
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+```
+
+Then paste the probe block from the first section, and finish the container and pod with:
+
+```yaml
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          volumeMounts:
+            - name: drain
+              mountPath: /drain
+      volumes:
+        - name: drain
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+```
+
+2. Create `service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  selector:
+    app: orders
+  ports:
+    - port: 80
+      targetPort: http
+```
+
+3. Apply both and wait for the rollout. `kubectl get pods -l app=orders` should show both pods `1/1` Running:
+
+```bash
+kubectl apply -f deployment.yaml -f service.yaml
+kubectl rollout status deployment/orders
+```
+
+4. Break readiness on one pod by filling its scratch volume past the threshold, then watch it leave the Service:
+
+```bash
+POD=$(kubectl get pods -l app=orders -o jsonpath='{.items[0].metadata.name}')
+kubectl exec "$POD" -- sh -c 'head -c 12m /dev/zero > /drain/fill'
+kubectl get pods -l app=orders --watch
+```
+
+Within about 10 seconds that pod shows `0/1` with no restart. `kubectl get endpointslices -l kubernetes.io/service-name=orders -o yaml` lists its address with `ready: false`; traffic now goes to the other pod. Liveness is unaffected, so nothing restarts. Remove the file with `kubectl exec "$POD" -- rm /drain/fill` and it returns to `1/1`.
+
+5. Set a memory limit the JVM cannot live in, and watch the kill:
+
+```bash
+kubectl set resources deployment orders --requests=memory=128Mi --limits=memory=128Mi
+kubectl get pods -l app=orders --watch
+```
+
+The new pod cycles through `OOMKilled` and `CrashLoopBackOff` while the old pods keep serving, because the rollout waits for readiness. Confirm with `kubectl get pod <new-pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason} {.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'`, which prints `OOMKilled 137`. Restore the limit with `kubectl rollout undo deployment/orders`.
+
+6. Apply `hpa.yaml` and `pdb.yaml`, then generate load from a second terminal and watch:
+
+```bash
+kubectl apply -f hpa.yaml -f pdb.yaml
+kubectl run load --image=busybox:1.37 --restart=Never -- /bin/sh -c "while true; do wget -q -O /dev/null http://orders/orders; done"
+kubectl get hpa orders --watch
+```
+
+The `TARGETS` column shows current CPU utilisation against 70%, and `REPLICAS` rises once the average passes it. If it stays below, start a second load pod with another name. Delete the load pods and watch replicas fall, one per minute, after the five-minute window. Finish with `kind delete cluster --name health-lab`.
+
+## Common mistakes
+
+**Database in the liveness group.** Symptom: during a database failover every pod restarts together, and `kubectl get pods` shows identical restart counts across the Deployment. Fix: liveness checks only the process; put shared dependencies in readiness only after deciding you want the whole service taken out of rotation.
+
+**A 1-second probe timeout on a JVM.** Symptom: events show `Liveness probe failed: ... context deadline exceeded (Client.Timeout exceeded while awaiting headers)` under load, followed by restarts. Fix: a timeout of several seconds, a higher `failureThreshold`, and no CPU limit that throttles the probe.
+
+**`OOMKilled` with no Java error.** Symptom: restart count climbs, `lastState.terminated.reason` is `OOMKilled`, exit code 137, and the application log just stops. Fix: raise the limit, or lower `MaxRAMPercentage` so heap plus non-heap fits.
+
+**An HPA on pods without CPU requests.** Symptom: `kubectl describe hpa` shows `FailedGetResourceMetric` with a message that the pods are missing a CPU request, and the HPA never scales. Fix: set requests.
+
+**`replicas` in the Deployment and an HPA.** Symptom: every `kubectl apply` of the manifest resets the replica count, and the HPA has to scale back up. Fix: once an HPA manages the Deployment, remove `spec.replicas` from the manifest, as the Kubernetes documentation recommends.
+
+**Grace period shorter than the shutdown.** Symptom: logs end at `Commencing graceful shutdown` with no `Graceful shutdown complete`, and clients see resets on every deploy. Fix: `terminationGracePeriodSeconds` greater than preStop sleep plus `timeout-per-shutdown-phase`.
+
+## Checklist
+
+- [ ] Every container has a startup, liveness and readiness probe, and liveness checks nothing outside the process.
+- [ ] Probe timeouts are longer than the worst observed GC pause, and readiness fails faster than liveness.
+- [ ] Every container has CPU and memory requests; the memory limit equals the memory request.
+- [ ] The JVM's `MaxRAMPercentage` leaves room for non-heap memory, verified against real usage under load.
+- [ ] The HPA targets a metric that leads load, has sensible `minReplicas`, and the manifest omits `spec.replicas`.
+- [ ] A PodDisruptionBudget allows drains to proceed and keeps enough replicas serving.
+- [ ] Pods are spread across zones with topology spread constraints.
+- [ ] `terminationGracePeriodSeconds` covers the preStop sleep plus the application's shutdown timeout.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The order service's readiness group includes the database. The database fails over for 20 seconds. With this lesson's probe settings, what happens?",
+      options: [
+        "All pods restart, because readiness failures restart containers",
+        "All pods leave the Service endpoints for about 20 seconds, then return without restarting",
+        "Nothing, because probes ignore dependencies",
+        "Only one pod leaves the Service, thanks to the PodDisruptionBudget",
+      ],
+      answer: 1,
+      why: "A readiness failure removes a pod from endpoints and never restarts it. With a shared dependency in readiness, every pod leaves at once, which may be the behaviour you want or not. PDBs only govern voluntary evictions, not readiness.",
+    },
+    {
+      q: "A pod's container shows restart count 4, last state Terminated, reason OOMKilled, exit code 137. The JVM heap was configured at 75% of the limit. What is the most likely explanation?",
+      options: [
+        "A Java OutOfMemoryError in the heap",
+        "The CPU limit was exceeded",
+        "Heap plus non-heap memory (metaspace, code cache, threads) exceeded the container's memory limit and the kernel killed the process",
+        "The liveness probe failed",
+      ],
+      answer: 2,
+      why: "OOMKilled with 137 is the kernel's OOM killer acting on the cgroup limit. A heap OutOfMemoryError would be a Java exception in the log, a CPU limit only throttles, and a liveness failure shows as a probe event, not OOMKilled.",
+    },
+    {
+      q: "An HPA targets 70% CPU. Five pods request 400m each and average 420m of use. How many replicas does the HPA ask for?",
+      options: ["5", "6", "7", "8"],
+      answer: 3,
+      why: "Utilisation is 420 / 400 = 105%. ceil(5 × 105 / 70) = ceil(7.5) = 8. The ratio 1.5 is far outside the 10% tolerance, so the HPA acts.",
+    },
+    {
+      q: "Clients see a burst of connection errors on every rollout, even though the application logs a clean graceful shutdown. What is missing?",
+      options: [
+        "A preStop sleep, so the pod keeps serving until proxies stop sending it traffic",
+        "A longer readiness probe timeout",
+        "A PodDisruptionBudget",
+        "A CPU limit",
+      ],
+      answer: 0,
+      why: "Endpoint removal and SIGTERM happen concurrently. Without a delay, the app stops accepting connections while some proxies still route to it. A PDB governs evictions, not the termination race.",
+    },
+    {
+      q: "A team adds a CPU limit equal to a 250m request on a JVM service. Under moderate load p99 latency doubles and liveness probes start timing out, though node CPU is at 30%. Why?",
+      options: [
+        "The node is overcommitted",
+        "The memory limit is too low",
+        "The QoS class changed to BestEffort",
+        "The container is throttled at its CPU quota regardless of idle node capacity, slowing requests and probe answers",
+      ],
+      answer: 3,
+      why: "A CPU limit is a hard quota enforced per period, whether or not the node is busy. Setting requests and limits makes the pod more guaranteed, not BestEffort, and memory limits do not throttle.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Liveness, Readiness, and Startup Probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/), Kubernetes documentation. What each probe does and the configuration fields with their defaults.
+- [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/), Kubernetes documentation. How requests schedule and how CPU and memory limits are enforced.
+- [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/), Kubernetes documentation. The algorithm, readiness handling, scaling behaviour and tolerance.
+- [Kubernetes probes in Spring Boot](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes), Spring Boot reference. The liveness and readiness groups and the advice on external checks.
+- [Deploying to Kubernetes](https://docs.spring.io/spring-boot/how-to/deployment/cloud.html#howto.deployment.cloud.kubernetes), Spring Boot how-to. The preStop sleep and the grace period.

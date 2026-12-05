@@ -1,0 +1,250 @@
+export const reviewed = "2026-12";
+
+A company runs a few thousand services across several Kubernetes clusters, and every one of them exports metrics: request rates, latency histograms, queue depths, garbage collection pauses. This case study designs the shared platform that ingests those metrics, stores them for two years, answers dashboard queries, and evaluates the alert rules that page people.
+
+The one thing that makes it hard is that the cost of the system is set by the number of distinct time series, not by the number of services or requests, and any engineer can multiply that number by a thousand with one line of code. The second hard thing is that the platform's most important job, alerting, must keep working on the day everything else is on fire, including the platform's own dashboards.
+
+## Requirements
+
+**Functional**
+
+- Ingest metrics in the Prometheus data model from every cluster: scraped from services, and pushed from short-lived jobs.
+- Store raw samples for 15 days and downsampled data for two years.
+- Answer PromQL queries for dashboards and ad hoc investigation.
+- Evaluate recording and alerting rules on a schedule and send alerts to the alert router.
+- Isolate teams (tenants): one team's cardinality explosion or heavy query must not hurt another's.
+
+**Quality targets**
+
+| Target | Value |
+| --- | --- |
+| Ingestion | 50 million active series, 3.3 million samples a second, with headroom to double |
+| Freshness | A sample is queryable within 30 s of being scraped |
+| Dashboard query | p99 under 2 s for a 6-hour range; under 10 s for 30 days |
+| Alert evaluation | Every rule evaluated on its interval; p99 lag under 30 s, even during a query overload |
+| Availability | Ingestion and alerting 99.95%; dashboards 99.9% |
+| Sample durability | Tolerate the loss of one ingester or one zone with no data loss |
+
+**Non-goals.** Logs and traces (their own pipelines; see [observability](/learn/reliability/observability)), per-request or per-user analytics (an event store's job), and exact billing data. Metrics here are allowed to lose a few samples; Facebook's Gorilla paper makes the same judgement, describing its users as caring about aggregate analysis rather than individual data points.
+
+## Estimates
+
+Assumptions: 50 million active series at a 15-second scrape interval; 1.5 bytes per stored sample after compression (the Prometheus documentation says about 1 to 2 bytes per sample on average); 4 KB of ingester memory per active series for labels, index and open chunks; replication factor 3; 20,000 alert and recording rules at a 30-second interval; 2,000 open dashboards of 20 panels refreshing every 30 seconds.
+
+```text
+samples:     50 M series / 15 s               = 3.3 M samples per s
+stored:      3.3 M x 1.5 B                    = 5 MB per s = 430 GB per day
+raw, 15 d:   430 GB x 15                      = 6.5 TB (x 3 replicas in ingesters only
+                                                 for the newest hours; object storage
+                                                 keeps one deduplicated copy)
+memory:      50 M x 4 KB x 3 replicas         = 600 GB across the ingester fleet
+             at 64 GB usable per ingester      = about 10 ingesters, 20 with headroom
+
+rules:       20,000 / 30 s                    = about 670 rule evaluations per s
+dashboards:  2,000 x 20 panels / 30 s         = about 1,300 queries per s
+
+downsampled: 5-minute resolution keeps ~5 aggregates per 20 raw samples (300 s / 15 s)
+             = about 4x fewer bytes; 1-hour keeps ~5 per 240 = about 48x fewer
+             2 years at 1 h: 430 GB / 48 x 730 days = about 6.5 TB
+```
+
+| Quantity | Value | What it decides |
+| --- | --- | --- |
+| Active series | 50 million | Ingester memory and the index, the real limit |
+| Samples per second | 3.3 million | Distributor and WAL throughput |
+| Compressed storage | 430 GB per day raw | Object storage, cheap; not the problem |
+| Ingester memory | about 600 GB with replication | Fleet size; grows with series, not samples |
+| Rule evaluations | about 670 per s | A dedicated evaluation path |
+| Dashboard queries | about 1,300 per s, bursty | Query limits and caching |
+
+Storage is not what drives this design: two years of everything fits in tens of terabytes of object storage. Active series drive it, because every series costs memory in the ingesters and an entry in every index, whether it receives one sample or a million.
+
+### Cardinality, with the arithmetic
+
+The Prometheus data model identifies a series by its metric name plus its labels; samples are a timestamp and a value. The Prometheus documentation warns that every unique combination of label values is a new series, and says not to use labels for unbounded values such as user ids. Here is why:
+
+```text
+http_request_duration_seconds, a histogram with 12 buckets
+  = 12 bucket series + _sum + _count = 14 series per label combination
+
+labels: service (200) x pod (50) x route (10) x method (3) x status (5)
+  = 1,500,000 combinations x 14 = 21 million series
+
+add customer_id with 10,000 values:
+  21 M x 10,000 = 210 billion series. The platform is down.
+```
+
+The first line is a reasonable metric and already 40% of the platform's budget. Pod is the label that hurts quietly: every deployment replaces the pods, so their series stop and new ones start. That churn means the index holds more series over a two-hour block than are active at any instant. The defence is limits, enforced at ingestion per tenant, which the deep dives cover.
+
+## Interface
+
+| Path | Protocol | Notes |
+| --- | --- | --- |
+| Scrape | `GET /metrics` on each target, Prometheus exposition format | The cluster agent pulls on an interval |
+| Remote write | `POST /api/v1/push`, protobuf, snappy-compressed, header `X-Scope-OrgID: team-payments` | Agents batch and retry; idempotent for identical samples |
+| Query | `GET /api/v1/query`, `/api/v1/query_range` (PromQL) | Range, step and tenant; limits enforced before execution |
+| Rules | Rule groups per tenant, stored as versioned YAML | Changed through a reviewed repository, not by hand |
+| Alerts | Rule evaluator posts to the alert router | Deduplication, grouping and silences live there |
+
+## Data model
+
+| Data | Where | Key | Why |
+| --- | --- | --- | --- |
+| Incoming samples | Ingester WAL on local SSD | Per ingester, in segments | Crash recovery for the in-memory head |
+| Recent data (about 2 to 3 hours) | Ingester memory: head block of open chunks | Series id, from a hash of labels | Fast writes and fast queries of the last hours |
+| Completed blocks | Object storage | `tenant/block-ulid/` with chunks, index, metadata | Immutable, cheap, shared by every reader |
+| Downsampled blocks | Object storage | Same layout, 5-minute and 1-hour resolution | Long ranges read fewer samples |
+| Series to ingester | Hash ring | Hash of tenant plus labels | Even spread; replication to three ingesters in three zones |
+
+Series are sharded by a hash of their labels so that write load spreads evenly and no single metric overloads one ingester ([partitioning and sharding](/learn/data/partitioning-and-sharding)). The cost is that a query for one metric touches every ingester, which the query path has to manage.
+
+## Architecture
+
+<ArchDiagram
+  title="Metrics write, query and alert paths"
+  nodes={[
+    { id: "services", label: "Services", kind: "client", col: 1, row: 2 },
+    { id: "agents", label: "Cluster agents", kind: "worker", col: 2, row: 2, note: "scrape every 15 s" },
+    { id: "distrib", label: "Distributors", kind: "gateway", col: 3, row: 2, note: "tenant limits" },
+    { id: "alerts", label: "Alert router", kind: "service", col: 5, row: 2 },
+    { id: "ingesters", label: "Ingesters", kind: "database", col: 4, row: 3, note: "WAL, head, RF 3" },
+    { id: "ruler", label: "Rule evaluators", kind: "worker", col: 5, row: 3 },
+    { id: "dash", label: "Dashboards", kind: "client", col: 1, row: 4 },
+    { id: "frontend", label: "Query frontend", kind: "gateway", col: 2, row: 4, note: "split, cache, limit" },
+    { id: "queriers", label: "Queriers", kind: "service", col: 3, row: 4 },
+    { id: "store", label: "Object storage", kind: "storage", col: 4, row: 4, note: "2 h blocks" },
+    { id: "compactor", label: "Compactor", kind: "worker", col: 4, row: 5, note: "merge, downsample" },
+  ]}
+  edges={[
+    { from: "services", to: "agents", label: "scrape" },
+    { from: "agents", to: "distrib", label: "push" },
+    { from: "distrib", to: "ingesters", label: "by series hash" },
+    { from: "ingesters", to: "store", label: "upload" },
+    { from: "store", to: "compactor", label: "rewrite", both: true },
+    { from: "dash", to: "frontend", label: "PromQL", both: true },
+    { from: "frontend", to: "queriers", label: "shards", both: true },
+    { from: "queriers", to: "ingesters", label: "recent", via: "v", both: true },
+    { from: "queriers", to: "store", label: "older", both: true },
+    { from: "ruler", to: "ingesters", label: "eval", both: true },
+    { from: "ruler", to: "store", label: "eval", via: "v", both: true },
+    { from: "ruler", to: "alerts", label: "firing" },
+  ]}
+  steps={[
+    { title: "Write a sample", text: "The agent scrapes, batches and pushes. A distributor checks the tenant's limits, hashes each series and writes it to three ingesters, which append to their WAL and in-memory head; every two hours a block is cut and uploaded.", path: ["services", "agents", "distrib", "ingesters", "store"] },
+    { title: "Dashboard query", text: "The frontend splits a 7-day query into per-day pieces, serves cached days, and sends the rest to queriers, which read recent hours from ingesters and older blocks from object storage.", path: ["dash", "frontend", "queriers", "ingesters", "queriers", "store"] },
+    { title: "Alert evaluation", text: "Rule evaluators run on their own schedule with their own query engine, reading ingesters directly, so a dashboard overload in the query path cannot delay a page.", path: ["ruler", "ingesters", "ruler", "alerts"] },
+    { title: "Ingester dies", text: "Each series has two other replicas, so writes and queries continue at quorum. The replacement replays its WAL or starts empty while the survivors upload the blocks.", path: ["agents", "distrib", "ingesters", "store"] },
+  ]}
+  caption="Writes, dashboard queries and alert evaluation share storage but not compute, so the expensive one cannot starve the important one."
+/>
+
+Agents in each cluster scrape local targets and push to the central platform with remote write; this is the design Grafana Mimir's documentation describes, with distributors accepting remote-write requests that carry a tenant id, a separate TSDB per tenant, and two-hour blocks in object storage. Distributors are stateless. Ingesters are the only stateful hot component. Everything older than a few hours lives in object storage as immutable blocks, which queriers, rule evaluators and the compactor all read.
+
+## Deep dives
+
+### Pull or push
+
+| | Pull (scrape) | Push |
+| --- | --- | --- |
+| Who controls the rate | The scraper; a misbehaving service cannot flood it | The sender; needs server-side limits |
+| Detecting a dead target | Free: a failed scrape sets `up` to 0 | Absence of data, which is harder to alert on reliably |
+| Short-lived jobs | Can finish between scrapes | Natural |
+| Across networks and firewalls | Scraper must reach every target | Only outbound connections from the sender |
+| Service discovery | Scraper must know the targets | Targets only know the endpoint |
+
+We use both, at different layers. Inside a cluster the agent pulls, because it knows the targets from the Kubernetes API, sees dead targets for free and bounds the load. Between clusters and the platform the agent pushes, because the platform should not need network access into every cluster and because a batched remote-write stream is efficient. Batch jobs push to the agent, which forwards them. The platform therefore sees only push traffic, from a few hundred agents, which is what makes per-tenant limits enforceable at the distributors.
+
+### The write path: WAL, head block, compressed blocks
+
+The ingester design follows the Prometheus TSDB, as its documentation describes. Incoming samples are written to a write-ahead log in 128 MB segments, then added to the **head block** in memory. Samples are grouped into two-hour blocks; the head is the current one and is not fully persisted, which is what the WAL is for. Ganesh Vernekar's description of the head block adds the mechanics: each series has an open chunk that is cut when it reaches 120 samples or spans the chunk range, full chunks are flushed to disk and memory-mapped, and when the head holds about three hours, the oldest two are compacted into a persistent block. Completed blocks are uploaded to object storage, and the WAL before them is truncated.
+
+After a crash, an ingester replays its WAL to rebuild the head. Replay time grows with series and WAL size, minutes for a large ingester, which is one reason we replicate each series to three ingesters in three zones instead of relying on replay for availability. A write succeeds when two of three ingesters accept it, and a query merges and deduplicates the replicas ([storage engines](/learn/data/storage-engines) covers the log, memtable and immutable-file pattern this is an instance of).
+
+### Compressing timestamps and values
+
+The compression scheme comes from Facebook's Gorilla paper (Pelkonen and colleagues, VLDB 2015), and Prometheus's chunk format is based on it. Two observations make it work: samples arrive at nearly fixed intervals, and consecutive values are usually equal or close.
+
+**Timestamps** are stored as a delta of deltas. The paper's example: deltas of 60, 60, 59 and 61 seconds give deltas-of-deltas of 0, -1 and 2. A zero is stored as a single `0` bit; a value in [-63, 64] as `10` plus 7 bits; a value in [-255, 256] as `110` plus 9 bits; larger ranges take more. The paper reports about 96% of timestamps compressing to a single bit.
+
+**Values** are XORed with the previous value. Equal values give zero, stored as one bit; close values share sign, exponent and leading mantissa bits, so the XOR has long runs of leading and trailing zeros and only the meaningful middle bits are stored. The paper reports about 51% of values compressing to a single bit and an average of 1.37 bytes per data point for two-hour blocks, against 16 bytes for a raw timestamp and double, a 12-times reduction.
+
+```text
+raw:        8 B timestamp + 8 B float64          = 16 B per sample
+Gorilla:    about 1.37 B per sample               = about 12x smaller
+our budget: 3.3 M samples/s x 1.5 B               = 5 MB/s, not 53 MB/s
+```
+
+The cost is that a chunk must be decoded from its start to read any sample in it. That is why chunks stay small (about 120 samples) and why queries over long ranges should read downsampled blocks instead.
+
+### Downsampling and retention tiers
+
+A dashboard showing 90 days at 1,000 pixels wide needs about one point per 2 hours; reading 15-second samples for it decodes 480 times more data than it draws. The compactor therefore merges small blocks into larger ones (the Prometheus documentation caps compacted blocks at 10% of the retention period or 31 days) and writes downsampled copies at 5-minute and 1-hour resolution. Each downsampled point keeps count, sum, min, max and the counter's last value, so `rate`, averages and extremes remain correct; percentiles from histograms keep working because buckets are counters.
+
+| Tier | Resolution | Retention | Used for |
+| --- | --- | --- | --- |
+| Raw | 15 s | 15 days | Incidents, alerting, recent dashboards |
+| 5-minute | 5 min | 90 days | Weekly and monthly dashboards |
+| 1-hour | 1 h | 2 years | Capacity planning, year-on-year trends |
+
+The query frontend picks the tier from the step: a query with a step of an hour or more reads 1-hour blocks. The trade is explicit: you cannot zoom into a spike from four months ago at 15-second resolution.
+
+### The query path and the limits that protect it
+
+Because series are spread by hash, `sum(rate(http_requests_total[5m]))` for one service touches every ingester and every block in the range. The tail of that fan-out sets the query's latency ([tail latency and fan-out](/learn/scaling/tail-latency)). The frontend reduces the damage three ways: it splits a long range into day-sized pieces that run in parallel and caches each completed day (the past does not change), it shards a query by series hash across queriers, and it queues per tenant so that one team's burst waits in its own line.
+
+Then it refuses the queries that would hurt everyone. Each tenant has limits on series touched per query, samples loaded, chunk bytes fetched, query range and concurrent queries. A query that exceeds one fails fast with a message naming the limit, which is better than a querier running out of memory with forty other queries on it. This is load shedding with a reason attached ([rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure)).
+
+### Alerting must survive when dashboards do not
+
+During an incident everyone opens dashboards at once, with wide ranges and fresh caches. That is exactly when alert rules must keep firing on time. Rule evaluation is a scheduled query workload, about 670 evaluations a second, and we give it its own path: rule evaluators run their own query engine and read ingesters and object storage directly instead of going through the query frontend and queriers. A dashboard stampede can saturate the queriers; it cannot delay a page.
+
+Evaluators shard rule groups by hash across instances and run each group sequentially on its interval, because a recording rule's output may feed the next rule. Missed evaluations are counted and alerted on, from a separate, minimal monitoring setup (a small independent Prometheus scraping the platform itself), because a metrics platform cannot be trusted to report its own death. Alerts go to an alert router that deduplicates across evaluator replicas and handles grouping and silences.
+
+<Callout kind="rule">
+Treat dashboards as best effort and alerts as tier one. Separate their compute, give alerting the higher availability target, and watch the watcher from outside the system.
+</Callout>
+
+### Multi-tenancy and per-tenant limits
+
+Each team is a tenant with its own TSDB, so blocks, indexes and limits are per tenant ([multi-tenant isolation](/learn/security/multi-tenancy)). Distributors enforce, per tenant: active series, samples per second, labels per series, label value length, and series per metric. When a team's deploy adds `customer_id` to a histogram, the distributor rejects the new series beyond the limit with a clear error and a metric showing what was dropped, and the rest of the company is unaffected. Limits start from each team's measured usage plus headroom and are raised through a review, which is also where someone asks whether that label is needed.
+
+## Failure modes
+
+**Cardinality explosion.** A new label multiplies a tenant's series. Without limits, ingester memory fills and every tenant loses data. With them, only the new series from that tenant are dropped, and the team is alerted with the offending metric name.
+
+**Ingester loss.** One of three replicas is gone; writes and reads continue at quorum. Losing a whole zone loses one replica of everything, which is the case the three-zone placement exists for. Two ingesters in different zones at once loses the unflushed hours of the series they shared.
+
+**Query of death.** A 30-day query over millions of series. Limits reject it before execution; without them it takes down a querier and every query on it.
+
+**Object storage slow or unavailable.** Queries older than a few hours fail or slow down; ingesters keep blocks locally until upload succeeds, so no data is lost, and alerting on recent data continues from the ingesters.
+
+**Agent backlog.** The network to the platform fails. Agents buffer in their own WAL and retry; data arrives late, and alerts that depend on it may fire on absent data, so rules for critical services use `absent()` deliberately and route to the owning team.
+
+**Rule evaluation lag.** Too many rules for the evaluators. Missed-evaluation alerts from the external watcher fire, and evaluators scale out by rule-group hash.
+
+## Growing the system
+
+**At 10 times** (500 million series), ingesters grow to hundreds and the index per block becomes large. In order: enforce limits strictly before adding hardware; shard the store gateways that serve block indexes; add query sharding by series to more queries; and move cardinality reporting into every team's dashboards so the people adding labels see the cost.
+
+**At 100 times**, a single platform becomes a blast radius. Split into cells by tenant group, each a complete stack with its own ingesters and buckets, and federate queries that span cells. Consider moving ingestion behind a durable log (Mimir's documentation describes an ingest-storage architecture using Kafka between writes and reads) so that ingesters can be replaced without replaying WALs. Downsampling becomes most of what long-term queries read, so tune tiers per tenant.
+
+## What to monitor
+
+- **Active series per tenant** against its limit, and rejected samples by reason.
+- **Ingestion lag**: scrape time to queryable, p99.
+- **Ingester memory, WAL replay time and head series churn.**
+- **Block upload backlog** and compactor lag.
+- **Query latency** p50 and p99 by tenant and range bucket, and queries rejected by limit.
+- **Rule evaluation lag and missed evaluations**, watched from the external Prometheus.
+- **Alert delivery**: time from rule firing to the alert router accepting it.
+
+Set the alerting path's SLO tighter than the dashboards', as in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets).
+
+## Further reading
+
+- [Storage](https://prometheus.io/docs/prometheus/latest/storage/), Prometheus documentation. Two-hour blocks, the head, the WAL, compaction limits and the disk sizing formula.
+- [Data model](https://prometheus.io/docs/concepts/data_model/), Prometheus documentation. Series as a metric name plus labels; samples as a value and a millisecond timestamp.
+- [Metric and label naming](https://prometheus.io/docs/practices/naming/), Prometheus documentation. Why unbounded label values are forbidden.
+- [Gorilla: A fast, scalable, in-memory time series database](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf) (Pelkonen et al., VLDB 2015). Delta-of-delta timestamps, XOR values and 1.37 bytes per point.
+- [Prometheus TSDB: the head block](https://ganeshvernekar.com/blog/prometheus-tsdb-the-head-block/) (Ganesh Vernekar, 2020). Chunks, memory mapping and when the head becomes a block.
+- [About the Grafana Mimir architecture](https://grafana.com/docs/mimir/latest/get-started/about-grafana-mimir-architecture/), Grafana documentation. Remote write with tenant ids, per-tenant TSDBs and blocks in object storage.

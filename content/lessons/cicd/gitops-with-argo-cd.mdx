@@ -1,0 +1,399 @@
+export const reviewed = "2026-12";
+
+The order service deploys from GitHub Actions: the workflow holds credentials for three clusters and runs `kubectl set image`. During last week's incident an engineer scaled production to eight replicas with `kubectl edit` and nobody scaled it back. Now nobody can say with confidence what is running in production, the audit team wants to know who can change it, and the answer is "anything with the CI credentials".
+
+Your task is to move the service to GitOps: the desired state of every environment lives in a Git repository, a controller inside each cluster pulls it and keeps the cluster matching it, and CI never touches the cluster. By the end you will have Argo CD running on a local kind cluster, deploying the order service from your own repository, scaling it by commit and undoing a manual change by itself. Written against Argo CD 3.6.4, Kubernetes 1.37, kind 0.33 and Kustomize 5.8 (December 2026).
+
+This lesson assumes the delivery pipeline from [continuous delivery](/learn/cicd/continuous-delivery) and the Deployment basics from [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services).
+
+## The four GitOps principles
+
+OpenGitOps, a CNCF working group, published the principles (version 1.0.0) that define the term. Paraphrased, with what each one means for the order service:
+
+| Principle | The OpenGitOps wording, in short | What it means here |
+| --- | --- | --- |
+| Declarative | Desired state is expressed declaratively | Manifests and Kustomize overlays, not a deploy script |
+| Versioned and immutable | Desired state is stored immutably and versioned, with complete history | Every change to production is a Git commit, reviewed and revertible |
+| Pulled automatically | Software agents automatically pull the desired state from the source | Argo CD fetches the repository; CI holds no cluster credentials |
+| Continuously reconciled | Agents continuously observe actual state and attempt to apply the desired state | A manual change is detected and, if you allow it, undone |
+
+The last two are what separate GitOps from "we keep our YAML in Git". If a pipeline pushes the YAML, nothing notices when the cluster later diverges from it.
+
+## Two repositories: source and configuration
+
+Keep the application source and the deployment configuration in separate repositories. The order service repository holds Java code and the Dockerfile; CI builds an image from it. A second repository, `orders-config` here, holds what each environment should run:
+
+```text
+orders-config/
+  apps/orders/base/
+    deployment.yaml
+    service.yaml
+    kustomization.yaml
+  apps/orders/overlays/dev/kustomization.yaml
+  apps/orders/overlays/production/kustomization.yaml
+```
+
+The separation pays for itself in four ways. The configuration history is a clean deploy log, not interleaved with code commits. Access differs: many people merge code, few approve production configuration. CI's commit to update an image does not retrigger the build that produced it. And the controller reads a small repository instead of the whole codebase.
+
+Environments are Kustomize overlays: one base and a small patch per environment ([rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize) covers Kustomize properly). In `apps/orders/base/deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /orders
+              port: 8080
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+```
+
+The readiness probe calls the list endpoint of [the order service](/learn/spring-core/rest-controllers), so a pod receives traffic only once it answers. In `apps/orders/base/service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  selector:
+    app: orders
+  ports:
+    - port: 80
+      targetPort: 8080
+```
+
+In `apps/orders/base/kustomization.yaml`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+```
+
+The production overlay sets the namespace, the replica count and the image, pinned by digest. In `apps/orders/overlays/production/kustomization.yaml`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: orders-prod
+resources:
+- ../../base
+replicas:
+- count: 4
+  name: orders
+images:
+- digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  name: orders
+  newName: ghcr.io/acme/orders
+```
+
+The digest is a placeholder; CI writes the real one. `images` rewrites every container whose image is named `orders`, so `kustomize build` renders `ghcr.io/acme/orders@sha256:...` with four replicas in `orders-prod`. The file is written in the layout `kustomize edit` produces (unindented lists, sorted keys), because the first automated edit reformats anything else and buries the real change in a noisy diff.
+
+## How Argo CD works
+
+Argo CD runs in the cluster as a few components. The **repo server** clones repositories and renders manifests (plain YAML, Kustomize, Helm). The **application controller** compares the rendered manifests, the target state, with the live objects in the cluster and records two independent statuses on each Application:
+
+- **Sync status**: does live state match Git? `Synced` or `OutOfSync`.
+- **Health status**: is it working? `Healthy`, `Progressing` (a rollout in progress), `Degraded` (for example a Deployment that exceeded its progress deadline) or `Missing`.
+
+An application can be `Synced` and `Degraded`: the cluster matches Git exactly, and Git describes something broken.
+
+<ArchDiagram
+  title="Argo CD reconciling the order service"
+  nodes={[
+    { id: "dev", label: "Engineer or CI", kind: "client", col: 1, row: 2 },
+    { id: "git", label: "orders-config repo", kind: "storage", col: 2, row: 2, note: "desired state" },
+    { id: "repo", label: "Repo server", kind: "worker", col: 3, row: 1, note: "kustomize build" },
+    { id: "ctrl", label: "Application controller", kind: "service", col: 3, row: 2, note: "polls about 3 min" },
+    { id: "api", label: "Kubernetes API", kind: "gateway", col: 4, row: 2 },
+    { id: "pods", label: "orders Deployment", kind: "service", col: 5, row: 2, note: "live state" },
+    { id: "human", label: "kubectl edit", kind: "client", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "dev", to: "git", label: "merge", both: true },
+    { from: "git", to: "repo", label: "fetch", via: "v" },
+    { from: "repo", to: "ctrl", label: "render", both: true },
+    { from: "ctrl", to: "api", label: "apply", both: true },
+    { from: "api", to: "pods", label: "watch", both: true },
+    { from: "human", to: "api", label: "patch" },
+  ]}
+  steps={[
+    { title: "Merge and sync", text: "A pull request changes the production digest and is merged. On its next poll the repo server renders the new manifests, the controller finds the Application OutOfSync and applies the difference, and the Deployment rolls out.", path: ["dev", "git", "repo", "ctrl", "api", "pods"] },
+    { title: "Drift corrected", text: "Someone scales the Deployment by hand. The controller sees live state differ from Git and, with selfHeal on, applies Git's version again after the self-heal timeout, 5 seconds by default.", path: ["human", "api", "ctrl", "api", "pods"] },
+    { title: "Rollback by revert", text: "The new release is bad. git revert of the promotion commit makes the previous digest the desired state again, and the controller syncs it like any other change.", path: ["dev", "git", "repo", "ctrl", "api", "pods"] },
+  ]}
+  caption="Every change, including a rollback, goes in through Git. The only writer to the cluster is the controller."
+/>
+
+By default Argo CD checks Git every 120 seconds plus up to 60 seconds of jitter (`timeout.reconciliation` in the `argocd-cm` ConfigMap), so a merge reaches the cluster within about three minutes. A webhook from your Git host removes most of that delay.
+
+You tell Argo CD what to deploy with an `Application` resource, which lives in the `argocd` namespace. In `orders-dev.yaml` (replace `YOUR-USER`):
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-dev
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/YOUR-USER/orders-config.git
+    targetRevision: main
+    path: apps/orders/overlays/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: orders-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+```
+
+`v1alpha1` is still the only version of the Application API in Argo CD 3.6, despite the name. `source` points at a path in a repository and a branch; `destination` names the cluster (`kubernetes.default.svc` is the cluster Argo CD runs in) and namespace. The finalizer makes deleting the Application also delete the resources it created; without it they stay behind. The sync policy switches decide how hard the controller pushes:
+
+| Setting | Behaviour | Use it for |
+| --- | --- | --- |
+| No `automated` block | The controller reports `OutOfSync`; a person clicks Sync or runs `argocd app sync` | Production while a team builds trust, or with sync windows |
+| `automated` | Syncs on its own when Git changes; one attempt per commit | Every environment once promotion is by pull request |
+| `prune: true` | Deletes live objects that were removed from Git | Almost always; without it deleted manifests leave orphans running |
+| `selfHeal: true` | Re-syncs when live state drifts, not only when Git changes | Anywhere manual changes should not survive |
+
+Two details from the Argo CD documentation matter in practice. Automated sync does not retry a commit whose sync failed until there is a new commit or parameters change (the `retry` block above retries within one attempt, with backoff). And Argo CD's built-in rollback button is refused for an application with automated sync, which is one more reason to roll back through Git.
+
+## Drift: what happens on `kubectl edit`
+
+Someone runs `kubectl -n orders-prod scale deployment orders --replicas=8`. The controller watches the objects it manages, so the Application turns `OutOfSync` almost immediately. What happens next depends on one switch. Without `selfHeal`, it stays `OutOfSync` and the eight replicas run until the next commit is synced. With `selfHeal`, the controller re-applies Git's four replicas after the self-heal timeout and the change is gone within seconds.
+
+That is the intended behaviour and also a surprise during an incident: the engineer's emergency scale-up disappears. The GitOps answer is to make the emergency change in Git (a one-line pull request that can be fast-tracked), or to suspend automated sync on that Application for the duration and say so in the incident channel.
+
+Some drift is legitimate. A HorizontalPodAutoscaler owns `spec.replicas` once it is attached, and if Git also sets replicas, the two fight forever. Tell Argo CD to ignore the field with `ignoreDifferences` on `/spec/replicas` plus the `RespectIgnoreDifferences=true` sync option, or remove `replicas` from Git for autoscaled Deployments.
+
+## Promotion is a commit
+
+In GitOps, deploying means changing the configuration repository. CI's last step changes from `kubectl set image` to a commit. From the root of a checkout of `orders-config`, with the digest from the build job in `DIGEST`:
+
+```bash
+cd apps/orders/overlays/dev
+kustomize edit set image orders=ghcr.io/acme/orders@$DIGEST
+git commit -am "orders: deploy $DIGEST to dev"
+git push
+```
+
+For dev, CI can push directly. For production, CI pushes a branch and opens a pull request, and branch protection on `main` requires an approving review, so promotion to production is a reviewed, recorded diff of one line. The CI job needs write access to the configuration repository only: a fine-grained token or GitHub App installation scoped to that one repository, and no cluster credentials at all. [Pipeline security](/learn/cicd/pipeline-security) covers scoping those credentials. If you would rather not have CI write to Git, Argo CD Image Updater (a separate Argo project) watches the registry and makes the same commit.
+
+**Rollback** is `git revert` of the promotion commit. The previous digest becomes the desired state, the controller syncs it, and the history shows who rolled back and when. Revert rather than resetting the branch, so the bad release stays visible in the log.
+
+## Many applications, and the secrets problem
+
+Once there are several services and environments, writing each `Application` by hand gets old. The **app of apps** pattern is an Application whose path contains other Application manifests, so one bootstrap Application creates the rest. **ApplicationSet** is a controller shipped with Argo CD that generates Applications from a template and a generator: the list generator from a fixed list, the cluster generator from registered clusters, the Git generator from directories in a repository (one Application per `overlays/*` directory, for example), and matrix to combine two. Use ApplicationSet when the Applications follow a pattern, and app of apps when they do not.
+
+Secrets are the hard part of "everything in Git". A Kubernetes `Secret` manifest is base64, not encrypted, so committing one publishes the password to everyone who can read the repository and to every clone, forever. Two patterns are standard. **Sealed Secrets** encrypts the secret with a public key so that only the controller in the cluster can decrypt it, and the encrypted `SealedSecret` is safe to commit. **External Secrets Operator** commits only a reference (`ExternalSecret`) and fetches the value from a secrets manager such as AWS Secrets Manager or Vault at runtime. [Environments and secrets](/learn/platform/environments-and-secrets) and [secrets and encryption](/learn/security/secrets-and-encryption) compare them.
+
+<Callout kind="decision">
+Prefer an external secrets manager when you already run one: rotation happens in one place and Git never holds even ciphertext. Sealed Secrets suits small teams without a manager, at the cost of re-sealing every secret per cluster and guarding the controller's private key.
+</Callout>
+
+## Argo CD or Flux
+
+Flux, also a CNCF graduated project, is the main alternative. Both implement the same principles; they differ in shape.
+
+| Concern | Argo CD | Flux (v2.10) |
+| --- | --- | --- |
+| Unit of deployment | `Application` (and `ApplicationSet`) | `GitRepository` or `OCIRepository` source plus a `Kustomization` or `HelmRelease` |
+| User interface | Built-in web UI with diff and resource tree | CLI and Kubernetes resources; UIs are separate projects |
+| Multi-cluster | One instance can manage many clusters | Usually one Flux per cluster, each pulling its own config |
+| Image update commits | Argo CD Image Updater, a separate project | Image automation controllers, part of Flux |
+| Access control | Own projects, RBAC and SSO | Kubernetes RBAC |
+
+Pick Argo CD when developers will look at deployments through a UI and a platform team runs one instance for many clusters. Pick Flux when you want everything as Kubernetes resources and per-cluster autonomy.
+
+## Hands-on
+
+You need Docker, `kind` 0.33 or later, `kubectl`, `git`, and a free GitHub account. Kustomize is built into `kubectl`, and `kubectl kustomize apps/orders/overlays/dev` shows what Argo CD will render.
+
+1. Create a cluster:
+
+```bash
+kind create cluster --name gitops
+```
+
+2. Install Argo CD 3.6.4. Server-side apply is required because some of its CRDs exceed the client-side annotation size limit:
+
+```bash
+kubectl create namespace argocd
+kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml
+kubectl -n argocd rollout status statefulset/argocd-application-controller
+kubectl -n argocd rollout status deployment/argocd-repo-server
+```
+
+3. Build the order service image with the Dockerfile from [continuous delivery](/learn/cicd/continuous-delivery), then copy it into the kind node so the cluster needs no registry:
+
+```bash
+docker build -t orders:1.0.0 .
+kind load docker-image orders:1.0.0 --name gitops
+```
+
+4. Create a public repository named `orders-config` on GitHub and clone it. Add the three base files from the layout section and a dev overlay in `apps/orders/overlays/dev/kustomization.yaml`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: orders-dev
+resources:
+- ../../base
+replicas:
+- count: 1
+  name: orders
+```
+
+5. Commit and push, then apply the Application from the Argo CD section and watch its status:
+
+```bash
+git add . && git commit -m "orders: dev environment" && git push
+kubectl apply -f orders-dev.yaml
+kubectl -n argocd get applications
+```
+
+Within a minute or two you should see:
+
+```text
+NAME         SYNC STATUS   HEALTH STATUS
+orders-dev   Synced        Healthy
+```
+
+6. Scale by commit. Change `count: 1` to `count: 2` in the dev overlay, commit and push. Either wait up to three minutes or ask for an immediate refresh, then check the Deployment:
+
+```bash
+kubectl -n argocd annotate application orders-dev argocd.argoproj.io/refresh=normal --overwrite
+kubectl -n orders-dev get deployment orders
+```
+
+`READY` shows `2/2` once the second pod passes its readiness probe.
+
+7. Cause drift. In a second terminal start `kubectl -n orders-dev get deployment orders --watch`, then in the first:
+
+```bash
+kubectl -n orders-dev scale deployment orders --replicas=5
+```
+
+The watch shows the desired count jump to 5 and, a few seconds later, return to 2 as self-heal re-applies Git. Run `kubectl -n argocd get application orders-dev -o jsonpath='{.status.operationState.message}'` to see the sync that did it.
+
+8. Roll back by revert: `git revert --no-edit HEAD && git push`, refresh as in step 6, and the Deployment returns to one replica. Clean up with `kind delete cluster --name gitops`.
+
+## Common mistakes
+
+**A sync loop.** Symptom: the Application flips between `Synced` and `OutOfSync` every few seconds, and the history fills with syncs of the same commit. Something in the cluster rewrites a field Git also sets: an HPA on `replicas`, a mutating webhook adding a sidecar or default, or a controller normalising a value. Fix: stop declaring the field in Git, or ignore it with `ignoreDifferences` and `RespectIgnoreDifferences=true`.
+
+**Manual changes fighting the controller.** Symptom: during an incident someone's `kubectl` change "keeps reverting". With `selfHeal` that is the controller doing its job. Fix: change Git, or disable automated sync on that Application for the incident and re-enable it afterwards.
+
+**A bad commit auto-synced to production.** Symptom: a typo merged into the production overlay is live three minutes later, everywhere at once. Fix: production changes only through reviewed pull requests with required checks (`kubectl kustomize` must render, a schema check must pass), promotion of a digest that already ran in staging, and progressive delivery from [safe deploys](/learn/reliability/safe-deploys) inside the cluster.
+
+**Committing a plain Secret.** Symptom: secret scanning flags the configuration repository, or nobody notices and the value sits in every clone. Fix: rotate the secret first, then move to Sealed Secrets or External Secrets.
+
+**`ComparisonError` with `authentication required`.** Symptom: the Application shows `Unknown` sync status because the repository is private and Argo CD has no credentials. Fix: register the repository with a `Secret` labelled `argocd.argoproj.io/secret-type: repository` holding a read-only token.
+
+**Deleting an Application without the finalizer.** Symptom: the Application is gone but the Deployment and Service keep running, unmanaged. Fix: include `resources-finalizer.argocd.argoproj.io` when the Application should own its resources' lifecycle.
+
+## Checklist
+
+- [ ] Application source and deployment configuration are in separate repositories.
+- [ ] Every environment is a directory or overlay, and production pins its image by digest.
+- [ ] CI has write access to the configuration repository only, and no cluster credentials.
+- [ ] Production changes require a reviewed pull request, and `main` is protected.
+- [ ] `prune` and `selfHeal` are on, and the team knows how to suspend sync during an incident.
+- [ ] Fields owned by other controllers, such as HPA replicas, are not declared or are ignored.
+- [ ] No plaintext secret exists anywhere in Git history; secrets come from Sealed Secrets or an external manager.
+- [ ] A rollback by `git revert` has been rehearsed.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "An Application has automated sync with prune but without selfHeal. An engineer runs kubectl scale to 8 replicas; Git says 4. What happens?",
+      options: [
+        "The controller scales back to 4 within seconds",
+        "The Application shows OutOfSync and 8 replicas keep running until a new commit is synced",
+        "The Application shows Degraded and the controller deletes the Deployment",
+        "Nothing is detected until the next three-minute poll, then it reverts to 4",
+      ],
+      answer: 1,
+      why: "Automated sync acts when Git changes; reverting live drift is what selfHeal adds. The controller still reports OutOfSync, so the drift is visible, but it is not undone until the next sync of a new commit.",
+    },
+    {
+      q: "After an HPA is attached to the order service, its Application flips between Synced and OutOfSync constantly. Git sets replicas to 4. What is the fix?",
+      options: [
+        "Turn off selfHeal so the HPA wins",
+        "Raise timeout.reconciliation so syncs happen less often",
+        "Remove replicas from Git, or ignore /spec/replicas with ignoreDifferences and RespectIgnoreDifferences",
+        "Set prune to false",
+      ],
+      answer: 2,
+      why: "Two controllers own the same field. Stop declaring it or tell Argo CD to ignore it. Turning off selfHeal leaves the Application permanently OutOfSync and hides real drift; slower polling only slows the loop.",
+    },
+    {
+      q: "A release promoted by commit abc123 is bad. Automated sync is on. What is the right way to roll back?",
+      options: [
+        "Use the Rollback button in the Argo CD UI",
+        "kubectl rollout undo on the Deployment",
+        "git revert abc123 and push, then let the controller sync",
+        "Force-push main to the commit before abc123",
+      ],
+      answer: 2,
+      why: "Argo CD refuses its own rollback while automated sync is enabled, and kubectl rollout undo is drift that selfHeal reverts. A revert makes Git the source of the rollback and keeps the history; a force-push rewrites it.",
+    },
+    {
+      q: "A teammate proposes committing the database password to the config repository as a Kubernetes Secret, since the repository is private. What is the main problem?",
+      options: [
+        "Secrets are base64-encoded, not encrypted, so anyone with read access to the repository or any clone has the password forever",
+        "Argo CD cannot sync Secret resources",
+        "Kubernetes rejects Secrets created by controllers",
+      ],
+      answer: 0,
+      why: "Base64 is an encoding. Repository access is broad and history is permanent, so the password leaks to every reader and clone. Argo CD can sync Secrets; the issue is where the plaintext lives.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [OpenGitOps principles](https://opengitops.dev/), OpenGitOps. The four principles and the glossary behind them.
+- [Getting started](https://argo-cd.readthedocs.io/en/stable/getting_started/), Argo CD documentation. Installation, the CLI and the first Application.
+- [Automated sync policy](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/), Argo CD documentation. Prune, self-heal, the polling interval and the rollback restriction.
+- [Sync options](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/), Argo CD documentation. `CreateNamespace`, `RespectIgnoreDifferences` and the rest.
+- [Flux documentation](https://fluxcd.io/flux/), Flux. The alternative controller set, including image update automation.

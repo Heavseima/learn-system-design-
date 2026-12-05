@@ -172,7 +172,7 @@ grep 'executing [0-9]* JDBC statements' app.log | tail -1
 ```
 
 ```text
-	6892603 ns executing 22 JDBC statements
+	20479449 ns executing 22 JDBC statements
 ```
 
 The SQL above it in `app.log` (prefixes trimmed) is the page query, the count, then the same item query 20 times:
@@ -244,8 +244,8 @@ select o1_0.id from orders o1_0 order by o1_0.id fetch first ? rows only
 select count(*) from orders o1_0
 select o1_0.id,o1_0.created_at,o1_0.customer_id,li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price,o1_0.status,o1_0.version from orders o1_0 left join order_line_items li1_0 on o1_0.id=li1_0.order_id where o1_0.id in (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) order by o1_0.id
 select o1_0.id,o1_0.created_at,o1_0.customer_id,li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price,o1_0.status,o1_0.version from orders o1_0 left join order_line_items li1_0 on o1_0.id=li1_0.order_id where o1_0.id=?
-	2209745 ns executing 3 JDBC statements
-	1032117 ns executing 1 JDBC statements
+	6313685 ns executing 3 JDBC statements
+	1396358 ns executing 1 JDBC statements
 ```
 
 Three statements for the page at any page size, and one for a single order where the previous lesson needed two. Try `size=100`: still three. Keep `default_batch_fetch_size` in production as well, as the safety net for the lazy loads you did not plan.

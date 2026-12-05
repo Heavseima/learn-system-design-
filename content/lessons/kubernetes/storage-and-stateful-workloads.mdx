@@ -52,13 +52,13 @@ volumeBindingMode: WaitForFirstConsumer
     { id: "pvc", label: "PVC data-postgres-0", kind: "service", col: 2, row: 1, note: "namespaced" },
     { id: "pv", label: "PersistentVolume", kind: "service", col: 3, row: 1, note: "cluster-scoped" },
     { id: "disk", label: "Cloud disk", kind: "storage", col: 4, row: 1, note: "one zone" },
-    { id: "podB", label: "Pod on node B", kind: "service", col: 1, row: 3 },
+    { id: "podB", label: "Pod on node B", kind: "service", col: 1, row: 2 },
     { id: "sc", label: "StorageClass", kind: "service", col: 2, row: 3 },
     { id: "csi", label: "CSI driver", kind: "worker", col: 3, row: 3 },
   ]}
   edges={[
     { from: "podA", to: "pvc", label: "mounts" },
-    { from: "podB", to: "pvc", label: "mounts", via: "v" },
+    { from: "podB", to: "pvc", label: "mounts" },
     { from: "pvc", to: "pv", label: "bound", both: true },
     { from: "pv", to: "disk", label: "backs" },
     { from: "pvc", to: "sc", label: "names class" },

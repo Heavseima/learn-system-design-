@@ -1,0 +1,107 @@
+export const reviewed = "2026-12";
+
+Use this catalogue two ways. During a design review, read the table for each area your design touches and check the design names the standard fix. During an incident, match what the dashboards show against the telemetry column, then confirm the cause before acting on it. Each row links to the lesson that teaches the mechanism. Names follow common industry usage; where a term comes from a specific published source, the source is under the table. Several failures chain: a retry storm feeds a cascading failure, which can settle into a metastable one, so check the neighbouring rows too.
+
+## Overload and queues
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Retry storm | Request rate to a dependency multiplies while its success rate falls; attempts per request above 1 | Retries at several layers, or immediate retries on 429 and 503 | Retry at one layer, exponential backoff with jitter, a retry budget | [Timeouts, retries and breakers](/learn/reliability/timeouts-retries-breakers) |
+| Cascading failure | Errors spread from one service to its callers, then theirs; instances fail health checks in sequence | Lost capacity shifts load onto survivors, which overload in turn | Load shedding, timeouts, circuit breakers, capacity headroom for a lost zone | [Timeouts, retries and breakers](/learn/reliability/timeouts-retries-breakers) |
+| Metastable failure | Load returns to normal after the trigger, but goodput stays near zero until load is cut | A trigger (spike, slow dependency) starts a self-sustaining loop such as retries or cache misses | Cut load below the trigger level to recover; remove the amplifier (retry budgets, stale-while-revalidate) | [Rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure) |
+| Thread or connection pool exhaustion | Throughput drops to a fraction, latency rises, pool wait time grows, often with no errors logged | A slow dependency; by Little's law in-flight work grows with latency | Timeouts shorter than the pool can absorb; a bulkhead pool per dependency | [Latency and throughput](/learn/foundations/latency-and-throughput) |
+| Unbounded queue hiding overload | Error rate zero while latency and queue depth climb; timeouts surge downstream | Accepting work faster than it can be done, with no bound | Bounded queues, load shedding, backpressure to producers | [Rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure) |
+| Consumer lag spiral | Age of oldest message rises steadily; consumers at 100% | Consumer utilisation near 1, so wait time explodes | Size consumers for utilisation around 0.7 at peak; alert on lag in seconds | [Queues and streams](/learn/distributed/queues-and-streams) |
+| Poison message | One message retried forever or blocking a partition; the same error repeats in logs | A payload that fails every time: malformed, or referencing deleted data | Bounded retries, then a dead-letter queue that someone watches | [Queues and streams](/learn/distributed/queues-and-streams) |
+| Noisy neighbour | One tenant's traffic spikes and others' latency rises with it on the same shard or host | Shared capacity with no per-tenant limit | Per-tenant quotas, isolation of large tenants, fair queueing | [Multi-tenant isolation](/learn/security/multi-tenancy) |
+
+Sources: "metastable failure" is defined in Bronson, Aghayev, Charapko and Zhu, "Metastable Failures in Distributed Systems" (HotOS 2021), as a state that persists after the trigger is removed because a sustaining effect keeps the system overloaded; Huang et al., "Metastable Failures in the Wild" (OSDI 2022), study real incidents of it. The cascading failure definition and remedies are in the Google SRE book chapter "Addressing Cascading Failures". Backoff with jitter is from the Amazon Builders' Library article "Timeouts, retries, and backoff with jitter".
+
+## Caching
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Cache stampede (thundering herd) | Spike of identical database queries the moment a hot key expires; latency spike, then recovery | Every in-flight request misses at once and rebuilds the same value | Request coalescing, a short lock in the cache, stale-while-revalidate, early recomputation | [Caching strategies](/learn/scaling/caching-strategies) |
+| Synchronised expiry | Periodic spikes in misses at a fixed interval after a deploy or warm-up | Keys loaded together with the same TTL | Random jitter on every TTL | [Caching strategies](/learn/scaling/caching-strategies) |
+| Cold cache | Database load jumps to `1 / (1 - h)` of normal after a cache restart; 10 times at h = 0.9 | Restarting, resizing or failing over the cache at peak | Roll nodes one at a time, warm before traffic, load test the database against a cold cache | [Caching strategies](/learn/scaling/caching-strategies) |
+| Cache penetration | Misses stay high for keys that never fill; database queries return no rows | Requests for ids that do not exist | Cache negatives with a short TTL; validate ids first | [Caching strategies](/learn/scaling/caching-strategies) |
+| Hot key | One cache shard at 100% CPU or network while others idle | One key takes a large share of reads | A small in-process cache in front, or replicate the key across shards | [Caching strategies](/learn/scaling/caching-strategies) |
+| Stale value after invalidation | Rare reports of old data that nobody can reproduce | A reader stores a value loaded before a write, after the write's delete | TTL on every key to bound it; leases that reject stale sets | [Caching strategies](/learn/scaling/caching-strategies) |
+
+Sources: Nishtala et al., "Scaling Memcache at Facebook" (NSDI 2013), describes leases that address both stale sets and thundering herds. Vattani, Chierichetti and Lowenstein, "Optimal Probabilistic Cache Stampede Prevention" (VLDB 2015), gives early recomputation with a provable bound.
+
+## Databases and replication
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Replication-lag stale read | A user saves and the next page shows the old value; replica lag metric above zero | Reads routed to an asynchronous replica straight after a write | Read-your-writes routing to the primary for a window, or wait for the replica to reach the write's position | [Replication](/learn/data/replication) |
+| Lost writes after failover | Acknowledged orders missing after a promotion | An asynchronous replica promoted before it received the last commits | Synchronous or quorum commit for data that must not be lost; reconcile after failover | [Replication](/learn/data/replication) |
+| Hot partition | One shard or partition saturated while the cluster idles; throttling on one key range | A coarse or sequential key: one big tenant, or time-ordered inserts | A higher-cardinality key, salting or splitting the hot key, isolating the large tenant | [Partitioning and sharding](/learn/data/partitioning-and-sharding) |
+| Connection limit reached | New instances fail their first queries; "too many connections" errors during scale-out | App instances times pool size exceeds the database's connection limit | Size pools from Little's law, cap total connections, add a connection pooler | [Autoscaling and serverless](/learn/scaling/autoscaling-and-serverless) |
+| Lock queue pile-up | Many sessions waiting on one lock; a brief DDL blocks all queries on a table | DDL queued behind a long transaction, and everything queues behind the DDL | `lock_timeout` on migrations, retry; keep transactions short | [Zero-downtime migrations](/learn/reliability/zero-downtime-migrations) |
+| Retained WAL fills the disk | Primary disk usage climbs steadily, then writes stop | A replication slot whose consumer is gone or stuck | Alert on slot lag; cap retained WAL; drop abandoned slots | [Search, analytics and CDC](/learn/data/search-analytics-cdc) |
+| Bloat from long transactions | Table and index size grow while row counts do not; vacuum cannot reclaim | An idle-in-transaction session holds an old snapshot | Idle-in-transaction timeouts; alert on oldest transaction age | [Transactions and isolation](/learn/data/transactions-and-isolation) |
+
+## Distributed coordination
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Split brain | Two nodes or regions both report being primary; conflicting writes appear | A network partition with failover that does not fence the old leader | Majority quorum for leadership, fencing tokens checked by the storage | [Consensus and coordination](/learn/distributed/consensus-and-coordination) |
+| Expired lease still acted on | Duplicate work or writes after a long GC pause or VM stall | A holder that paused past its lease and resumed acting | Fencing tokens; never trust a lease checked against the wall clock | [Time, clocks and ordering](/learn/distributed/time-and-ordering) |
+| Clock skew | Out-of-order timestamps; last-writer-wins drops updates; tokens rejected as not yet valid | Hosts disagree on wall-clock time | Monotonic clocks for durations, logical versions for ordering, NTP monitoring | [Time, clocks and ordering](/learn/distributed/time-and-ordering) |
+| Lost quorum | Coordination store refuses writes; leaders cannot renew; dependent services stop | A majority of members down or partitioned; even-sized clusters | Odd member counts (3 or 5) across failure domains; alert on member health | [Consensus and coordination](/learn/distributed/consensus-and-coordination) |
+| Election flapping | Frequent leader changes; latency spikes at each election | Heartbeats missed because the leader's disk or CPU is saturated | Dedicated resources for the coordination store; tuned election timeouts | [Consensus and coordination](/learn/distributed/consensus-and-coordination) |
+
+## Deploys and configuration
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Config push outage | Errors rise everywhere at the same minute, with no code deploy | A configuration or feature-flag change applied to the whole fleet at once | Stage config like code: validate, canary, roll out by zone, one-step rollback | [Safe deploys](/learn/reliability/safe-deploys) |
+| Bad deploy | Error rate or latency steps up at the deploy time on the new version only | A code change that tests did not catch | Canary with automated analysis and abort; fast rollback | [Safe deploys](/learn/reliability/safe-deploys) |
+| Incompatible versions side by side | Errors only on requests crossing old and new versions during a rollout | Renamed fields or new message formats without a compatible step | Expand and contract changes; readers tolerant of both versions | [Safe deploys](/learn/reliability/safe-deploys) |
+| Schema change bundled with code | Rollback fails because the previous build cannot start against the schema | Migration that drops or renames in the same release as the code change | Separate migrations from code; expand, migrate, contract | [Zero-downtime migrations](/learn/reliability/zero-downtime-migrations) |
+| Flag service on the request path | Site errors track the flag service's availability | Synchronous flag lookups with no local default | Local cache of flag values with safe defaults | [Safe deploys](/learn/reliability/safe-deploys) |
+
+## Dependencies
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Soft dependency that hangs | An optional feature's outage takes down the main request path | No timeout on a call the code treats as optional | Tight deadline, circuit breaker and fallback on every soft call | [Availability and failure math](/learn/foundations/availability-math) |
+| Gray failure | Health checks green while users see errors or slowness | The failure detector sees a different picture from the clients | Measure at the edge where users connect; outlier detection on real traffic | [Load balancing](/learn/scaling/load-balancing) |
+| Empty pool from a deep health check | Every instance unhealthy at once; the balancer returns 503 for everything | Health checks that test a shared dependency | Shallow liveness checks; fail open when all targets fail | [Load balancing](/learn/scaling/load-balancing) |
+| Fan-out tail amplification | Endpoint p99 far above every backend's p99 | Waiting on many backends; `1 - 0.99^N` of requests meet a backend tail | Backend targets at p99.9 or tighter, hedged requests, smaller fan-out | [Tail latency and fan-out](/learn/scaling/tail-latency) |
+| Untested failover | Failover fails during the outage: expired credentials, missing capacity | A standby path that never carries traffic | Route real traffic through it continuously or drill on a schedule | [Multi-region and DR](/learn/reliability/multi-region-and-dr) |
+
+Source: "gray failure" is defined in Huang et al., "Gray Failure: The Achilles' Heel of Cloud-Scale Systems" (HotOS 2017), as differential observability: some entities are harmed by a failure while others, often the failure detectors, do not perceive it.
+
+## Data
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Duplicate processing | Double charges, duplicate rows or doubled counters after a timeout or redelivery | At-least-once delivery or a retried write with no idempotency | Idempotency keys checked in the same transaction as the effect | [Delivery and idempotency](/learn/distributed/delivery-and-idempotency) |
+| Dual-write drift | Search or the warehouse disagrees with the database; no alert fired | Application writes two stores separately and one fails | Feed derived stores from the change log or an outbox | [The outbox pattern and sagas](/learn/distributed/outbox-and-sagas) |
+| Lost update | Concurrent edits silently overwrite each other | Read-modify-write in application code at Read Committed | Atomic updates, `SELECT ... FOR UPDATE`, or version checks | [Transactions and isolation](/learn/data/transactions-and-isolation) |
+| Replication of a bad delete | A destructive change appears in every replica and region at once | Treating replication as backup | Point-in-time backups, delayed copies, tested restores | [Multi-region and DR](/learn/reliability/multi-region-and-dr) |
+| Out-of-order events | An older version of a row overwrites a newer one downstream | Changes for one key on different partitions or retried out of order | Key by entity; reject stale versions with a version number | [Search, analytics and CDC](/learn/data/search-analytics-cdc) |
+
+## LLM features
+
+| Failure mode | What it looks like in telemetry | Usual cause | Standard fix | Lesson |
+| --- | --- | --- | --- | --- |
+| Prompt injection | A tool call or answer the user did not ask for; data sent where it should not go | Untrusted content (documents, web pages, email) read as instructions | Enforce permissions outside the model; least-privilege tools; approval for consequential actions | [Prompt injection and guardrails](/learn/ai-systems/llm-security) |
+| Permission leak through retrieval | A user's answer quotes a document they may not read | Retrieval ignores access control and the prompt is asked to enforce it | Filter by the user's permissions at retrieval time | [RAG pipelines](/learn/ai-systems/rag-pipelines) |
+| Prompt cache that never hits | Input cost per request rises with flat traffic; cached-token share falls to zero | A timestamp or reordered tools at the start of the prompt | Stable content first; alert on cache hit rate | [Cost and latency](/learn/ai-systems/llm-cost-and-latency) |
+| Throttled at peak | 429 responses from the provider at the same hour each day | Planned in requests when the provider limits tokens per minute | Plan in tokens; per-tenant quotas below the provider's; priority classes | [Cost and latency](/learn/ai-systems/llm-cost-and-latency) |
+| Runaway spend | Cost per tenant or per run jumps; one agent run makes hundreds of calls | Unbounded agent loops, nested retries or one tenant's batch job | Per-run, per-tenant and per-feature budgets enforced in a gateway | [Model gateways](/learn/ai-systems/model-gateway) |
+| Silent quality loss from routing | Cost falls, quality complaints rise on one class of question | Traffic routed to a smaller model on a slice it fails | An eval gate per route; online grading of routed traffic | [Evals and observability](/learn/ai-systems/evals-and-llm-observability) |
+| Truncated output | Answers or JSON cut off; finish reason shows the length limit | An output token cap set below real answer lengths | Set limits from measured lengths; alert on length finish reasons | [Cost and latency](/learn/ai-systems/llm-cost-and-latency) |
+
+## Sources
+
+- [Metastable Failures in Distributed Systems](https://doi.org/10.1145/3458336.3465286), Bronson, Aghayev, Charapko and Zhu, HotOS 2021.
+- [Metastable Failures in the Wild](https://www.usenix.org/conference/osdi22/presentation/huang-lexiang), Huang et al., OSDI 2022.
+- [Gray Failure: The Achilles' Heel of Cloud-Scale Systems](https://www.microsoft.com/en-us/research/publication/gray-failure-achilles-heel-cloud-scale-systems/), Huang et al., HotOS 2017.
+- [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/), Google SRE book.
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), Amazon Builders' Library.
+- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala), Nishtala et al., NSDI 2013.
+- [Optimal Probabilistic Cache Stampede Prevention](https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf), Vattani, Chierichetti and Lowenstein, VLDB 2015.

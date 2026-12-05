@@ -1,0 +1,493 @@
+export const reviewed = "2026-12";
+
+Inventory now runs as its own service on port 8081. Orders must reserve stock there before it accepts an order, and checkout cannot hang when inventory is slow, or answer 500 when it is down. You are asked to write that call.
+
+By the end you will have both services running, orders calling inventory through a declarative `@HttpExchange` interface with timeouts, a 409 for out-of-stock, a 503 when inventory is unreachable, and one trace id visible in both services' logs. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3) and Java 25.
+
+## Synchronous or asynchronous, and the coupling each creates
+
+Every call between services couples them. The question is which kind of coupling you can afford.
+
+A **synchronous** call (REST or gRPC) creates **temporal coupling**: orders can only succeed while inventory is up and fast. If inventory is available 99.9% of the time and orders also 99.9%, the checkout path that needs both is at best about 99.8% available (0.999 × 0.999), as [availability math](/learn/foundations/availability-math) shows. In return, the caller gets an answer now.
+
+An **asynchronous** message (a queue or log) removes temporal coupling. Orders writes an event and moves on; inventory processes it when it can. You pay with eventual consistency: the order must exist in a "pending" state until the answer comes back, and the user interface must show that.
+
+| Style | Coupling it creates | Use it when | Avoid it when |
+| --- | --- | --- | --- |
+| REST over HTTP with JSON | Temporal, plus the JSON contract | The caller needs the answer to continue; public or cross-team APIs; easy debugging with `curl` | Long chains of calls on one user request |
+| gRPC over HTTP/2 with Protobuf | Temporal, plus generated stubs from a shared `.proto` | Internal, high-volume calls; streaming; strict typed contracts across languages | Browser clients without a proxy; teams not ready to share and version `.proto` files |
+| Messaging (Kafka, RabbitMQ) | Schema of the event only; no temporal coupling | The caller does not need the result now; several consumers; absorbing bursts | The user is waiting for the result in the same request |
+
+Reserving stock during checkout needs an answer before the order is confirmed, so this lesson uses a synchronous call. [Data consistency across services](/learn/spring-microservices/data-consistency-across-services) moves the same interaction onto events.
+
+## The inventory endpoint orders will call
+
+Inventory exposes `POST /reservations`, which takes all lines or none, and `GET /stock/{sku}`. The stock rules, in the inventory project's `StockService.java`:
+
+```java
+package com.example.inventory;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.springframework.stereotype.Service;
+
+@Service
+public class StockService {
+
+    public record Line(String sku, int quantity) {}
+
+    private final Map<String, Integer> available =
+            new ConcurrentHashMap<>(Map.of("BOOK-1", 10, "MUG-3", 5));
+
+    public int available(String sku) {
+        return available.getOrDefault(sku, 0);
+    }
+
+    /** Takes all lines or none. Returns the first line that cannot be met, or null. */
+    public synchronized Line reserve(List<Line> lines) {
+        for (Line line : lines) {
+            if (available(line.sku()) < line.quantity()) {
+                return line;
+            }
+        }
+        lines.forEach(l -> available.merge(l.sku(), -l.quantity(), Integer::sum));
+        return null;
+    }
+}
+```
+
+The HTTP side, in `InventoryController.java`. A shortfall is a 409 with a `ProblemDetail` body, so the caller can tell "no stock" from "broken":
+
+```java
+package com.example.inventory;
+
+import java.util.List;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class InventoryController {
+
+    record ReservationRequest(long orderId, List<StockService.Line> lines) {}
+
+    record ReservationResponse(long orderId, String status) {}
+
+    record StockLevel(String sku, int available) {}
+
+    private static final Logger log = LoggerFactory.getLogger(InventoryController.class);
+    private final StockService stock;
+
+    InventoryController(StockService stock) {
+        this.stock = stock;
+    }
+```
+
+The rest of the same class:
+
+```java
+    @GetMapping("/stock/{sku}")
+    StockLevel level(@PathVariable String sku) {
+        return new StockLevel(sku, stock.available(sku));
+    }
+
+    @PostMapping("/reservations")
+    ResponseEntity<?> reserve(@RequestBody ReservationRequest request) {
+        log.info("Reserving stock for order {}", request.orderId());
+        StockService.Line shortfall = stock.reserve(request.lines());
+        if (shortfall != null) {
+            ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                    "Not enough stock for " + shortfall.sku());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(problem);
+        }
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(new ReservationResponse(request.orderId(), "RESERVED"));
+    }
+}
+```
+
+## A declarative client with @HttpExchange
+
+Spring Framework's HTTP interface clients let you describe the remote API as a Java interface and have Spring generate the implementation. In orders, `InventoryClient.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.service.annotation.HttpExchange;
+import org.springframework.web.service.annotation.PostExchange;
+
+@HttpExchange("/reservations")
+public interface InventoryClient {
+
+    record Line(String sku, int quantity) {}
+
+    record ReservationRequest(long orderId, List<Line> lines) {}
+
+    record ReservationResponse(long orderId, String status) {}
+
+    @PostExchange
+    ReservationResponse reserve(@RequestBody ReservationRequest request);
+}
+```
+
+The records are orders' own copy of the contract, not a jar shared with inventory. Sharing DTO jars makes every field change a coordinated release, which is the lockstep coupling [the previous lesson](/learn/spring-microservices/monolith-to-microservices) warned about.
+
+Framework 7 added an **HTTP service registry**, and Spring Boot 4 configures it. You register interfaces in named groups with `@ImportHttpServices`; Boot creates one `RestClient` per group from its auto-configured builder (so the group gets your timeouts, message converters and observation), wraps it in a proxy, and registers the proxy as a bean. In `OrdersApplication.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.web.service.registry.ImportHttpServices;
+
+@SpringBootApplication
+@ImportHttpServices(group = "inventory", types = InventoryClient.class)
+public class OrdersApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(OrdersApplication.class, args);
+    }
+}
+```
+
+Each group is configured under `spring.http.serviceclient.<group>`, in `application.properties`:
+
+```properties
+spring.application.name=orders
+spring.http.serviceclient.inventory.base-url=http://localhost:8081
+spring.http.serviceclient.inventory.connect-timeout=500ms
+spring.http.serviceclient.inventory.read-timeout=2s
+management.tracing.sampling.probability=1.0
+management.otlp.metrics.export.enabled=false
+management.logging.export.otlp.enabled=false
+```
+
+These properties need `spring-boot-starter-restclient` on the classpath; in Boot 4 the web MVC starter no longer brings client auto-configuration on its own. Defaults shared by every client go under `spring.http.clients.*`, and a `RestClientHttpServiceGroupConfigurer` bean customises a group's builder in code (default headers, interceptors). The last three lines belong to the tracing section below.
+
+| Setting | What it bounds | Value here | Without it |
+| --- | --- | --- | --- |
+| `connect-timeout` | Opening the TCP connection | 500 ms | A host that drops packets holds the thread for the operating system's connect timeout, often tens of seconds |
+| `read-timeout` | Waiting for the response | 2 s | A hung inventory holds an orders request thread indefinitely |
+| `base-url` | Where the group points | `http://localhost:8081` | Every call fails; on Kubernetes this becomes `http://inventory` |
+
+## Mapping failures to answers the caller can act on
+
+`RestClient` throws `HttpClientErrorException` for 4xx responses, `HttpServerErrorException` for 5xx, and `ResourceAccessException` when there is no response at all: a refused connection or a timeout. Translate each into a domain exception at the edge of your code, so nothing above `OrderService` knows HTTP is involved. In `OrderService.java`, add these imports:
+
+```java
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.ResourceAccessException;
+```
+
+Then replace the field, constructor and `place` method:
+
+```java
+    private final OrderRepository orders;
+    private final InventoryClient inventory;
+
+    public OrderService(OrderRepository orders, InventoryClient inventory) {
+        this.orders = orders;
+        this.inventory = inventory;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        long id = orders.nextId();
+        var lines = lineItems.stream()
+                .map(li -> new InventoryClient.Line(li.sku(), li.quantity()))
+                .toList();
+        try {
+            inventory.reserve(new InventoryClient.ReservationRequest(id, lines));
+        } catch (HttpClientErrorException.Conflict e) {
+            ProblemDetail problem = e.getResponseBodyAs(ProblemDetail.class);
+            throw new OutOfStockException(problem.getDetail());
+        } catch (ResourceAccessException e) {
+            throw new InventoryUnavailableException(e);
+        }
+        Order order = new Order(id, customerId, lineItems, Order.Status.NEW, Instant.now());
+        return orders.save(order);
+    }
+```
+
+The two exceptions, in `OutOfStockException.java` and `InventoryUnavailableException.java`:
+
+```java
+package com.example.orders;
+
+public class OutOfStockException extends RuntimeException {
+
+    public OutOfStockException(String detail) {
+        super(detail);
+    }
+}
+```
+
+```java
+package com.example.orders;
+
+public class InventoryUnavailableException extends RuntimeException {
+
+    public InventoryUnavailableException(Throwable cause) {
+        super("Inventory is unavailable, try again shortly", cause);
+    }
+}
+```
+
+And their status codes, in `InventoryErrors.java`. A 503 tells the client the problem is temporary; a 500 says the order service itself is broken:
+
+```java
+package com.example.orders;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice
+class InventoryErrors {
+
+    @ExceptionHandler(OutOfStockException.class)
+    ProblemDetail outOfStock(OutOfStockException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
+    }
+
+    @ExceptionHandler(InventoryUnavailableException.class)
+    ProblemDetail unavailable(InventoryUnavailableException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage());
+    }
+}
+```
+
+<SequenceDiagram
+  title="Orders reserves stock in inventory, and the timeout path"
+  actors={["Client", "Orders", "Inventory"]}
+  messages={[
+    { from: "Client", to: "Orders", label: "POST /orders" },
+    { from: "Orders", to: "Inventory", label: "POST /reservations (traceparent)" },
+    { from: "Inventory", to: "Orders", label: "201 RESERVED", kind: "reply" },
+    { from: "Orders", to: "Client", label: "201 Created", kind: "reply" },
+    { note: "Out of stock: inventory answers 409, orders maps it to 409 with the detail." },
+    { from: "Client", to: "Orders", label: "POST /orders" },
+    { from: "Orders", to: "Inventory", label: "POST /reservations" },
+    { note: "Inventory accepts the connection but never answers." },
+    { from: "Inventory", to: "Orders", label: "no reply after read-timeout 2s", kind: "fail" },
+    { from: "Orders", to: "Client", label: "503 Service Unavailable", kind: "reply" },
+    { note: "Did inventory reserve the stock? Orders cannot know. Retries need an idempotency key." },
+  ]}
+  caption="A timeout is not a failure of the remote operation, only of the wait for it; the reservation may have happened."
+/>
+
+The last note is the one that matters in production. Retrying a timed-out reservation is only safe because the request carries `orderId`, so inventory can recognise a repeat. Retries, backoff and circuit breakers belong in [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience); the reasoning behind the numbers is in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+
+## Contracts that can change without breaking callers
+
+Once two services talk, the API is a contract between two release schedules. Inventory will deploy while old orders instances are still running, so every change must work with the previous version of the other side.
+
+- **Adding** an optional request field or a response field is safe. Jackson in Spring Boot ignores unknown response properties by default, so old clients keep working.
+- **Removing or renaming** a field, changing its type or meaning, or making an optional field required breaks someone. Do it in steps: add the new field, move every caller, then remove the old one in a later release.
+- **New behaviour** gets a new endpoint or a new version, rather than changing what an existing call does.
+
+OpenAPI is the common way to write the contract down. In a Spring service, the springdoc-openapi project (its 3.x line targets Spring Boot 4) generates an OpenAPI document from your controllers, and you can generate client interfaces from it or diff two versions in CI to catch a breaking change before it ships. [Testing microservices](/learn/spring-microservices/testing-microservices) covers contract tests, which check the same promise from the consumer's side.
+
+## gRPC, briefly
+
+gRPC sends Protobuf messages over HTTP/2 using stubs generated from a `.proto` file. It is compact, strictly typed and supports streaming, and it is a good fit for high-volume internal calls between services you control.
+
+Spring support has moved. The Spring gRPC project started it, and since Spring Boot 4.1 its auto-configuration lives in Spring Boot itself: `spring-boot-starter-grpc-server` (a Netty server on port 9090 by default) and `spring-boot-starter-grpc-client`. A service is a bean extending the generated `ImplBase`, annotated `@GrpcService`; clients are injected after `@ImportGrpcClients(target = "inventory", types = ...)`, with the channel configured under `spring.grpc.client.channel.inventory.target`. The Spring gRPC project's documentation still carries the detailed guides. The timeout, idempotency and contract rules above apply unchanged; gRPC calls them deadlines and field numbers.
+
+## Design smells in service calls
+
+**Chatty calls.** Orders asks inventory for each line's stock, then each line's price, then each line's warehouse. Every call adds a network round trip and a failure point. Design coarse operations ("reserve these lines") instead of remote getters.
+
+**N+1 over the network.** Listing 50 orders and calling inventory once per order is the [N+1 query problem](/learn/spring-data/relationships-and-fetching) with a 1 ms round trip instead of a 0.1 ms query. Add a batch endpoint, or keep a local read model fed by events.
+
+**Temporal coupling chains.** Orders calls inventory, which calls pricing, which calls tax. Latencies add, availabilities multiply, and the slowest service sets everyone's p99. If a call's result is not needed to answer the user, make it a message.
+
+## Following one request across both services
+
+When Micrometer Tracing is on the classpath (Spring Boot's `spring-boot-starter-opentelemetry` brings it), Boot instruments both sides: the server observation reads the incoming W3C `traceparent` header, and the `RestClient` behind your `@HttpExchange` proxy, being built from Boot's builder, writes it on the way out. Both services then put the same trace id in their log lines. The two `management.otlp` lines in `application.properties` turn off metric and log export for this exercise, because no collector is running locally; [Actuator and observability](/learn/spring-production/actuator-and-observability) sets up the real pipeline.
+
+<Callout kind="failure">
+A `RestClient` you build with `RestClient.create()` does not use Boot's builder, so it gets no timeouts from properties and no trace propagation. The trace stops at that call and the client waits forever on a hung server.
+</Callout>
+
+## Hands-on
+
+You need a JDK 25 and `curl`. The order service from [the REST lesson](/learn/spring-core/rest-controllers) is the starting point for orders.
+
+1. Generate the inventory service and add `StockService.java` and `InventoryController.java` (both blocks) to `src/main/java/com/example/inventory/`:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=inventory -d name=inventory -d packageName=com.example.inventory -d dependencies=web,actuator,opentelemetry -o inventory.zip
+unzip inventory.zip -d inventory
+```
+
+2. Set inventory's `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=inventory
+server.port=8081
+management.tracing.sampling.probability=1.0
+management.otlp.metrics.export.enabled=false
+management.logging.export.otlp.enabled=false
+```
+
+3. In the orders project's `pom.xml`, add the client, Actuator and OpenTelemetry starters:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-restclient</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-opentelemetry</artifactId>
+</dependency>
+```
+
+4. Add `InventoryClient.java`, `OutOfStockException.java`, `InventoryUnavailableException.java` and `InventoryErrors.java`, update `OrdersApplication.java` and `OrderService.java`, and set orders' `application.properties`, all from the sections above.
+
+5. Start inventory with `./mvnw spring-boot:run` in its directory, then orders the same way in another terminal.
+
+6. Place an order, passing a trace id of your own:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+```
+
+```text
+HTTP/1.1 201
+Location: http://localhost:8080/orders/1
+Content-Type: application/json
+
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:59:58.911219885Z"}
+```
+
+Inventory's log carries your trace id, two hops from the client (the span id after it will differ):
+
+```text
+INFO 519377 --- [inventory] [io-8081-exec-1] [4bf92f3577b34da6a3ce929d0e0e4736-108e3eb29fdf29cd] c.example.inventory.InventoryController  : Reserving stock for order 1
+```
+
+7. Ask for more mugs than exist, and check the stock left:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-7","items":[{"sku":"MUG-3","quantity":9,"unitPrice":8.00}]}'
+curl localhost:8081/stock/BOOK-1
+```
+
+```text
+HTTP/1.1 409
+Content-Type: application/problem+json
+
+{"detail":"Not enough stock for MUG-3","status":409,"title":"Conflict"}
+{"sku":"BOOK-1","available":8}
+```
+
+8. Stop inventory with Ctrl+C and place an order again. The answer comes back in milliseconds, because the connection is refused at once:
+
+```text
+HTTP/1.1 503
+Content-Type: application/problem+json
+Connection: close
+
+{"detail":"Inventory is unavailable, try again shortly","status":503,"title":"Service Unavailable"}
+```
+
+A server that accepts the connection but never answers gives the same 503 after the 2 second read timeout. Headers above are abridged.
+
+## Common mistakes
+
+**No timeouts.** Symptom: inventory hangs, every orders request thread waits on it, and orders' own health check times out. Fix: set `connect-timeout` and `read-timeout` for every group, sized from the callee's p99.
+
+**Letting `ResourceAccessException` escape.** Symptom: clients get `500 Internal Server Error` when inventory is down, and dashboards blame orders. Fix: translate it to a domain exception and answer 503.
+
+**Leaking the remote error.** Symptom: the 503 body contains `I/O error on POST request for "http://localhost:8081/reservations": Connection refused`, exposing internal hostnames. Fix: write your own message and log the cause.
+
+**A bean name clash with your configurer.** Symptom: startup fails with `The bean 'inventoryErrors', defined in class path resource [com/example/orders/InventoryClientConfig.class], could not be registered. A bean with that name has already been defined`. A `@Bean` method and a `@RestControllerAdvice` class both default to the name `inventoryErrors`. Fix: name beans for what they do.
+
+**Retrying non-idempotent calls.** Symptom: after a timeout and a retry, two reservations exist for one order. Fix: send an idempotency key (here `orderId`) and make the callee deduplicate on it; see [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+
+**A shared DTO library.** Symptom: adding a field to inventory's response forces a rebuild and release of every client. Fix: each consumer keeps its own records for the fields it reads.
+
+## Checklist
+
+- [ ] Every outbound call has a connect timeout and a read timeout set from the callee's measured latency.
+- [ ] Clients come from `@ImportHttpServices` or Boot's `RestClient.Builder`, never `RestClient.create()`.
+- [ ] 4xx, 5xx and no-response cases each map to a distinct, documented status for your own caller.
+- [ ] Error bodies returned to clients contain no internal URLs or stack traces.
+- [ ] Any call that may be retried carries an idempotency key the callee honours.
+- [ ] API changes are additive, or go through add, migrate, remove across releases.
+- [ ] No user request makes a call per item of a list; batch endpoints exist where needed.
+- [ ] One trace id follows a request across every service it touches.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Inventory is stopped. Orders uses the client from this lesson without the catch for ResourceAccessException. What does a client of orders see?",
+      options: [
+        "503, because Spring maps connection errors to Service Unavailable",
+        "500, because the unhandled ResourceAccessException reaches Spring's default error handling",
+        "A 2 second wait, then 504",
+        "409, because the reservation failed",
+      ],
+      answer: 1,
+      why: "Spring has no default mapping for ResourceAccessException, so it becomes a 500. The refused connection fails immediately, so there is no timeout wait either.",
+    },
+    {
+      q: "Orders' read-timeout is 2s. Inventory takes 3s to reserve and then commits the reservation. What is the state afterwards?",
+      options: [
+        "No reservation, because orders gave up",
+        "A reservation in inventory for an order that orders rejected with 503",
+        "Inventory rolls back because the connection closed",
+      ],
+      answer: 1,
+      why: "The timeout only stops orders waiting. Inventory finishes its work regardless, so the two services now disagree until a retry with the same key, or a cleanup, resolves it.",
+    },
+    {
+      q: "A colleague builds the inventory client with RestClient.create(\"http://inventory\") inside OrderService. In production, traces for checkout end at orders. Why?",
+      options: [
+        "Inventory does not support W3C trace context",
+        "Sampling is set to 10%",
+        "The hand-built RestClient skips Boot's builder, so no observation adds the traceparent header",
+        "@HttpExchange clients cannot propagate headers",
+      ],
+      answer: 2,
+      why: "Trace propagation comes from the observation Boot registers on its RestClient.Builder. A client created directly has none, and also ignores the spring.http timeout properties.",
+    },
+    {
+      q: "The orders page lists 50 orders and shows live stock for each by calling GET /stock/{sku} once per line. At a 1 ms round trip and three lines per order, what is the minimum added latency if the calls are sequential?",
+      options: ["About 3 ms", "About 50 ms", "About 150 ms", "None, HTTP/1.1 keeps the connection open"],
+      answer: 2,
+      why: "50 orders times 3 lines is 150 sequential round trips at 1 ms each. Keep-alive saves the connection setup, not the round trips; a batch endpoint makes it one call.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [HTTP Service Interface Clients](https://docs.spring.io/spring-boot/reference/io/rest-client.html), Spring Boot reference. `@ImportHttpServices`, group properties and the `RestClient` request factory choice.
+- [REST Clients](https://docs.spring.io/spring-framework/reference/integration/rest-clients.html), Spring Framework reference. `RestClient`, `@HttpExchange` method arguments and the HTTP service registry.
+- [gRPC](https://docs.spring.io/spring-boot/reference/io/grpc.html), Spring Boot reference. The server and client starters, channels and testing support.
+- [Tracing](https://docs.spring.io/spring-boot/reference/actuator/tracing.html), Spring Boot reference. Sampling, propagation and log correlation.
+- [OpenAPI Specification](https://spec.openapis.org/oas/latest.html). The format most HTTP API contracts are written in.

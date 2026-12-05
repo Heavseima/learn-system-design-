@@ -1,0 +1,77 @@
+export const reviewed = "2026-12";
+
+Use this sheet after you have written down the feature's access patterns, its consistency needs per operation, and its size and write rate with arithmetic, in that order; [choosing a datastore](/learn/data/choosing-a-datastore) teaches the method. Find the row whose access pattern matches your most important query, read what you give up and the failure you sign up for, then check the consistency table before you trust the store with an invariant. Examples are named with the description their own documentation gives, checked in December 2026; behaviour is version-sensitive, so confirm it in the docs for the version you run.
+
+## Access pattern to store type
+
+| Access pattern | Store type | Examples, as their docs describe them | What you give up | Failure mode you sign up for |
+| --- | --- | --- | --- | --- |
+| Lookup by key at high rates | Key-value | Amazon DynamoDB, "a serverless, fully managed, distributed NoSQL database" | Queries you did not design the key for; joins | A new access pattern means a new index or a backfill; hot keys throttle |
+| Relational queries with transactions | Relational | PostgreSQL, MySQL | Horizontal write scale without sharding | One primary is the write ceiling and the blast radius for a bad query |
+| Flexible documents read and written as a unit | Document | MongoDB, "a document database" storing "JSON-like documents"; or Postgres `jsonb` | Cheap joins across documents | Duplicated data drifts; unbounded arrays grow documents without limit |
+| Range scan by time within a key, very high write rates | Wide-column | Apache Cassandra, "an open source NoSQL distributed database" | Joins, ad hoc queries, cheap deletes | Tombstones from deletes slow reads; a bad partition key makes hot or huge partitions |
+| Full-text search with relevance and facets | Search engine | OpenSearch, "a search and analytics engine built on Apache Lucene"; Elasticsearch | Transactions; it is a derived copy | The index drifts from the source; mapping changes need a reindex |
+| Analytics over large scans | Columnar (OLAP) | ClickHouse, "a column-oriented SQL database management system" for online analytical processing | Fast single-row updates and deletes; multi-statement transactions | Reports lag behind the source; row-level updates and deletes are expensive |
+
+| Access pattern | Store type | Examples, as their docs describe them | What you give up | Failure mode you sign up for |
+| --- | --- | --- | --- | --- |
+| Graph traversals over many hops | Graph | Neo4j, "a native graph database" | Whole-graph scans and aggregates | Supernodes with millions of edges make traversals explode |
+| Time series: append, downsample, expire by age | Time-series | TimescaleDB, a PostgreSQL extension; Prometheus for metrics | Updates and arbitrary joins | High label cardinality multiplies series and memory |
+| Vector similarity on embeddings | Vector index | The pgvector extension for Postgres (HNSW and IVFFlat indexes); dedicated vector stores | Exact answers; recall is traded for speed | Filters applied after an approximate index scan return fewer rows than the `LIMIT` |
+| Large blobs: files, images, backups | Object storage | Amazon S3, "an object storage service" | Partial in-place updates; per-request latency of a database | Object metadata kept in a database drifts from the objects; an access-policy mistake exposes data |
+| Queues and streams of events | Log or queue | Apache Kafka, "an open-source distributed event streaming platform"; Amazon SQS | Queries over the data; global ordering | Consumer lag, poison messages, duplicates on redelivery |
+| Caching hot reads | In-memory key-value | Redis, "the Redis in-memory data store" in its docs; Valkey; Memcached | Durability you can count on; a system of record | Stampedes on expiry; the database cannot survive the cache being empty |
+
+Sources for the descriptions: each product's own documentation (DynamoDB developer guide "What is Amazon DynamoDB?", MongoDB manual, cassandra.apache.org, opensearch.org, ClickHouse docs, Neo4j "What is Neo4j?", Amazon S3 user guide, kafka.apache.org, redis.io docs). Related lessons: [object storage](/learn/data/object-storage), [search, analytics and CDC](/learn/data/search-analytics-cdc), [embeddings and vector search](/learn/ai-systems/vector-search), [queues and streams](/learn/distributed/queues-and-streams), [caching strategies](/learn/scaling/caching-strategies).
+
+## Consistency and transactions by store
+
+What each store documents by default and what it offers if you ask. "Default" is the behaviour you get without changing a setting or an API flag.
+
+| Store | Default read behaviour | Transactions | Source and note |
+| --- | --- | --- | --- |
+| PostgreSQL | Read Committed: each statement sees data committed before it began | Multi-statement ACID; Repeatable Read and Serializable available | PostgreSQL docs, "Transaction Isolation". Read Committed allows lost updates in read-modify-write code |
+| DynamoDB | Eventually consistent reads | Strongly consistent reads on request for tables and local secondary indexes, not global secondary indexes; `TransactWriteItems` up to 100 actions, 4 MB, one account and Region | DynamoDB developer guide, "Read consistency" and transactions pages. The 100-action limit dates from September 2022 |
+| MongoDB | Single-document writes are atomic | Multi-document ACID transactions on replica sets since 4.0 and sharded clusters since 4.2; not on standalone servers | MongoDB manual, transactions. Default transaction lifetime limit is 60 seconds |
+| Cassandra | Tunable consistency level per operation | Lightweight transactions (compare-and-set using Paxos) within a single partition | Cassandra architecture docs, "Guarantees". Lightweight transactions do not span partitions |
+| Redis | Single commands are atomic; replicas are asynchronous | `MULTI`/`EXEC` runs queued commands in sequence without interleaving, with no rollback if one fails at run time; `WATCH` aborts on conflict | redis.io, "Transactions" and `WAIT`: "WAIT does not make Redis a strongly consistent store" |
+| Elasticsearch, OpenSearch | Near real-time: new documents become searchable after a refresh | No multi-document transactions | Elastic docs: `index.refresh_interval` defaults to 1 s (5 s on Elastic Cloud Serverless); idle shards skip refreshes after 30 s without searches |
+| ClickHouse | Reads see inserted parts once written | One `INSERT` into one partition, as a single block, is ACID; multi-statement transactions are experimental with restrictions | ClickHouse docs, "Transactional (ACID) support" |
+| Neo4j | Read committed | ACID transactions | Neo4j operations manual, "Database internals and transactional behavior" |
+| Amazon S3 | Strong read-after-write for PUT and DELETE of objects, in all Regions | None across objects | Amazon S3 user guide. Strong consistency since December 2020 |
+| Kafka | Order is per partition only | Transactions give atomic writes across partitions and exactly-once processing within Kafka; consumers need `read_committed` | Kafka documentation, delivery semantics. Effects outside Kafka still need idempotency |
+| Amazon SQS | Standard: at-least-once delivery, best-effort ordering | FIFO: ordering and exactly-once processing per message group | SQS developer guide, "Amazon SQS queue types" |
+
+Two rules hold across the table. A transaction never spans two stores, so an invariant must live in one store that can enforce it ([transactions and isolation](/learn/data/transactions-and-isolation), [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas)). And "strongly consistent" in one vendor's docs is not the same guarantee as in another's; read the definition next to it ([consistency models](/learn/data/consistency-models)).
+
+## Postgres until proven otherwise
+
+For a new product the default is one managed Postgres. Its built-in types and common extensions cover several rows of the first table: `jsonb` with GIN indexes for documents, `tsvector` full-text search for a catalogue search box, pgvector for embeddings, and declarative partitioning by time so old data is dropped a partition at a time. "Until proven otherwise" means you name the proof:
+
+| Signal you have outgrown it | How you confirm it | First fix before a new store |
+| --- | --- | --- |
+| Write throughput is the ceiling | Primary CPU or WAL write rate saturated after indexes and batching are tuned | Batch writes, drop unused indexes, move append-only data out |
+| One table dominates and grows without bound | A single table is most of the database and vacuum cannot keep up | Partition by time and drop old partitions |
+| Restore time breaks the recovery objective | Timed restore of the largest database | Split by tenant or domain |
+| Analytical scans hurt transactions | Long reporting queries in the slow log during peak | Read replica for reports, then a columnar store |
+| Search needs exceed full-text search | Product asks for typo tolerance, synonyms, facets on many fields | Dedicated search fed by CDC |
+| Writes must be accepted in several regions at once | A product requirement, not a preference | A store built for multi-region writes |
+
+Restore time is the signal teams find last. At an assumed 500 MB/s restore throughput, a 2 TB database takes `2,000,000 MB / 500 MB/s = 4,000 s`, about 67 minutes, before any WAL replay. Time a real restore. The order of fixes before any of these is in [scaling the database, in order](/learn/scaling/scaling-the-database).
+
+## Before you add a second datastore
+
+Ask each question and write the answer in the design doc. A "no" or a blank is a reason to wait.
+
+| Question | Why it matters |
+| --- | --- |
+| Can you name the access pattern the current store cannot serve, in one sentence, with its latency or cost target? | "Listing search needs typo tolerance and facets on 30 attributes" is a reason; "it is more scalable" is not |
+| Have you measured the current store failing it, after the first fix in the table above? | Most signals have a cheaper fix inside Postgres |
+| Is the new store the system of record or a derived copy? | Derived copies must be rebuildable from the source; test the rebuild |
+| How will data reach it: CDC, an outbox, or a dual write? | Dual writes from application code drift; feed derived stores from the change log |
+| What lag will readers see, and is that acceptable for each read? | Search and analytics copies lag by seconds or more |
+| Who is on call for it, and who is their backup? | Count stores against people who can run them |
+| Have you timed a restore of it into a fresh environment? | You learn the real recovery time during the incident otherwise |
+| Which security, backup, upgrade and audit procedures does it add? | Each store carries a fixed cost that does not shrink with its data |
+
+Polyglot persistence is often the right end state and rarely the right start. Every derived store is a pipeline to build and a lag to monitor; [search, analytics and change data capture](/learn/data/search-analytics-cdc) covers feeding them safely, and the [quorum lab](/labs/quorum) shows what tunable consistency trades.

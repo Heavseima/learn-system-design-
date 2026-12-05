@@ -1,0 +1,462 @@
+export const reviewed = "2026-12";
+
+A new engineer joins the order service team. The README says "install Postgres, create a user, start Redis, export six variables, then run the jar", and on day one they lose an afternoon to a Postgres version mismatch and a password typo. The ticket you are handed: one command that brings up the service with exactly the database and cache it needs, the same way on every laptop and in CI.
+
+By the end you will have that: a `compose.yaml` that starts the order service, Postgres and Redis, waits until each one is actually ready, keeps the database across restarts, and keeps the password out of the file. Written against Docker Engine 29.10 and Docker Compose 5.8 (the outputs below were captured on Engine 29.9 and Compose 5.7), with `postgres:19-alpine`, `redis:8-alpine` and `eclipse-temurin:25-jre`.
+
+The service is the order service from [building REST controllers](/learn/spring-core/rest-controllers), packaged as an image. You do not need to have built it yourself: the hands-on generates it.
+
+## What Compose is for, and what it is not
+
+Compose reads one YAML file that describes a set of containers (services), the networks between them and the volumes they keep, and makes the running state match it. `docker compose up` creates what is missing, recreates what changed and leaves the rest alone. That makes the file a reproducible environment you can commit: the versions, ports and wiring live in Git instead of in someone's shell history.
+
+It is a single-host tool. It does not reschedule containers onto another machine when one dies, roll out a new version without downtime, or scale on load. Those are an orchestrator's jobs, covered in [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services). Use Compose for local development, integration tests in CI and small single-machine tools; do not stretch it into production orchestration.
+
+Three conventions are current as of December 2026, all from the Compose documentation on docs.docker.com:
+
+- **The file is `compose.yaml`.** Compose still finds `docker-compose.yml`, but `compose.yaml` is the preferred name.
+- **No top-level `version:` key.** Compose implements the Compose Specification, treats `version` as obsolete and prints a warning if you keep it.
+- **The command is `docker compose`**, a plugin of the Docker CLI. The old standalone Python `docker-compose` binary is long retired; if a tutorial uses the hyphen, translate it.
+
+## Services, images and build
+
+Each entry under `services:` becomes one or more containers. A service either names an `image` to pull or has a `build` section that builds one from a Dockerfile. Use `image:` for things you consume (Postgres, Redis) and `build:` for the thing you are developing. Giving a built service an `image:` name as well tags the result, so `docker image ls` shows `orders:dev` instead of a generated name.
+
+The order service needs an image first. In `Dockerfile`, in the project root (the reasoning behind each line is in [writing good Dockerfiles](/learn/containers/writing-dockerfiles), and layered jars in [packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers)):
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM eclipse-temurin:25-jdk AS build
+WORKDIR /src
+COPY .mvn .mvn
+COPY mvnw pom.xml ./
+COPY src src
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -q -DskipTests package
+
+FROM eclipse-temurin:25-jre
+WORKDIR /app
+COPY --from=build /src/target/orders-0.0.1-SNAPSHOT.jar app.jar
+USER ubuntu
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+The `eclipse-temurin:25-jre` image is based on Ubuntu 26.04, which ships an unprivileged `ubuntu` user with uid 1000, so the JVM does not run as root.
+
+## Wiring: ports, environment, networks and DNS
+
+Here is the first half of `compose.yaml`, the application service:
+
+```yaml
+services:
+  app:
+    build: .
+    image: orders:dev
+    ports:
+      - "127.0.0.1:${ORDERS_PORT:-8080}:8080"
+    env_file: orders.env
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/orders
+      SPRING_DATASOURCE_USERNAME: orders
+      SPRING_DATA_REDIS_HOST: cache
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+    secrets:
+      - source: db_password
+        target: spring.datasource.password
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+```
+
+What each part does underneath:
+
+- **`ports`** publishes container port 8080 on the host's loopback address only. Without the `127.0.0.1:` prefix it would listen on every interface, reachable from the café Wi-Fi. `${ORDERS_PORT:-8080}` is interpolation: Compose substitutes it from your shell or from a `.env` file next to `compose.yaml` before it does anything else, so a colleague with something on 8080 can set `ORDERS_PORT=8090` without editing the file. [Container networking and storage](/learn/containers/container-networking-and-storage) shows how a published port works.
+- **`environment`** and **`env_file`** both set variables inside the container. `env_file: orders.env` reads `KEY=value` lines from that file; entries under `environment` win when both set the same key. Do not confuse `env_file` with `.env`: the `.env` file feeds interpolation in the YAML, `env_file` feeds the container.
+- **Service-name DNS.** Compose creates a network for the project, named `<project>_default`, and attaches every service to it. Docker's embedded DNS server answers each service name with that container's address, so `db` in the JDBC URL resolves to the Postgres container. Spring Boot maps `SPRING_DATASOURCE_URL` to `spring.datasource.url` through relaxed binding, so no application code changes.
+- **`configtree:/run/secrets/`** tells Spring Boot to read every file in that directory as a property named after the file. Mounting the secret with `target: spring.datasource.password` turns the file into exactly that property.
+
+The project name defaults to the directory name. Pass `-p name` or set a top-level `name:` to run two copies side by side.
+
+## Started is not ready: depends_on and health checks
+
+Compose starts services in dependency order, but by default it waits only until a dependency's container is running. The Compose documentation puts it plainly: Compose "does not wait until a container is ready, only until it's running." A fresh Postgres container is running for several seconds before it accepts a connection:
+
+```text
+psql: error: connection to server at "127.0.0.1", port 5432 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+127.0.0.1:5432 - no response
+```
+
+That is `psql` and `pg_isready` run inside a Postgres container less than a second after `docker run`. A health check closes the gap. Docker runs the `test` command inside the container every `interval`; after `retries` consecutive failures the container is `unhealthy`, and failures during `start_period` do not count. `depends_on` with `condition: service_healthy` makes Compose hold the dependent service until the check passes.
+
+The second half of `compose.yaml`:
+
+```yaml
+  db:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: orders
+      POSTGRES_DB: orders
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "orders", "-d", "orders"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  cache:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+```
+
+The Postgres check uses `-h 127.0.0.1` on purpose. On first start the image runs a temporary server on the Unix socket only while it creates the user and database, then restarts it; a socket check can pass during that window, a TCP check cannot. The [Compose exercise](/practice/containerize-and-compose) works through that trap on a Node service.
+
+The app's own check exists so that `docker compose up --wait` and anything that depends on the app know when it can serve. The `eclipse-temurin` image has neither `curl` nor `wget`, so the check opens a TCP connection with bash's `/dev/tcp`, sends a minimal HTTP request to Actuator's health endpoint and looks for `UP`. That avoids installing a package into the image only for a probe.
+
+| `depends_on` condition | Waits until | Use for |
+| --- | --- | --- |
+| `service_started` (the short list form) | The container is running | Dependencies the app retries on its own |
+| `service_healthy` | The dependency's health check passes | Databases, caches, brokers |
+| `service_completed_successfully` | The container exits with status 0 | One-shot jobs: migrations, seed data |
+
+<ArchDiagram
+  title="The order service stack on one Compose network"
+  nodes={[
+    { id: "host", label: "Your laptop", kind: "client", col: 1, row: 2, note: "127.0.0.1:8080" },
+    { id: "app", label: "app (orders:dev)", kind: "service", col: 2, row: 2, note: "waits for healthy" },
+    { id: "db", label: "db (Postgres 19)", kind: "database", col: 3, row: 1, note: "pg_isready over TCP" },
+    { id: "cache", label: "cache (Redis 8)", kind: "cache", col: 3, row: 3, note: "redis-cli ping" },
+    { id: "volume", label: "db-data volume", kind: "storage", col: 4, row: 1, note: "survives down" },
+  ]}
+  edges={[
+    { from: "host", to: "app", label: "HTTP", both: true },
+    { from: "app", to: "db", label: "db:5432", via: "v", both: true },
+    { from: "app", to: "cache", label: "cache:6379", via: "v", both: true },
+    { from: "db", to: "volume", label: "mount", both: true },
+  ]}
+  groups={[{ label: "network orders_default", col: 2, row: 1, cols: 2, rows: 3 }]}
+  steps={[
+    { title: "Dependencies first", text: "Compose creates the network and the volume, then starts db and cache, which have no dependencies. Postgres finds an empty volume and runs its first-time initialisation.", path: ["volume", "db"] },
+    { title: "Health gate opens", text: "Compose polls both health checks. Only when db and cache report healthy does it start app, so the first connection attempt finds a database that accepts it.", path: ["db", "app", "cache"] },
+    { title: "A request", text: "curl reaches the published loopback port, Docker forwards it to the app container, and the app resolves db and cache through Docker's DNS on the project network.", path: ["host", "app", "db", "volume"] },
+    { title: "down, then down -v", text: "down removes the containers and the network; the volume and its tables remain. down -v also deletes the volume, and the next up starts from an empty database.", path: ["app", "db", "volume"] },
+  ]}
+  caption="Only the app is published, and only on loopback; Postgres and Redis are reachable by name from inside the network and from nowhere else."
+/>
+
+## Volumes, secrets and the rest of the file
+
+The end of `compose.yaml` declares the volume and the secret:
+
+```yaml
+volumes:
+  db-data:
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+```
+
+**Named volumes.** `db-data` is created once, as `<project>_db-data`, and outlives every container that mounts it. From Postgres 18 the official image expects the volume at `/var/lib/postgresql` (it keeps data in a version-specific subdirectory), not at the old `/var/lib/postgresql/data`. Redis has no volume on purpose: here it is a cache, and starting empty is correct.
+
+**Secrets.** Compose mounts each secret as a file under `/run/secrets/`. The Postgres image reads any variable ending in `_FILE` from that path, and the app reads its copy through the config tree. The password never appears in `compose.yaml`, in `docker inspect`, or in `env` inside the container; the Compose documentation gives the reason: environment variables are visible to every process and easily end up in logs. Add `secrets/` and `.env` to `.gitignore` and `.dockerignore`, and commit a `secrets/README` that says how to generate the file. In CI, write the file from the CI system's secret store before `up`.
+
+<Callout kind="failure">
+Postgres reads `POSTGRES_PASSWORD_FILE` only when it initialises an empty volume. Change the file later and the database keeps the old password, so the app fails with `password authentication failed for user "orders"`. Locally, `down -v` and start again; anywhere that matters, change it with `ALTER ROLE`.
+</Callout>
+
+## Profiles and overrides: one file, several uses
+
+**Profiles** keep optional services in the same file without starting them every time. Add a database browser that only runs when asked for, at the end of the `services:` section:
+
+```yaml
+  adminer:
+    image: adminer:5
+    profiles: [tools]
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+```
+
+`docker compose up` ignores it; `docker compose --profile tools up -d` starts it as well. A service without `profiles` is always on.
+
+**Overrides** layer a second file over the first. When you run `docker compose` with no `-f`, it reads `compose.yaml` and then `compose.override.yaml` if it exists, and merges them: `environment` entries are merged by key, `ports` lists are concatenated, and `volumes` are merged by container path. Put developer conveniences there. In `compose.override.yaml`:
+
+```yaml
+services:
+  app:
+    environment:
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_WEB: DEBUG
+    develop:
+      watch:
+        - action: rebuild
+          path: ./src
+        - action: rebuild
+          path: pom.xml
+
+  db:
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+```
+
+The `db` additions publish Postgres to your IDE and bind-mount a folder of seed scripts, which the image runs on first initialisation. `develop.watch` is Compose's file watcher, started with `docker compose up --watch`. It has three actions: `sync` copies changed files into the running container (for interpreters with hot reload), `sync+restart` copies and restarts the container, and `rebuild` builds a new image and replaces the container. A compiled Spring Boot jar needs `rebuild`; expect each save to cost a Maven build. Many Java teams instead run only `db` and `cache` in Compose and the application from the IDE, which keeps the debugger and DevTools.
+
+**CI** wants the base file only. Naming a file with `-f` replaces the default list, so `docker compose -f compose.yaml up` skips the override: no published database port, no watch, nothing a developer added for comfort.
+
+## The commands you use every day
+
+| Command | What it does |
+| --- | --- |
+| `docker compose up -d --wait` | Create or update everything, return when all services are running or healthy |
+| `docker compose ps` | List the project's containers with state, health and ports |
+| `docker compose logs -f app` | Follow one service's logs (omit the name for all) |
+| `docker compose exec db psql -U orders` | Run a command in a running container |
+| `docker compose up -d --build app` | Rebuild one image and recreate only that service |
+| `docker compose down` | Remove containers and the project network; volumes stay |
+| `docker compose down -v` | Also delete named volumes declared in the file and anonymous volumes: your database is gone |
+
+Volumes declared `external: true` are never removed, even by `down -v`.
+
+## Hands-on
+
+You need Docker Engine 29 with the Compose plugin (or Docker Desktop) and `curl`; the JDK runs inside the build image. About 20 minutes, most of it the first image build.
+
+1. Generate the order service with the dependencies Compose will wire up (Actuator for the health endpoint, JDBC with the PostgreSQL driver, and Redis), then add the exemplar's code:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,actuator,jdbc,postgresql,data-redis -o orders.zip
+unzip orders.zip -d orders
+cd orders
+```
+
+Copy the Java files from [building REST controllers](/learn/spring-core/rest-controllers) into `src/main/java/com/example/orders/`. The service keeps its in-memory repository; the JDBC and Redis starters are there so Spring Boot opens real connections and its health endpoint reports on both.
+
+2. Create `Dockerfile` from the section above, and a `.dockerignore` so build output and secrets never reach the builder:
+
+```bash
+printf 'target\nsecrets\n.env\n' > .dockerignore
+```
+
+3. Create `compose.yaml` from its four blocks above, in order: the `app` service, the `db` and `cache` services, the `adminer` service, then the top-level `volumes` and `secrets`. Create the environment file and the secret:
+
+```bash
+printf 'MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS=always\n' > orders.env
+mkdir -p secrets
+openssl rand -hex 24 > secrets/db_password.txt
+```
+
+4. Build and start, and watch the health gate:
+
+```bash
+docker compose up -d --build --wait
+```
+
+After the build output you should see the dependencies go healthy before the app starts (trimmed):
+
+```text
+ Container orders-cache-1 Started
+ Container orders-cache-1 Waiting
+ Container orders-db-1 Started
+ Container orders-db-1 Waiting
+ Container orders-cache-1 Healthy
+ Container orders-db-1 Healthy
+ Container orders-app-1 Starting
+ Container orders-app-1 Started
+ Container orders-app-1 Waiting
+ Container orders-app-1 Healthy
+```
+
+5. Check state and health:
+
+```bash
+docker compose ps
+curl -s localhost:8080/actuator/health
+```
+
+```text
+NAME             IMAGE                COMMAND                  SERVICE   CREATED          STATUS                    PORTS
+orders-app-1     orders:dev           "java -jar app.jar"      app       13 seconds ago   Up 6 seconds (healthy)    127.0.0.1:8080->8080/tcp
+orders-cache-1   redis:8-alpine       "docker-entrypoint.s…"   cache     13 seconds ago   Up 12 seconds (healthy)   6379/tcp
+orders-db-1      postgres:19-alpine   "docker-entrypoint.s…"   db        13 seconds ago   Up 12 seconds (healthy)   5432/tcp
+{"components":{"db":{"details":{"database":"PostgreSQL","validationQuery":"isValid()"},"status":"UP"},...,"redis":{"details":{"version":"8.12.1"},"status":"UP"},...},"status":"UP"}
+```
+
+Only the app has a host port. `docker compose logs db` shows the first-run sequence: `PostgreSQL init process complete; ready for start up.` followed by `database system is ready to accept connections`.
+
+6. Connect to Postgres through its service name, from a throwaway client container on the project network, and write a row:
+
+```bash
+docker run --rm --network orders_default -e PGPASSWORD="$(cat secrets/db_password.txt)" postgres:19-alpine psql -h db -U orders -d orders -c "CREATE TABLE notes (id int PRIMARY KEY, body text)" -c "INSERT INTO notes VALUES (1, 'survives down')" -c "SELECT inet_server_addr(), * FROM notes"
+```
+
+```text
+CREATE TABLE
+INSERT 0 1
+ inet_server_addr | id |     body
+------------------+----+---------------
+ 172.30.0.3       |  1 | survives down
+(1 row)
+```
+
+`db` resolved to the container's address on the project network (yours will differ). The same command without `--network` fails with `could not translate host name "db" to address: Name does not resolve`.
+
+7. Destroy the containers and recreate them, then read the row back:
+
+```bash
+docker compose down
+docker volume ls
+docker compose up -d --wait
+docker run --rm --network orders_default -e PGPASSWORD="$(cat secrets/db_password.txt)" postgres:19-alpine psql -h db -U orders -d orders -c "SELECT * FROM notes"
+```
+
+`down` removes the three containers and `orders_default`, but `docker volume ls` still lists `orders_db-data`, and the query returns `1 | survives down`.
+
+8. Now remove the volume too, and repeat the query:
+
+```bash
+docker compose down -v
+docker compose up -d --wait
+docker run --rm --network orders_default -e PGPASSWORD="$(cat secrets/db_password.txt)" postgres:19-alpine psql -h db -U orders -d orders -c "SELECT * FROM notes"
+```
+
+```text
+ERROR:  relation "notes" does not exist
+```
+
+Finish with `docker compose down -v` to clean up.
+
+### Using the same file in CI
+
+An integration-test job runs the same stack and the tests against it. In a GitHub Actions step, or any CI shell:
+
+```bash
+openssl rand -hex 24 > secrets/db_password.txt
+docker compose -f compose.yaml up -d --build --wait --wait-timeout 180
+./mvnw -q verify
+docker compose -f compose.yaml logs --no-color > compose.log
+docker compose -f compose.yaml down -v
+```
+
+`--wait-timeout` turns a dependency that never becomes healthy into a failed step instead of a hung job. Run the last two lines even when tests fail (an `if: always()` step in GitHub Actions) so you keep the logs and free the runner. Tests in a Spring project can also start the same images themselves with Testcontainers, covered in [testing Spring applications](/learn/spring-core/testing-spring-applications).
+
+## Common mistakes
+
+**Short-form `depends_on` with a database.** Symptom: the first run after `down -v` fails with `Connection to db:5432 refused` or the app's first requests return 500, and the second `up` works. Fix: `condition: service_healthy` and a health check that tests over TCP.
+
+**`localhost` in a connection string.** Symptom: `Connection to localhost:5432 refused` from the app, while `psql` on your laptop connects fine. Inside a container, `localhost` is the container itself. Fix: use the service name, `db`.
+
+**Publishing database ports in the base file.** Symptom: Postgres on `0.0.0.0:5432` on every developer laptop and CI runner, and a clash with a locally installed Postgres: `Bind for 0.0.0.0:5432 failed: port is already allocated`. Fix: publish only what a human needs, in the override, on `127.0.0.1`.
+
+**`down -v` as a reflex.** Symptom: the seed data and the test orders you spent an hour creating are gone. `-v` deletes named volumes. Fix: use plain `down` day to day; reach for `-v` when you want a clean database.
+
+**Credentials in `compose.yaml`.** Symptom: `POSTGRES_PASSWORD: secret123` in Git history forever, then copied into a staging file. Fix: a secret file that is ignored by Git, or variables injected by the CI secret store.
+
+**A leftover `version:` line.** Symptom: every command prints a warning ending in "the attribute `version` is obsolete, it will be ignored, please remove it to avoid potential confusion". Fix: delete the line.
+
+**Wrong Postgres volume path on 18 and later.** Symptom: a volume at `/var/lib/postgresql/data` makes the container exit with status 1, and the log says the suggested configuration for 18+ is a single mount at `/var/lib/postgresql`. Fix: mount there.
+
+<Callout kind="production">
+A Compose file is a good specification of what a service needs: images, variables, dependencies, health checks. Teams moving to Kubernetes often translate it by hand into manifests. The concepts map (service to Deployment and Service, health check to probes, secret to Secret), but the scheduling, rollout and networking behaviour do not, so treat it as a checklist, not a conversion.
+</Callout>
+
+## Checklist
+
+- [ ] The file is `compose.yaml` with no `version:` key, and `docker compose config` prints no warnings.
+- [ ] Every image is pinned to at least a major version (`postgres:19-alpine`), never `latest`.
+- [ ] Every stateful dependency has a health check, and dependents use `condition: service_healthy`.
+- [ ] Only services a human needs are published, on `127.0.0.1`, and databases publish nothing in the base file.
+- [ ] Data that must survive `down` lives in a named volume at the path the image documents.
+- [ ] No password or token is in the file or in Git; secrets come from ignored files or the CI secret store.
+- [ ] Optional tools sit behind a profile, and developer conveniences live in `compose.override.yaml`.
+- [ ] CI runs `docker compose -f compose.yaml up --wait --wait-timeout`, then the tests, then `down -v` even on failure.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The app lists depends_on: [db] in short form. After docker compose down -v and up, the app logs Connection to db:5432 refused once, then works after a restart. What is going on?",
+      options: [
+        "The db service name is not resolvable until the second start",
+        "Compose started the app as soon as the Postgres container was running, before Postgres accepted connections",
+        "down -v deleted the network, and it takes a restart to recreate",
+        "The password secret is only mounted on the second start",
+      ],
+      answer: 1,
+      why: "The short form waits for service_started only. On an empty volume Postgres spends seconds initialising, so the first connection fails. A health check plus condition: service_healthy fixes it. DNS works from the first start.",
+    },
+    {
+      q: "You run docker compose -f compose.yaml up in CI. Which settings from compose.override.yaml apply?",
+      options: [
+        "All of them, because the override is always merged",
+        "Only the environment entries",
+        "None, because naming a file with -f replaces the default file list",
+        "All of them except develop.watch",
+      ],
+      answer: 2,
+      why: "Compose reads compose.override.yaml automatically only when you do not pass -f. Naming files explicitly is how CI excludes developer conveniences such as a published database port.",
+    },
+    {
+      q: "A colleague changes secrets/db_password.txt and runs docker compose up -d. The app now fails with password authentication failed for user orders. Why?",
+      options: [
+        "Postgres read POSTGRES_PASSWORD_FILE only when it initialised the volume, so the database still has the old password",
+        "Compose caches secrets and needs --build",
+        "Spring Boot cannot read secrets that change",
+        "The secret file needs to be mode 600",
+      ],
+      answer: 0,
+      why: "The image applies the password at initialisation of an empty data directory. The app now reads the new value but the role still has the old one. Reset locally with down -v, or change the role with ALTER ROLE.",
+    },
+    {
+      q: "Which command deletes the orders_db-data volume?",
+      options: [
+        "docker compose down",
+        "docker compose stop",
+        "docker compose rm -f",
+        "docker compose down -v",
+      ],
+      answer: 3,
+      why: "down removes containers and networks only. -v also removes named volumes declared in the file and anonymous volumes. External volumes survive even that.",
+    },
+    {
+      q: "The app's JDBC URL is jdbc:postgresql://localhost:5432/orders, and db publishes 127.0.0.1:5432:5432. psql from your laptop works; the app gets Connection refused. What is the fix?",
+      options: [
+        "Publish 0.0.0.0:5432 instead of 127.0.0.1",
+        "Point the URL at db:5432, the service name on the project network",
+        "Add depends_on so the database starts first",
+        "Run the app with network_mode: bridge",
+      ],
+      answer: 1,
+      why: "Inside the app container localhost is the app container, where nothing listens on 5432. The published port is on the host's loopback, not the container's. The service name resolves to the database container through Docker's DNS.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Compose file reference](https://docs.docker.com/reference/compose-file/), Docker documentation. Every service attribute, including `healthcheck`, `depends_on`, `secrets` and `develop`.
+- [Control startup order](https://docs.docker.com/compose/how-tos/startup-order/), Docker documentation. The three `depends_on` conditions and the running-versus-ready distinction.
+- [Use Compose Watch](https://docs.docker.com/compose/how-tos/file-watch/), Docker documentation. The `sync`, `sync+restart` and `rebuild` actions with examples.
+- [Merge Compose files](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/), Docker documentation. How `compose.override.yaml` is merged, field by field.
+- [Postgres official image](https://hub.docker.com/_/postgres), Docker Hub. The `_FILE` variables, initialisation scripts and the data directory change in Postgres 18.

@@ -1,0 +1,507 @@
+export const reviewed = "2026-12";
+
+The order service now does two jobs. It takes orders, and it decides whether there is stock to fill them. The inventory team wants to ship stock changes twice a day without waiting for the orders release, and someone has proposed "splitting inventory into a microservice". Before anyone creates a repository, you are asked whether that is the right move and, if it is, how to do it without breaking checkout.
+
+By the end you will have the [order service from the REST lesson](/learn/spring-core/rest-controllers) restructured into two modules, `order` and `inventory`, with a test that fails the build when one module reaches into the other's internals. You will have seen that test fail for real. Written against Spring Boot 4.2.0 (Spring Framework 7.1), Spring Modulith 2.2.0 and Java 25.
+
+## What a split buys, and what it costs
+
+A microservice is a separately deployed process that owns its data and is reached only over the network. That one property, a process boundary, is the source of every benefit and every cost.
+
+| | What you get | What you pay |
+| --- | --- | --- |
+| Deploys | Inventory ships without an orders release | Two pipelines, two versions in production at once, API compatibility rules |
+| Scaling | Scale the hot service alone | More instances, more connection pools, more memory overhead per JVM |
+| Team autonomy | One team owns one codebase and its on-call | Cross-team changes now need a contract and coordination |
+| Fault isolation | A memory leak in inventory does not kill orders | Orders must survive inventory being slow or down, which needs timeouts and fallbacks |
+| Data | Each service picks its own schema and store | No joins, no foreign keys, no single transaction across both |
+| Debugging | Smaller codebases | A request spans processes, so you need tracing to follow it |
+
+The costs arrive on day one. The benefits arrive only when the teams and the release cadence are big enough to need them. A method call takes nanoseconds and cannot partially fail. A round trip inside a data centre costs about half a millisecond (the figure in the latency table credited to Jeff Dean), and a remote call can time out after the other side has already done the work.
+
+Martin Fowler's "Monolith First" essay makes the same argument from experience: most successful microservice systems he saw started as a monolith that grew too big, and most systems built as microservices from scratch ran into trouble. The honest default for a team of under a dozen engineers is a **well-structured monolith**: one deployable, with internal boundaries strict enough that you could split it later.
+
+<Callout kind="decision">
+Split when a specific, current pain needs a process boundary: a team blocked by another team's release train, a component that needs ten times the instances of the rest, or a component whose crashes take down unrelated features. "It would be cleaner" is not on that list; modules give you cleaner.
+</Callout>
+
+## The modular monolith: boundaries you can enforce
+
+Packages alone do not hold a boundary. Java's package-private visibility works only inside one package, so the moment a module has a subpackage, the types it shares between its own packages must be `public`, and then any other code can use them too. Six months later `OrderController` reads the stock table directly and the "inventory module" is a folder name.
+
+Spring Modulith turns packages into checked modules. Its rules, from the Spring Modulith 2.2 reference:
+
+- Each **direct subpackage of the application's main package** is an application module. With `OrdersApplication` in `com.example.orders`, the packages `com.example.orders.order` and `com.example.orders.inventory` are the modules `order` and `inventory`.
+- A module's **base package is its API**. Its subpackages (`inventory.internal`) are internal, even when the types in them are `public`.
+- Module dependencies must form a **directed acyclic graph**: no cycles.
+- A module may optionally list the modules it is **allowed** to depend on with `@ApplicationModule(allowedDependencies = ...)` on its `package-info.java`.
+
+`ApplicationModules.of(OrdersApplication.class)` builds the model by scanning the bytecode with ArchUnit, and `verify()` throws if any rule is broken. No Spring context starts, so it runs in a couple of seconds as an ordinary unit test.
+
+The inventory module's API is one interface and one exception. In `inventory/InventoryService.java`:
+
+```java
+package com.example.orders.inventory;
+
+import java.util.Map;
+
+public interface InventoryService {
+
+    /**
+     * Reserves every quantity for the order, or none of them.
+     *
+     * @throws OutOfStockException if any SKU has too little stock
+     */
+    void reserve(long orderId, Map<String, Integer> quantitiesBySku);
+}
+```
+
+In `inventory/OutOfStockException.java`:
+
+```java
+package com.example.orders.inventory;
+
+public class OutOfStockException extends RuntimeException {
+
+    public OutOfStockException(String sku, int requested, int available) {
+        super("SKU %s: requested %d, available %d".formatted(sku, requested, available));
+    }
+}
+```
+
+Everything else goes in `inventory/internal`. The stock store, in `inventory/internal/StockLevels.java`, is `public` because in a real module more than one internal package uses it; that is exactly the type nobody outside should touch:
+
+```java
+package com.example.orders.inventory.internal;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.springframework.stereotype.Component;
+
+@Component
+public class StockLevels {
+
+    private final Map<String, Integer> available = new ConcurrentHashMap<>(
+            Map.of("BOOK-1", 10, "MUG-3", 5));
+
+    public int available(String sku) {
+        return available.getOrDefault(sku, 0);
+    }
+
+    public void take(String sku, int quantity) {
+        available.merge(sku, -quantity, Integer::sum);
+    }
+}
+```
+
+The implementation, in `inventory/internal/LocalInventoryService.java`, is package-private. Spring can still create it, and nothing outside the package can name it:
+
+```java
+package com.example.orders.inventory.internal;
+
+import java.util.Map;
+
+import org.springframework.stereotype.Service;
+
+import com.example.orders.inventory.InventoryService;
+import com.example.orders.inventory.OutOfStockException;
+
+@Service
+class LocalInventoryService implements InventoryService {
+
+    private final StockLevels stock;
+
+    LocalInventoryService(StockLevels stock) {
+        this.stock = stock;
+    }
+
+    @Override
+    public synchronized void reserve(long orderId, Map<String, Integer> quantitiesBySku) {
+        quantitiesBySku.forEach((sku, quantity) -> {
+            int available = stock.available(sku);
+            if (available < quantity) {
+                throw new OutOfStockException(sku, quantity, available);
+            }
+        });
+        quantitiesBySku.forEach(stock::take);
+    }
+}
+```
+
+`synchronized` makes check-then-take atomic inside one JVM. That guarantee disappears the day there are two instances or two services, which is one of the costs in the table above; [data consistency across services](/learn/spring-microservices/data-consistency-across-services) deals with it.
+
+The `order` module declares what it may use, in `order/package-info.java`:
+
+```java
+@ApplicationModule(allowedDependencies = "inventory")
+package com.example.orders.order;
+
+import org.springframework.modulith.ApplicationModule;
+```
+
+## Where the boundaries go
+
+The modules you draw now become the services you might extract later, so draw them along lines that will still make sense then. Four tests, in rough order of weight:
+
+- **Business capability.** Name what the business does: taking orders, managing stock, charging customers, shipping. A module per capability survives reorganisations better than a module per technical layer (`controllers`, `repositories`), which is not a boundary at all.
+- **Data ownership.** Every table should have exactly one module that writes it. If two candidate modules both write `stock`, they are one module, or the boundary is in the wrong place.
+- **Change frequency.** Code that changes together belongs together. `git log --name-only` over the last six months shows which files are committed together; a boundary that most commits cross is a boundary that will cost you a coordinated release each time.
+- **Transactional consistency.** If two pieces of state must change in one ACID transaction (an order line and its price, say), keep them in one module. If a short delay between them is acceptable (an order and the warehouse pick list), they can be separate.
+
+The last test matters most for extraction. Inside a monolith, a reservation and an order commit in one transaction for free. Across services they cannot, and you replace one transaction with an [outbox and a saga](/learn/distributed/outbox-and-sagas). Draw a boundary through a transaction only when you are ready to pay for that.
+
+## Extracting a module with the strangler fig
+
+Martin Fowler named the **strangler fig** pattern after a vine that grows around a host tree until it can stand on its own. Applied to software: put new behaviour beside the old, route traffic to it a slice at a time, and remove the old code once nothing reaches it. There is never a big-bang cutover.
+
+The `InventoryService` interface is what makes this cheap. `OrderService` depends on the interface, not on `LocalInventoryService`, so extraction is a new implementation that calls the inventory service over HTTP, switched on by configuration.
+
+<ArchDiagram
+  title="Inventory as a module, then extracted behind the same interface"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "order", label: "order module", kind: "service", col: 2, row: 2 },
+    { id: "api", label: "InventoryService", kind: "gateway", col: 3, row: 2, note: "the module API" },
+    { id: "local", label: "LocalInventory Service", kind: "service", col: 4, row: 1, note: "in-process" },
+    { id: "stock", label: "StockLevels", kind: "cache", col: 5, row: 1 },
+    { id: "http", label: "HTTP adapter", kind: "worker", col: 4, row: 3, note: "@HttpExchange client" },
+    { id: "svc", label: "inventory service", kind: "external", col: 5, row: 3, note: "own process, own DB" },
+  ]}
+  edges={[
+    { from: "client", to: "order", label: "POST", both: true },
+    { from: "order", to: "api", label: "reserve", both: true },
+    { from: "api", to: "local", label: "today", both: true },
+    { from: "local", to: "stock", label: "take", both: true },
+    { from: "api", to: "http", label: "after the switch", via: "v", both: true },
+    { from: "http", to: "svc", label: "HTTP", both: true },
+  ]}
+  steps={[
+    { title: "Modular monolith", text: "OrderService calls the InventoryService interface. The local implementation checks and takes stock in the same JVM, inside the same request, with no network involved.", path: ["client", "order", "api", "local", "stock"] },
+    { title: "Extracted", text: "The inventory module now runs as its own service. A new implementation of the same interface calls it over HTTP; OrderService and its tests do not change.", path: ["client", "order", "api", "http", "svc"] },
+    { title: "Extracted, inventory down", text: "The call now fails in ways a method call never did: refused connections and timeouts. The adapter must turn them into a clear error, which the next lesson builds.", path: ["client", "order", "api", "http", "svc", "http", "api", "order", "client"] },
+  ]}
+  caption="Extraction swaps the implementation behind an interface the module test already protects; the callers never knew where inventory lived."
+/>
+
+The strangler steps for inventory:
+
+1. Enforce the module boundary with Modulith, as above, until `verify()` passes with no exceptions in the build.
+2. Give the module its own tables, written by no other module.
+3. Stand up the inventory service with a copy of that code and its own database. Backfill the data.
+4. Add the HTTP implementation of `InventoryService` behind a flag; send a small share of traffic to it and compare results.
+5. When it is trusted, make it the only implementation, then delete the internal package from the monolith.
+
+Step 2 is where most extractions stall. If the module still joins against `orders` tables, the split exposes that at once.
+
+## The distributed monolith: the failure outcome
+
+A **distributed monolith** has every cost of microservices and none of the benefits. You get there by extracting along the wrong lines, or by extracting before the boundary was enforced. Symptoms:
+
+- **Lockstep deploys.** Releasing orders requires releasing inventory the same day, because a shared DTO or schema changed.
+- **A shared database.** Two services read and write the same tables, so neither can change its schema alone.
+- **Chatty synchronous chains.** One user request makes ten calls across four services, and one slow service makes every page slow.
+- **A shared "common" library with domain types**, so every service rebuilds when a field is added.
+- **No service can be tested alone**; the only test that means anything starts everything.
+
+If you see two of these, extracting more services will make it worse. Merging services back into a modular monolith is a legitimate fix, and a cheaper one than it sounds.
+
+## When to stay modular and when to extract
+
+| Signal | Stay modular | Extract |
+| --- | --- | --- |
+| Team size | One or two teams share the code | Several teams, each blocked by the others' releases |
+| Release cadence | Everything ships together comfortably | One module needs to ship on its own schedule, often |
+| Load profile | Modules scale roughly together | One module needs many times the instances, or different hardware |
+| Failure impact | Faults are rare or affect everything anyway | One module's crashes or memory use take unrelated features down |
+| Data | Modules share transactions you cannot give up | The module owns its tables and tolerates eventual consistency |
+| Boundary health | `verify()` still fails, or modules have cycles | `verify()` passes and the API has been stable for months |
+| Operations | No tracing, no per-service dashboards or on-call | Tracing, CI per service and on-call already exist |
+
+## Hands-on
+
+Start from the [order service](/learn/spring-core/rest-controllers) with its files in `src/main/java/com/example/orders/`. You need a JDK 25.
+
+1. Add Spring Modulith to `pom.xml`. Inside `<properties>`, next to `java.version`:
+
+```xml
+<spring-modulith.version>2.2.0</spring-modulith.version>
+```
+
+Inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.modulith</groupId>
+    <artifactId>spring-modulith-starter-core</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.modulith</groupId>
+    <artifactId>spring-modulith-starter-test</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+And after `</dependencies>`:
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.modulith</groupId>
+            <artifactId>spring-modulith-bom</artifactId>
+            <version>${spring-modulith.version}</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+```
+
+2. Move the order classes into the `order` module and fix their package line (on macOS, write `sed -i ''`):
+
+```bash
+cd src/main/java/com/example/orders
+mkdir -p order inventory/internal
+mv Order.java CreateOrderRequest.java OrderResponse.java OrderPage.java OrderController.java OrderRepository.java InMemoryOrderRepository.java OrderService.java order/
+sed -i 's/^package com.example.orders;/package com.example.orders.order;/' order/*.java
+cd -
+```
+
+3. Create the inventory files from the sections above: `inventory/InventoryService.java`, `inventory/OutOfStockException.java`, `inventory/internal/StockLevels.java` and `inventory/internal/LocalInventoryService.java`, plus `order/package-info.java`.
+
+4. Make `OrderService` reserve stock before saving. In `order/OrderService.java`, add these imports:
+
+```java
+import java.util.stream.Collectors;
+
+import com.example.orders.inventory.InventoryService;
+```
+
+Then replace the field, constructor and `place` method:
+
+```java
+    private final OrderRepository orders;
+    private final InventoryService inventory;
+
+    public OrderService(OrderRepository orders, InventoryService inventory) {
+        this.orders = orders;
+        this.inventory = inventory;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        long id = orders.nextId();
+        inventory.reserve(id, lineItems.stream().collect(Collectors.toMap(
+                Order.LineItem::sku, Order.LineItem::quantity, Integer::sum)));
+        Order order = new Order(id, customerId, lineItems, Order.Status.NEW, Instant.now());
+        return orders.save(order);
+    }
+```
+
+5. Map the module's exception to a 409, in `order/StockErrors.java`:
+
+```java
+package com.example.orders.order;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+import com.example.orders.inventory.OutOfStockException;
+
+@RestControllerAdvice
+class StockErrors {
+
+    @ExceptionHandler(OutOfStockException.class)
+    ProblemDetail outOfStock(OutOfStockException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
+    }
+}
+```
+
+6. Add the verification test, in `src/test/java/com/example/orders/ModularityTests.java`:
+
+```java
+package com.example.orders;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.modulith.core.ApplicationModules;
+
+class ModularityTests {
+
+    private final ApplicationModules modules = ApplicationModules.of(OrdersApplication.class);
+
+    @Test
+    void modulesRespectTheirBoundaries() {
+        modules.forEach(System.out::println);
+        modules.verify();
+    }
+}
+```
+
+7. Run it:
+
+```bash
+./mvnw test -Dtest=ModularityTests
+```
+
+The test passes and prints the model. `+` marks a public bean and `o` a non-public one:
+
+```text
+# Inventory
+> Logical name: inventory
+> Base package: com.example.orders.inventory
+> Excluded packages: none
+> Spring beans:
+  o ….internal.LocalInventoryService
+  o ….internal.StockLevels
+
+# Order
+> Logical name: order
+> Base package: com.example.orders.order
+> Excluded packages: none
+> Spring beans:
+  o ….InMemoryOrderRepository
+  + ….OrderController
+  + ….OrderService
+  o ….StockErrors
+```
+
+8. Start the app with `./mvnw spring-boot:run` and order more mugs than exist. Headers are abridged below:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-7","items":[{"sku":"MUG-3","quantity":9,"unitPrice":8.00}]}'
+```
+
+```text
+HTTP/1.1 409
+Content-Type: application/problem+json
+
+{"detail":"SKU MUG-3: requested 9, available 5","status":409,"title":"Conflict"}
+```
+
+9. Now break the boundary the way a hurried change would. In `order/OrderController.java`, import `com.example.orders.inventory.internal.StockLevels`, then replace the field and constructor with these, adding an endpoint:
+
+```java
+    private final OrderService orders;
+    private final StockLevels stock;
+
+    public OrderController(OrderService orders, StockLevels stock) {
+        this.orders = orders;
+        this.stock = stock;
+    }
+
+    @GetMapping("/availability/{sku}")
+    public int availability(@PathVariable String sku) {
+        return stock.available(sku);
+    }
+```
+
+It compiles, because `StockLevels` is public. Run `./mvnw test -Dtest=ModularityTests` again. The build fails with one violation per dependency (abridged here to two of the four; line numbers depend on your file):
+
+```text
+[ERROR] com.example.orders.ModularityTests.modulesRespectTheirBoundaries -- Time elapsed: 0.092 s <<< ERROR!
+org.springframework.modulith.core.Violations: 
+- Module 'order' depends on non-exposed type com.example.orders.inventory.internal.StockLevels within module 'inventory'!
+OrderController declares constructor OrderController(OrderService, StockLevels) in (OrderController.java:0)
+- Module 'order' depends on non-exposed type com.example.orders.inventory.internal.StockLevels within module 'inventory'!
+Method <com.example.orders.order.OrderController.availability(java.lang.String)> calls method <com.example.orders.inventory.internal.StockLevels.available(java.lang.String)> in (OrderController.java:32)
+```
+
+Undo the change. The fix, if the feature is wanted, is an `available(sku)` method on `InventoryService`, which makes it part of the API on purpose.
+
+## Common mistakes
+
+**Leaving the BOM at a milestone.** Symptom: as of December 2026, Spring Initializr's metadata pairs Boot 4.2 with `spring-modulith.version` `2.2.0-M1`, a pre-release. Fix: set it to the GA `2.2.0` and check the Spring Modulith project page when you upgrade Boot.
+
+**Classes in the root package.** Symptom: `verify()` passes but the model lists no modules, or a class you expected in a module is missing from it. Types directly in `com.example.orders` belong to no module and are not checked. Fix: keep only the application class and cross-cutting configuration in the root package.
+
+**A cycle through events or callbacks.** Symptom: inventory gains a listener for an `OrderPlaced` event defined in `order`, while `order` already calls `InventoryService`. The test fails with:
+
+```text
+- Cycle detected: Slice inventory -> 
+                Slice order -> 
+                Slice inventory
+```
+
+Fix: pick one direction. Either order calls inventory, or inventory reacts to order's events and order stops calling it.
+
+**Splitting by layer.** Symptom: modules called `web`, `service` and `persistence`, and every feature touches all three. Fix: modules are business capabilities; layers live inside each module.
+
+**Extracting before the boundary holds.** Symptom: the new service needs read access to the old database "for now", and every orders release needs an inventory release. Fix: get `verify()` green and the tables owned first; extraction is then a deployment change.
+
+**Treating `verify()` as optional.** Symptom: the test exists but is excluded from CI because "it breaks the build". Fix: that is its job. Run it on every pull request.
+
+<Callout kind="production">
+Teams that keep a modular monolith healthy usually have one owner per module and a rule that the module API changes only through review by that owner, exactly the discipline a service API needs. Practising it inside one deployable is cheap; learning it across services is not.
+</Callout>
+
+## Checklist
+
+- [ ] The reason to extract is a current, named pain (release coupling, scaling, fault isolation), not tidiness.
+- [ ] Each module is a business capability with its API in its base package and everything else in subpackages.
+- [ ] `ApplicationModules.verify()` runs in CI on every pull request and passes.
+- [ ] Every table has exactly one module that writes it.
+- [ ] No transaction you depend on crosses the boundary you plan to extract.
+- [ ] Callers depend on an interface, so the implementation can move behind the same API.
+- [ ] Tracing, per-service CI and on-call exist before the first service is extracted.
+- [ ] You have checked for distributed-monolith symptoms in any services you already run.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A developer makes StockLevels in inventory.internal public so another internal package can use it. Later OrderController injects it. What happens?",
+      options: [
+        "Compilation fails because internal packages are hidden",
+        "The code compiles and runs; ModularityTests fails with a non-exposed type violation",
+        "Spring refuses to inject a bean from another module at startup",
+        "Nothing, because public types are part of the module API",
+      ],
+      answer: 1,
+      why: "Java visibility cannot hide a public type, and Spring injects any bean. Spring Modulith treats subpackages as internal regardless of the public modifier, so only verify() catches it.",
+    },
+    {
+      q: "Orders and inventory always deploy on the same day because both read and write the stock table. The team proposes splitting inventory into a service to decouple releases. What do you expect?",
+      options: [
+        "Releases decouple, because each service has its own pipeline",
+        "A distributed monolith: two pipelines that still release in lockstep, plus network failures",
+        "The database will enforce the boundary automatically",
+      ],
+      answer: 1,
+      why: "The coupling is the shared table, not the deployable. Splitting the code without splitting data ownership keeps the lockstep and adds network calls; fix ownership first.",
+    },
+    {
+      q: "Order placement and stock reservation must never disagree, even for a second, and one team owns both. Which signal does this give?",
+      options: [
+        "Extract inventory and use two-phase commit",
+        "Extract inventory and use an outbox",
+        "Keep them in one deployable, as modules, where one local transaction covers both",
+        "Merge them into one module with no internal structure",
+      ],
+      answer: 2,
+      why: "A strict consistency need between them plus one team is the case where the monolith's local transaction is worth more than independent deploys. Modules still keep the code apart.",
+    },
+    {
+      q: "You add an @ApplicationModuleListener in inventory for an event class defined in the order module, and order already calls InventoryService. What does verify() report?",
+      options: [
+        "A cycle between the inventory and order modules",
+        "Nothing, events do not count as dependencies",
+        "A non-exposed type violation",
+        "That the listener must be public",
+      ],
+      answer: 0,
+      why: "The listener's parameter type creates a dependency from inventory to order, and order already depends on inventory, so the graph has a cycle. Events decouple runtime calls, not compile-time types.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Spring Modulith reference: fundamentals](https://docs.spring.io/spring-modulith/reference/fundamentals.html). How modules, internal packages, named interfaces and allowed dependencies are defined.
+- [Spring Modulith reference: verification](https://docs.spring.io/spring-modulith/reference/verification.html). The exact rules `verify()` enforces.
+- [Monolith First](https://martinfowler.com/bliki/MonolithFirst.html), Martin Fowler. The argument for starting with a monolith and splitting later.
+- [Strangler Fig Application](https://martinfowler.com/bliki/StranglerFigApplication.html), Martin Fowler. The incremental replacement pattern used for extraction.
+- [Microservices](https://martinfowler.com/articles/microservices.html), James Lewis and Martin Fowler. The original description of the style and its characteristics.

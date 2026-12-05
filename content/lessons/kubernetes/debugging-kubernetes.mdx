@@ -1,0 +1,449 @@
+export const reviewed = "2026-12";
+
+It is late afternoon and the order service rollout in staging has not finished after 20 minutes. One new pod restarts every few minutes, another is `Running` but never ready, and the checkout team says their calls to the order service return 503. Three people are each running a different command and pasting half of the output into the incident channel.
+
+This lesson gives you one method that works for all of those, the commands in the order you run them, what each common pod status means and how to confirm it, how to look inside a JVM in a container that has no shell, and five broken manifests to practise on. Written against Kubernetes 1.37 and `kubectl` 1.37, with `kind` 0.33 for the hands-on, and the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers) packaged as the image `orders:1.0.0` (Spring Boot 4.2 on a Java 25 runtime).
+
+## A method that survives stress
+
+Kubernetes is a set of control loops comparing what you asked for with what exists. Almost every failure is a gap between the two that some component has already noticed and written down. So debug in the same order the system works:
+
+1. **Desired state.** What did you ask for? The Deployment's replicas, image, probes and resources.
+2. **Actual state.** What exists? Which pods, on which nodes, in which phase, with how many restarts.
+3. **Events.** What did the scheduler, kubelet and controllers say about the gap?
+4. **Logs.** What did the application say, including in its previous crashed run?
+5. **Inside.** Only now open a shell, attach a debug container or forward a port.
+
+Skipping straight to step 5 is the usual mistake: you exec into a healthy pod while the broken one never started.
+
+The commands, in that order, for the order service in namespace `shop`:
+
+```bash
+kubectl get deployment orders -n shop -o wide
+kubectl get pods -n shop -l app=orders -o wide
+kubectl describe pod <pod-name> -n shop
+kubectl events -n shop --for pod/<pod-name>
+kubectl logs <pod-name> -n shop -c orders --previous
+kubectl exec -it <pod-name> -n shop -c orders -- sh
+kubectl port-forward -n shop pod/<pod-name> 8080:8080
+kubectl top pod -n shop
+```
+
+| Command | Answers | Watch for |
+| --- | --- | --- |
+| `get -o wide` | How many pods, which node, IP, restarts | A `RESTARTS` count that climbs, pods all on one node |
+| `describe pod` | Conditions, each container's state and last state, recent events | `Last State: Terminated` with a reason and exit code |
+| `events` | Everything controllers and the kubelet reported, oldest first | `Warning` events: `FailedScheduling`, `BackOff`, `Unhealthy` |
+| `logs --previous` | Output of the container's last terminated run | The stack trace that killed it; the current run may be too young to show it |
+| `exec` | A shell in the running container | Fails on images with no shell |
+| `debug` | An ephemeral container with your tools, in the same pod | Needs permission on `pods/ephemeralcontainers` |
+| `port-forward` | Your laptop talking straight to one pod, bypassing Service and ingress | Separates application faults from routing faults |
+| `top` | Live CPU and memory per pod | Needs metrics-server, which `kind` does not install |
+
+Events are short-lived: the API server keeps them for one hour by default (its `--event-ttl` flag). Copy them into the incident record early.
+
+## From "my request fails" down the stack
+
+When the symptom is a failed request rather than a failed pod, walk the path the request takes, one hop at a time, and stop at the first hop that is wrong.
+
+<ArchDiagram
+  title="A request's path to the order service, and where it stops"
+  nodes={[
+    { id: "client", label: "Caller", kind: "client", col: 1, row: 2 },
+    { id: "ingress", label: "Ingress or Gateway", kind: "balancer", col: 2, row: 2 },
+    { id: "svc", label: "Service orders", kind: "gateway", col: 3, row: 2, note: "selector app=orders" },
+    { id: "eps", label: "EndpointSlice", kind: "service", col: 4, row: 2, note: "ready pod IPs only" },
+    { id: "pod", label: "Pod (kubelet)", kind: "service", col: 5, row: 2, note: "probes, restarts" },
+    { id: "app", label: "orders container (JVM)", kind: "worker", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "ingress", label: "HTTP", both: true },
+    { from: "ingress", to: "svc", label: "route", both: true },
+    { from: "svc", to: "eps", label: "lookup", both: true },
+    { from: "eps", to: "pod", label: "pod IP", both: true },
+    { from: "pod", to: "app", label: "port 8080", both: true },
+  ]}
+  steps={[
+    { title: "Healthy request", text: "The route matches, the Service's EndpointSlice lists ready pod IPs, the request reaches a pod and the JVM answers.", path: ["client", "ingress", "svc", "eps", "pod", "app"] },
+    { title: "No endpoints", text: "The EndpointSlice is empty, because the selector matches no pods or no matching pod is ready. The ingress has nowhere to send traffic and typically answers 503.", path: ["client", "ingress", "svc", "eps", "svc", "ingress", "client"] },
+    { title: "Pod not ready", text: "The pod runs but its readiness probe fails, so the kubelet marks it not ready and it is removed from the slice. To callers this looks the same as no pods at all.", path: ["client", "ingress", "svc", "eps", "pod"] },
+    { title: "Application error", text: "Routing works and the JVM returns 500. Kubernetes is fine; read the application logs and traces.", path: ["client", "ingress", "svc", "eps", "pod", "app", "pod", "eps", "svc", "ingress", "client"] },
+  ]}
+  caption="Check each hop in order. port-forward to a pod skips the first three hops and tells you which half of the path is broken."
+/>
+
+The checks, in order: is there a route (`kubectl describe ingress` or `kubectl describe httproute`), does the Service select anything (`kubectl get endpointslices -n shop -l kubernetes.io/service-name=orders`), are those pods ready, and does the application answer through `kubectl port-forward`. Use EndpointSlices rather than the older Endpoints API, which is deprecated since 1.33. Routing objects are covered in [Networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress).
+
+**DNS failures** show up as `UnknownHostException: orders.shop.svc.cluster.local` in a caller's log. Run a lookup from a throwaway pod, as the Kubernetes DNS debugging guide does with its `dnsutils` image: `kubectl exec -it dnsutils -- nslookup orders.shop`. If that fails for every name, check the CoreDNS pods (`kubectl get pods -n kube-system -l k8s-app=kube-dns`) and their logs; if it fails for one name, the Service name or namespace is wrong. A NetworkPolicy that denies egress without allowing port 53 to CoreDNS breaks DNS for every pod it selects.
+
+## Reading what the pod status tells you
+
+**`Pending`** means the scheduler has not placed the pod. `describe pod` shows a `FailedScheduling` event whose message counts nodes by reason, in a shape like `0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient memory`. The usual causes: requests larger than any node's free allocatable capacity (fix the request or add nodes), a taint the pod does not tolerate or a node selector nothing matches, or `pod has unbound immediate PersistentVolumeClaims` when the claim's StorageClass cannot provision.
+
+**`ErrImagePull`, then `ImagePullBackOff`**: the kubelet cannot pull the image and retries with growing delays. The event quotes the registry's answer: not found (a tag typo), unauthorized (missing `imagePullSecrets` or node registry credentials), or a network error.
+
+**`CrashLoopBackOff`**: the container starts, exits, and the kubelet waits longer before each restart. The container's `Last State` in `describe` gives the reason and exit code, and `logs --previous` gives the stack trace.
+
+**`OOMKilled`**: the kernel killed the container for exceeding its memory limit. The JVM by default sizes its maximum heap at 25% of the container's memory limit, and metaspace, thread stacks and code cache come on top. With a 128Mi limit, the order service image is killed during startup with exit code 137; at 160Mi it starts and uses about 142MiB.
+
+**Running but not ready**: the readiness probe is failing. `describe` shows `Unhealthy` events with the probe's answer, such as `Readiness probe failed: HTTP probe failed with statuscode: 404` (wrong path) or `connection refused` (wrong port, or the app not listening yet).
+
+**Service with no endpoints**: the EndpointSlice is empty. Compare the Service's selector with the pods' labels (`kubectl get pods -n shop --show-labels`), then check readiness.
+
+**A rollout that will not finish**: `kubectl rollout status deployment/orders -n shop` waits, and after the Deployment's `progressDeadlineSeconds` (600 by default) the `Progressing` condition turns false with reason `ProgressDeadlineExceeded`. The cause is in the new ReplicaSet's pods: one of the statuses above. `kubectl rollout undo` restores the previous template while you investigate.
+
+**Evicted**: the kubelet removed the pod because the node ran short of memory, disk or PIDs. `describe` gives a message such as `The node was low on resource: memory`. Pods without requests and limits, or using more than they request, go first. Fix the requests, then delete the leftover `Failed` pods.
+
+**Node `NotReady`**: the kubelet stopped reporting. `kubectl describe node` shows its conditions (`MemoryPressure`, `DiskPressure`, `PIDPressure`, `Ready`) and the `node.kubernetes.io/unreachable` taints. Pods on it are evicted after five minutes by default, through tolerations that Kubernetes adds to every pod. On a managed cluster, replace the node rather than repair it.
+
+| Symptom | First command | Likely cause |
+| --- | --- | --- |
+| `Pending` | `kubectl describe pod` | Requests exceed free capacity, untolerated taint, unbound PVC |
+| `ImagePullBackOff` | `kubectl describe pod` | Tag typo, missing pull credentials, registry unreachable |
+| `CrashLoopBackOff` | `kubectl logs --previous` | Startup exception, bad configuration, wrong command |
+| `OOMKilled`, exit 137 | `kubectl describe pod` | Memory limit below what the JVM needs |
+| Running, `0/1` ready | `kubectl describe pod` | Readiness probe path or port wrong, dependency down |
+| Service returns 503 | `kubectl get endpointslices` | Selector matches nothing, or no pod is ready |
+| `UnknownHostException` | `nslookup` from a pod | Wrong name or namespace, CoreDNS down, egress policy blocks DNS |
+| Rollout stuck | `kubectl rollout status` | New pods failing one of the rows above |
+| `Evicted` | `kubectl describe pod` | Node pressure, requests set too low |
+| Node `NotReady` | `kubectl describe node` | Kubelet or runtime down, disk or memory pressure, network partition |
+
+Exit codes follow the shell convention: above 128 means the process died from signal number code minus 128.
+
+| Exit code | Meaning | Usual cause in a JVM service |
+| --- | --- | --- |
+| 1 | The application exited with an error | Spring context failed to start; the reason is in `logs --previous` |
+| 137 | Killed by SIGKILL (9) | `OOMKilled` if `describe` says so; otherwise the grace period ran out after SIGTERM |
+| 143 | Terminated by SIGTERM (15) | Normal shutdown on delete or rollout; the JVM exits with 143 after Spring's graceful shutdown |
+
+## Looking inside a container
+
+`kubectl exec` runs a process in the existing container, which needs the binary to exist there. Distroless and minimal JRE images often have no shell, and the order service's runtime image has no `jcmd`, because the JRE does not ship it.
+
+`kubectl debug` adds an ephemeral container (stable since Kubernetes 1.25) to the running pod, from any image you choose, without restarting it. `--target` puts it in the process namespace of the application container, so its tools see the JVM as a local process:
+
+```bash
+kubectl debug -it <pod-name> -n shop --image=eclipse-temurin:25-jdk --target=orders --profile=restricted -- jcmd 1 Thread.print
+```
+
+`--profile=restricted` makes the debug container satisfy the `restricted` Pod Security Standard, which matters because Pod Security Admission checks ephemeral containers too. The pod-level `runAsUser` applies to the debug container, so it runs as the same user as the JVM, which `jcmd` requires to attach. PID 1 is the JVM when the Dockerfile uses an exec-form `ENTRYPOINT`.
+
+For memory, `jcmd 1 GC.heap_info` prints the heap's generations and use. Without any JDK, send SIGQUIT: `kill -3 1` from a debug container makes the JVM print a full thread dump and a heap summary to its standard output, so it appears in `kubectl logs` and the process keeps running. A heap dump (`jcmd 1 GC.heap_dump /tmp/orders.hprof`) can be gigabytes; write it to an `emptyDir` and copy it out with `kubectl cp` before the pod goes away. Actuator's `threaddump` and `heapdump` endpoints do the same over HTTP if you expose them on a management port that is never routed publicly; see [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability).
+
+`kubectl port-forward -n shop pod/<pod-name> 8080:8080` then `curl localhost:8080/actuator/health` tests one pod directly. If that works and the Service does not, the fault is in routing, not the application.
+
+<Callout kind="production">
+Adding an ephemeral container is an update on `pods/ephemeralcontainers`, which the built-in `edit` and `admin` roles deliberately exclude. Decide who gets it before the incident, not during it: see [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security).
+</Callout>
+
+## When to stop debugging and replace the pod
+
+A Deployment's pods are replaceable by design. If one pod out of five misbehaves and the others are healthy, capture the evidence, then get it out of the traffic path. Removing its `app` label does both at once: the Service stops sending it requests and the ReplicaSet, which no longer counts it, creates a replacement. You keep the broken pod to examine at leisure:
+
+```bash
+kubectl label pod <pod-name> -n shop app-
+```
+
+If every pod fails the same way, replacing them proves nothing: the fault is in the template, the image or a dependency, and `kubectl rollout undo` is the fastest mitigation. Restarting a crash-looping pod by hand only resets the back-off.
+
+<Callout kind="rule">
+Mitigate first, diagnose second. Roll back or isolate within minutes, then debug the evidence you captured. A postmortem that says "we spent 40 minutes in a shell while customers waited" is describing a process problem.
+</Callout>
+
+For the postmortem, capture before anything is deleted: `kubectl get pod <pod-name> -o yaml` (spec, status, last state and exit code), `kubectl describe pod`, `kubectl events -n shop -o yaml` (gone after an hour), `kubectl logs --previous`, a thread dump if the JVM was hung, `kubectl describe node` for the node it ran on, and the Deployment's revision (`kubectl rollout history`). [Incidents, on-call and postmortems](/learn/reliability/incident-response) covers what to do with it.
+
+## Hands-on
+
+You need Docker, `kind` 0.33, `kubectl` 1.37 and the `orders:1.0.0` image built in [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), with Spring Boot Actuator included so `/actuator/health/readiness` exists. Allow 30 minutes. For each manifest, apply it, use the method (desired, actual, events, logs, inside) to find the fault before reading the diagnosis, then fix it.
+
+1. Create the cluster, load the image and make a namespace:
+
+```bash
+kind create cluster --name debug-lab
+kind load docker-image orders:1.0.0 --name debug-lab
+kubectl create namespace debug-lab
+```
+
+2. Manifest A, in `orders-a.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-a
+  namespace: debug-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-a
+  template:
+    metadata:
+      labels:
+        app: orders-a
+    spec:
+      containers:
+      - name: orders
+        image: orders:1.0.0
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Gi
+          limits:
+            memory: 512Gi
+```
+
+**Diagnosis:** the pod stays `Pending`; `describe` shows a `FailedScheduling` event of the shape `0/1 nodes are available: 1 Insufficient memory`, because no node has 512 GiB to offer. The author meant `512Mi`. **Fix:** set both to `512Mi` and apply again.
+
+3. Manifest B, in `orders-b.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-b
+  namespace: debug-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-b
+  template:
+    metadata:
+      labels:
+        app: orders-b
+    spec:
+      containers:
+      - name: orders
+        image: orders:1.0.1
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            memory: 512Mi
+```
+
+**Diagnosis:** `ErrImagePull`, then `ImagePullBackOff`. The event says the kubelet failed to pull `orders:1.0.1`: there is no such tag on the node, so it tried Docker Hub and was refused. **Fix:** `image: orders:1.0.0`. Pin images by tag your pipeline actually pushed, or by digest.
+
+4. Manifest C, in `orders-c.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-c
+  namespace: debug-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-c
+  template:
+    metadata:
+      labels:
+        app: orders-c
+    spec:
+      containers:
+      - name: orders
+        image: orders:1.0.0
+        env:
+        - name: SERVER_PORT
+          value: "${PORT}"
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            memory: 512Mi
+```
+
+**Diagnosis:** `CrashLoopBackOff`, last state `Terminated`, reason `Error`, exit code 1. `kubectl logs --previous` ends with:
+
+```text
+Caused by: org.springframework.util.PlaceholderResolutionException: Could not resolve placeholder 'PORT' in value "${PORT}"
+```
+
+Kubernetes expands `$(VAR)` in `env` values, not shell-style `${VAR}`, so Spring received the literal text and failed to resolve it. **Fix:** set `value: "8080"`, or remove the variable since 8080 is the default.
+
+5. Manifest D, in `orders-d.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-d
+  namespace: debug-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders-d
+  template:
+    metadata:
+      labels:
+        app: orders-d
+    spec:
+      containers:
+      - name: orders
+        image: orders:1.0.0
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: 250m
+            memory: 128Mi
+          limits:
+            memory: 128Mi
+```
+
+**Diagnosis:** the pod restarts and then shows `CrashLoopBackOff`. `describe` shows `Last State: Terminated`, `Reason: OOMKilled`, `Exit Code: 137`, and `logs --previous` stops mid-startup with no exception, because the kernel killed the process without warning. **Fix:** a limit of `512Mi`, then size it from measured use as [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) describes.
+
+6. Manifest E, in `orders-e.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-e
+  namespace: debug-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orders-e
+  template:
+    metadata:
+      labels:
+        app: orders-e
+    spec:
+      containers:
+      - name: orders
+        image: orders:1.0.0
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /health/readiness
+            port: 8080
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-e
+  namespace: debug-lab
+spec:
+  selector:
+    app: orders-e
+  ports:
+  - port: 80
+    targetPort: 8080
+```
+
+**Diagnosis:** both pods are `Running` with `READY 0/1` and `RESTARTS 0`. `kubectl get endpointslices -n debug-lab -l kubernetes.io/service-name=orders-e` lists the pod IPs as not ready, and `describe pod` repeats `Readiness probe failed: HTTP probe failed with statuscode: 404`. Port-forward to a pod and `curl localhost:8080/actuator/health/readiness` returns `{"status":"UP"}`: the application is fine and the probe path is missing `/actuator`. **Fix:** `path: /actuator/health/readiness`; both pods turn `1/1` and the slice reports them ready.
+
+7. Clean up with `kind delete cluster --name debug-lab`.
+
+## Common mistakes
+
+**Reading `logs` instead of `logs --previous`.** Symptom: the log shows a clean Spring banner and nothing wrong, because the current container has just restarted. Fix: `--previous` for the run that died.
+
+**Treating every 137 as a memory problem.** Symptom: limits are raised and pods still die with 137 during deploys. If `describe` does not say `OOMKilled`, the kubelet sent SIGKILL after `terminationGracePeriodSeconds` (30 by default) because shutdown took too long. Fix: make shutdown faster, or raise the grace period above Spring's `spring.lifecycle.timeout-per-shutdown-phase`.
+
+**A liveness probe that checks dependencies.** Symptom: the database blips and every order pod restarts at once, turning a short outage into a long one. Fix: liveness checks only the process; readiness may check dependencies.
+
+**Debugging through the Service.** Symptom: one request in five fails and nobody can reproduce it. Fix: `port-forward` to each pod in turn; one bad pod behind a Service gives intermittent errors.
+
+**Exec as the default move.** Symptom: `OCI runtime exec failed: exec failed: ... exec: "sh": executable file not found in $PATH`. Fix: `kubectl debug` with an image that has your tools.
+
+## Checklist
+
+- [ ] Every container has readiness and liveness probes on Actuator's probe paths, and liveness does not check dependencies.
+- [ ] Memory limits leave room above the JVM heap for metaspace, threads and buffers, and were set from measurement.
+- [ ] Applications log to standard output, so `kubectl logs` and the log pipeline see the same thing.
+- [ ] metrics-server (or your provider's equivalent) is installed so `kubectl top` works.
+- [ ] On-call engineers can run `kubectl debug` (`pods/ephemeralcontainers`) in production namespaces, and a JDK debug image is approved.
+- [ ] Events are exported to your log store, since the API server keeps them for an hour.
+- [ ] The runbook lists the method and the postmortem capture commands.
+- [ ] Shutdown completes inside `terminationGracePeriodSeconds`.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A pod shows RESTARTS 6 and status Running. kubectl logs shows a normal startup with no errors. What do you run next?",
+      options: [
+        "kubectl exec into the pod and look around",
+        "kubectl logs --previous, and describe pod for the last state and exit code",
+        "kubectl delete pod so it starts clean",
+        "kubectl top pod",
+      ],
+      answer: 1,
+      why: "The current container is a fresh restart, so its log has not reached the failure yet. The previous container's log and Last State hold the reason. Deleting the pod destroys that evidence.",
+    },
+    {
+      q: "describe pod shows Last State: Terminated, Reason: Error, Exit Code: 137, during every rolling update. No OOMKilled. What is the likely cause?",
+      options: [
+        "The memory limit is too low",
+        "The image is corrupt",
+        "The container did not exit within the termination grace period after SIGTERM, so the kubelet sent SIGKILL",
+        "The readiness probe failed",
+      ],
+      answer: 2,
+      why: "137 is SIGKILL. When the reason is not OOMKilled and it happens on deploys, it is the kubelet enforcing terminationGracePeriodSeconds. A clean SIGTERM shutdown of the JVM gives 143.",
+    },
+    {
+      q: "The checkout service gets 503 from the order service's ingress. Both order pods are Running. kubectl get endpointslices for the Service shows the pod IPs with ready false. Where is the fault?",
+      options: [
+        "The ingress controller",
+        "CoreDNS",
+        "The pods' readiness probes are failing",
+        "The Service selector matches no pods",
+      ],
+      answer: 2,
+      why: "The selector does match, because the pod IPs are in the slice. They are marked not ready, so readiness is failing. A selector mismatch gives an empty slice instead.",
+    },
+    {
+      q: "The order service image is distroless and hangs under load. You need a thread dump without restarting it. Which command fits?",
+      options: [
+        "kubectl exec -it pod -- jstack 1",
+        "kubectl debug -it pod --image=eclipse-temurin:25-jdk --target=orders -- jcmd 1 Thread.print",
+        "kubectl debug pod --copy-to=orders-copy and dump the copy",
+        "kubectl port-forward and attach a profiler",
+      ],
+      answer: 1,
+      why: "An ephemeral container with a JDK, sharing the target's process namespace, can attach to PID 1 as the same user. exec needs jstack inside the image. --copy-to creates a new pod, which is not hung.",
+    },
+    {
+      q: "A Deployment's env has value: \"jdbc:postgresql://${DB_HOST}/orders\" and DB_HOST is defined just above it. What does the application receive?",
+      options: [
+        "The URL with DB_HOST substituted",
+        "The literal text with ${DB_HOST} in it",
+        "An empty string",
+        "The pod is rejected by the API server",
+      ],
+      answer: 1,
+      why: "Kubernetes substitutes $(DB_HOST) in env values, not ${DB_HOST}. Spring may then try to resolve ${DB_HOST} as its own placeholder and fail at startup if no such property exists.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Debug running pods](https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/), Kubernetes documentation. Events, logs, ephemeral containers, debug profiles and copies of pods.
+- [Debug Services](https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/), Kubernetes documentation. The hop-by-hop walk from DNS to EndpointSlices to kube-proxy.
+- [Debugging DNS resolution](https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/), Kubernetes documentation. The `dnsutils` pod and the CoreDNS checks.
+- [Determine the reason for pod failure](https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/), Kubernetes documentation. Termination messages and how to surface them in `describe`.
+- [The jcmd command](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html), Java SE 25 documentation. Every diagnostic command, including thread and heap dumps.

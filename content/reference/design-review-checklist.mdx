@@ -1,0 +1,172 @@
+export const reviewed = "2026-12";
+
+Use this sheet when you review someone else's design doc, or before you send your own out. Read the doc once end to end, then walk the sections below in order and ask each question that applies. The right-hand column says what a good answer contains: if the doc already holds that answer, move on; if it does not, the question goes in a comment. A design does not need an answer to every row, but it needs a reason for each row it skips. Each section links to the lesson that teaches the topic properly. If you only have ten minutes, jump to the last section.
+
+## Requirements and scope
+
+Taught in [from requirements to a first design](/learn/foundations/requirements-to-design) and [design docs that get decisions made](/learn/foundations/design-docs).
+
+| Question | A good answer contains |
+| --- | --- |
+| What problem does this solve, and how do we know it is a problem? | At least one measured number: a latency, an error rate, a ticket count, a cost |
+| What does the system do, step by step, including when a step fails? | Functional needs written as verbs, with the failure branch of each |
+| What are the quality targets? | Each with a number, a percentile or window, and the load it holds at |
+| What is explicitly out of scope? | Non-goals a reviewer might otherwise assume are included, agreed with the product owner |
+| What does each operation need for consistency? | Per operation, not one word for the whole system |
+| What is the one constraint that shapes the design? | The dominant constraint named, with the arithmetic that shows it dominates |
+
+## Numbers and capacity
+
+Taught in [back-of-envelope capacity estimation](/learn/foundations/capacity-estimation) and [latency, throughput and the numbers that matter](/learn/foundations/latency-and-throughput). Figures to check against are on the [numbers to know](/reference/numbers-to-know) sheet.
+
+| Question | A good answer contains |
+| --- | --- |
+| What are peak reads and writes per second? | Peak, not average, with the peak factor's source, and reads and writes separately |
+| Which assumptions dominate the estimate? | The two or three named, each a labelled number with a plan to measure it |
+| How much storage after a year, and after three? | Retention, replication and index overhead as separate lines |
+| How many instances, and from what per-instance throughput? | A load-test figure for this service, not a guess, with headroom for losing one zone |
+| Is any single key, tenant or partition hot? | The per-key rate checked, not only the total |
+| What happens to load right after an outage? | Reconnects, retries and backlog drain estimated |
+
+## Interface and compatibility
+
+Taught in [API design that survives its clients](/learn/foundations/api-design).
+
+| Question | A good answer contains |
+| --- | --- |
+| Why this style (REST, gRPC, events) for these callers? | The reason, based on who calls and how |
+| Is every write safe to retry? | Idempotent methods, or an idempotency key with scope and retention |
+| How do lists paginate? | An opaque cursor over a unique sort key, and a maximum page size |
+| How do errors and limits look to a program? | One problem-details shape, stable error types, `Retry-After` on 429 and 503 |
+| How does the contract change without breaking callers? | Additive changes only, a schema checked in CI, and a deprecation process with per-client usage |
+| How are concurrent updates to one resource handled? | `ETag` and `If-Match`, or another version check |
+
+## Data model, consistency and transactions
+
+Taught in [schema and indexes](/learn/data/schema-and-indexes), [transactions and isolation](/learn/data/transactions-and-isolation), [consistency models](/learn/data/consistency-models) and [choosing a datastore](/learn/data/choosing-a-datastore).
+
+| Question | A good answer contains |
+| --- | --- |
+| Why this store? | The access patterns listed, and the store chosen to serve them, with the failure mode it brings |
+| What are the main queries, and which index serves each? | Every hot query mapped to an index, with the write cost of each index acknowledged |
+| Which invariants could concurrent requests break? | Each written as a sentence, with the mechanism that holds it: constraint, atomic update, lock or version check |
+| What isolation level does the code rely on? | The database default named, and any stronger level paired with a retry on serialization failure |
+| What is the partition key, if any? | The key justified against the access pattern and the hottest key's rate |
+| Where can a reader see stale data, and is that acceptable? | Each replica or cache read path named, with the staleness bound and who accepted it |
+
+## Scaling path and bottlenecks
+
+Taught in [stateless services](/learn/scaling/stateless-services), [caching strategies](/learn/scaling/caching-strategies), [scaling the database](/learn/scaling/scaling-the-database) and [partitioning and sharding](/learn/data/partitioning-and-sharding).
+
+| Question | A good answer contains |
+| --- | --- |
+| What breaks first at 10 times today's load? | A named component and the number at which it saturates |
+| Is the service tier stateless? | Sessions and uploads moved out of process, so any instance can serve any request |
+| What is cached, with what invalidation and TTL? | The pattern, the hit ratio expected, and what the database sees if the cache is empty |
+| How does the database scale past one primary? | The order of moves: indexes and queries, read replicas, partitioning, with the trigger for each |
+| What does the tail latency look like with fan-out? | The number of calls per request and how p99 compounds ([tail latency](/learn/scaling/tail-latency)) |
+
+## Failure modes, timeouts, retries and degradation
+
+Taught in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers) and [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure).
+
+| Question | A good answer contains |
+| --- | --- |
+| What is the timeout on every outbound call? | Explicit values, derived from the dependency's measured p99, that fit inside the caller's budget |
+| What retries, where, and how often? | Only idempotent calls, one layer, capped exponential backoff with jitter, a retry budget |
+| What happens when a dependency is slow, not down? | Concurrency limits or bulkheads, so slow calls cannot hold every thread |
+| What does the user see when each dependency fails? | A fallback per dependency agreed with product, or a clear error |
+| What happens under more load than capacity? | Load shedding or queue bounds, with 429 or 503 and `Retry-After`, not unbounded queues |
+| Are message consumers safe to see a message twice? | Idempotent handlers or deduplication by id ([delivery and idempotency](/learn/distributed/delivery-and-idempotency)) |
+
+## Dependencies and their blast radius
+
+Taught in [availability math](/learn/foundations/availability-math) and [design docs that get decisions made](/learn/foundations/design-docs).
+
+| Question | A good answer contains |
+| --- | --- |
+| Which dependencies are hard, and which are soft? | A list, with what each failure does to this service |
+| What availability do the hard dependencies allow? | Their availabilities multiplied, compared with this service's target |
+| If this service fails, who else fails? | Its callers named, and whether they degrade or fail with it |
+| Is there a shared component whose loss takes out several services? | Shared databases, queues, caches or config stores named, with their isolation |
+| Is anything a single region or a single zone? | The answer per component, with the recovery plan ([multi-region and disaster recovery](/learn/reliability/multi-region-and-dr)) |
+
+## Observability and SLOs
+
+Taught in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets) and [observability](/learn/reliability/observability).
+
+| Question | A good answer contains |
+| --- | --- |
+| What are the SLIs, and where are they measured? | Good and valid events defined per user journey, measured at the load balancer or client |
+| What is the SLO and its window? | A target set with the product owner, the window, and the budget in minutes and requests |
+| What pages a human? | Burn-rate alerts tied to user impact, each with a runbook |
+| Can one slow request be traced end to end? | Trace context propagated across every hop, including queues |
+| How do you know the async path is healthy? | Queue age or consumer lag as a metric with an alert |
+
+## Rollout, migration and rollback
+
+Taught in [safe deploys](/learn/reliability/safe-deploys) and [zero-downtime schema migrations](/learn/reliability/zero-downtime-migrations).
+
+| Question | A good answer contains |
+| --- | --- |
+| How does it reach production? | A flag or a canary, with automated analysis that can abort |
+| Can old and new versions run side by side? | Every API, schema, message and cache format readable by both |
+| What is the schema migration plan? | Expand and contract steps, each with the code version that runs against it, and `lock_timeout` set |
+| How is existing data backfilled? | Batched, throttled, checkpointed, idempotent, with an estimated duration |
+| How do you roll back each step? | A rollback per step, and the one irreversible step named and placed last |
+
+## Security, tenancy and privacy
+
+Taught in [threat modelling and abuse](/learn/security/threat-modeling-and-abuse), [authorization](/learn/security/authorization), [multi-tenancy](/learn/security/multi-tenancy) and [privacy and the data lifecycle](/learn/security/privacy-and-data-lifecycle).
+
+| Question | A good answer contains |
+| --- | --- |
+| Where are the trust boundaries? | A data-flow diagram with boundaries marked, walked with STRIDE |
+| Who can do what to which resource, and where is that checked? | Authorization on the server for every object, not only every endpoint |
+| How is one tenant kept from another's data? | The tenant resolved from the identity, and a structural guard such as row-level security |
+| What personal data is stored, for how long, and how is it deleted? | Data classified, retention per class, and deletion reaching backups, caches and logs |
+| Where do secrets live? | A secret manager, rotation, and nothing secret in images, repos or logs ([secrets and encryption](/learn/security/secrets-and-encryption)) |
+| How could this be abused? | Rate limits, quotas and kill switches on the expensive or valuable paths |
+
+## Cost
+
+Taught in [cost engineering](/learn/reliability/cost-engineering).
+
+| Question | A good answer contains |
+| --- | --- |
+| What does it cost per unit of work? | Cost per request, user or tenant, with the arithmetic shown |
+| Which line dominates the bill? | Compute, storage, egress or model calls named, with the lever for each |
+| What grows the bill without limit? | Unbounded retention, fan-out or per-call AI spend, each with a cap |
+| How will someone notice a step change? | Tags, budgets and a spend anomaly alert per team |
+
+## Operability and on-call
+
+Taught in [incident response](/learn/reliability/incident-response).
+
+| Question | A good answer contains |
+| --- | --- |
+| Who is on call for this, and do they know it exists? | A named rotation and a handover before launch |
+| What are the first three mitigations? | Rollback, kill switch and traffic shift, each tested |
+| Does every page have a runbook that starts with mitigation? | Yes, linked from the alert |
+| What routine work does this add? | Migrations, key rotations, backfills, reindexing, with an owner and whether it is automated |
+
+## What was rejected and why
+
+Taught in [design docs that get decisions made](/learn/foundations/design-docs).
+
+| Question | A good answer contains |
+| --- | --- |
+| What else was considered? | At least two real alternatives, compared on the same criteria |
+| Why was each rejected? | A cost stated against a requirement, not a preference |
+| What would make us revisit this decision? | A reversal trigger: a load, a cost or a failure rate |
+| Where is the decision recorded? | An ADR in the repository |
+
+## If you only have ten minutes
+
+Ask these five. Each one probes a different way a design fails in production.
+
+1. **What is the one number that drives this design, and where did it come from?** A design built on an unmeasured assumption is a guess.
+2. **What happens when the most important dependency is slow?** Look for a timeout, a concurrency limit and a fallback. A slow dependency holds threads; a dead one at least fails fast.
+3. **Can the old and new versions run at the same time, and how do you roll back?** Every deploy runs both for a while.
+4. **What stops one tenant, user or key from hurting everyone else?** Hot keys, noisy neighbours and abuse all live here.
+5. **What was rejected, and why?** If nothing was, the design has not been compared with anything.

@@ -11,7 +11,20 @@ A **topic** is a named, append-only log split into **partitions**; each partitio
 [Queues and streams](/learn/distributed/queues-and-streams) covers when a log beats a queue. For running it locally, the official image is `apache/kafka`. With no configuration it starts a single combined broker and controller in KRaft mode (no ZooKeeper; Kafka 4.0 removed it) advertising `localhost:9092`. As soon as you set any `KAFKA_` variable, the image's README says you must set every required property yourself, so this is the minimal set:
 
 ```bash
-docker run -d --name kafka -p 9092:9092 -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 apache/kafka:4.4.0
+docker run -d --name kafka -p 9092:9092 \
+  -e KAFKA_NODE_ID=1 \
+  -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 \
+  apache/kafka:4.4.0
 ```
 
 `KAFKA_ADVERTISED_LISTENERS` is the address the broker tells clients to reconnect to after their first contact. Get it wrong and the first connection succeeds and every later one fails. The replication-factor settings drop Kafka's internal topics from three copies to one, because there is one broker.
@@ -191,7 +204,7 @@ spring.kafka.consumer.properties.spring.json.value.default.type=com.example.inve
 spring.kafka.listener.concurrency=3
 ```
 
-`auto-offset-reset=earliest` only applies when the group has no committed offset: a brand-new group starts at the beginning instead of the Kafka default, `latest`, which silently skips everything published before the first deploy. `ErrorHandlingDeserializer` wraps the JSON deserializer so that bytes which are not valid JSON become an exception the error handler can route, rather than a failure inside `poll()` that repeats forever.
+`auto-offset-reset=earliest` only applies when the group has no committed offset: a brand-new group starts at the beginning instead of the Kafka default, `latest`, which silently skips everything published before the first deploy. `ErrorHandlingDeserializer` wraps the JSON deserializer so that bytes which are not valid JSON become a `DeserializationException` that the error handler routes to the dead-letter topic, instead of an exception thrown out of the Kafka client while it parses the batch.
 
 ## Making the consumer idempotent
 
@@ -356,18 +369,17 @@ The imports are `org.springframework.kafka.annotation.RetryableTopic`, `BackOff`
 />
 
 <Callout kind="production">
-Dead-lettering is not handling. Each record on the dead-letter topic is an order whose stock was never reserved. Teams that run this well alert on any new record there, keep a small tool that republishes chosen records to the main topic once the cause is fixed, and set retention on the dead-letter topic long enough to cover a holiday weekend.
+Dead-lettering is not handling. Each record on the dead-letter topic is an order whose stock was never reserved. Alert on any new record there, keep a small tool that republishes chosen records to the main topic once the cause is fixed, and give the dead-letter topic retention long enough to cover a holiday weekend.
 </Callout>
 
 ## Evolving the event without breaking consumers
 
-Events outlive the code that wrote them: a consumer may read a record written months ago, and producer and consumers deploy on different days. Rules that keep JSON events safe:
+Producer and consumers deploy on different days, and a consumer may read a record written months ago. Rules that keep JSON events safe:
 
 - **Additive changes only.** Add optional fields; never rename, remove or change the type of one. Jackson in Spring Boot ignores unknown properties, so old consumers skip new fields, and new consumers must treat a missing field as absent.
 - **A breaking change is a new type.** Publish `orderPlaced.v2` (a new token in the type mapping, or a new topic) alongside v1 until every consumer has moved, then stop producing v1.
-- **Deploy consumers first** when adding a field they need, producers first when adding one they may ignore.
 
-A schema registry enforces this instead of relying on review. Producers register an Avro, Protobuf or JSON Schema per topic, records carry a schema id, and the registry rejects a new version that breaks the configured compatibility mode; Confluent Schema Registry's default is `BACKWARD` (new readers can read old data). Confluent's registry and the Apache-licensed Apicurio Registry are the common choices. Once you have more than a handful of teams on a topic, it pays for itself.
+A schema registry enforces this instead of relying on review. Producers register an Avro, Protobuf or JSON Schema per topic, records carry a schema id, and the registry rejects a new version that breaks the configured compatibility mode; Confluent Schema Registry's default is `BACKWARD` (new readers can read old data). Confluent Schema Registry and the Apache-licensed Apicurio Registry are the common choices.
 
 ## Lag, and what transactions do and do not give you
 
@@ -452,7 +464,7 @@ inventory orders.order-placed 0          1               1               0
 inventory orders.order-placed 2          2               2               0
 ```
 
-The group output is trimmed to its first columns and to the partitions that have data.
+Group output trimmed to its first columns.
 
 9. Break the consumer. Stop inventory with Ctrl+C and restart it with the warehouse "down", then place an order:
 
@@ -491,19 +503,17 @@ Clean up with `docker rm -f kafka`.
 
 ## Common mistakes
 
-**Advertised listener does not match how clients connect.** Symptom: the app logs `Connection to node 1 (localhost/127.0.0.1:9092) could not be established` from inside a container, or connects once and then times out. The first connection used your bootstrap address; every later one uses `KAFKA_ADVERTISED_LISTENERS`. Fix: advertise the address clients can reach, with one listener per network if you have two.
+**Advertised listener does not match how clients connect.** Symptom: an app in another container, or behind a different port mapping, makes its first connection and then cannot reach the broker, because the first connection used your bootstrap address and every later one uses the address in `KAFKA_ADVERTISED_LISTENERS`. Fix: advertise the address clients can reach, with one listener per network if you have two.
 
-**Starting the consumer before the topic exists.** Symptom: `{orders.order-placed=UNKNOWN_TOPIC_OR_PARTITION}` warnings, then a quiet consumer. It recovers once the topic appears, but on a broker with auto-creation the consumer may create a one-partition topic first. Fix: create topics explicitly (a `NewTopic` bean or your platform's tooling).
+**Starting the consumer before the topic exists.** Symptom: `{orders.order-placed=UNKNOWN_TOPIC_OR_PARTITION}` warnings, then a quiet consumer. It recovers once the topic appears and its metadata refreshes. Fix: create topics explicitly (a `NewTopic` bean or your platform's tooling).
 
 **No recoverer.** Symptom: after nine instant retries, one `ERROR` log line and the event is never processed. Fix: a `DefaultErrorHandler` with a `DeadLetterPublishingRecoverer`, as above.
 
 **A JSON-only template for the dead-letter topic.** Symptom: poison messages arrive on the dead-letter topic as a quoted Base64 string such as `"bm90LWpzb24="`. Fix: a `DelegatingByTypeSerializer` that sends `byte[]` through `ByteArraySerializer`.
 
-**Class names in type headers.** Symptom: after the producer moves `OrderPlaced` to another package, every consumer fails with `The class 'com.example.orders.events.OrderPlaced' is not in the trusted packages`. Fix: type mappings with versioned tokens, or no type headers and a default type.
+**Class names in type headers.** Symptom: every consumer's deserializer rejects the producer's class name as not in its trusted packages, and the records go to the dead-letter topic; or it works until the producer moves `OrderPlaced` to another package. Fix: type mappings with versioned tokens, or no type headers and a default type.
 
 **Retry topics with one partition.** Symptom: `Destination resolver returned non-existent partition orders.order-placed-retry-1000-1, KafkaProducer will determine partition to use`. Topics that `@RetryableTopic` created for us had a single partition, so retried records lost their partition and parallelism. Fix: set `numPartitions` on the annotation, or create the retry topics yourself.
-
-**More threads than partitions.** Symptom: `concurrency=12` on three partitions, nine threads idle and no faster. Fix: partitions set the ceiling; size them for peak consumers when you create the topic, because adding partitions later moves keys.
 
 ## Checklist
 
@@ -557,7 +567,7 @@ Clean up with `docker rm -f kafka`.
         "The consumer thread dies and the group rebalances",
       ],
       answer: 2,
-      why: "The deserializer failure becomes a DeserializationException, which DefaultErrorHandler treats as not retryable, so the recoverer publishes the original bytes at once. Without ErrorHandlingDeserializer the failure would happen inside poll() and repeat.",
+      why: "The deserializer failure becomes a DeserializationException, which DefaultErrorHandler treats as not retryable, so the recoverer publishes the original bytes at once.",
     },
     {
       q: "Inventory reads OrderPlaced, inserts a reservation in Postgres and produces StockReserved, all inside a Kafka transaction. The instance crashes after the Postgres commit and before the Kafka commit. What happens on restart?",

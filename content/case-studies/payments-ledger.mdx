@@ -162,7 +162,7 @@ The last line makes immutability a property of the database, not a convention. T
     { from: "client", to: "api", label: "pay", both: true },
     { from: "api", to: "provider", label: "authorise, capture", both: true },
     { from: "api", to: "db", label: "state + entries", both: true },
-    { from: "provider", to: "hooks", label: "webhooks", style: "async" },
+    { from: "provider", to: "hooks", label: "events", style: "async" },
     { from: "hooks", to: "processor", label: "inbox", style: "async" },
     { from: "processor", to: "db", label: "apply transition" },
     { from: "resolver", to: "db", label: "find unknown", both: true },

@@ -53,7 +53,7 @@ The rule that makes promotion trustworthy is **build once, deploy many**. CI bui
   caption="Environments differ in configuration and scale. The digest and the way it is deployed are the same in all three."
 />
 
-Each environment answers a different question. Test asks whether this build starts and its main paths work at all, on cheap infrastructure, within minutes of the merge. Staging asks whether it works with production-shaped configuration, data volumes and dependencies. Production asks whether real users are better off, which is why the checks continue after the deploy.
+Test asks whether the build starts and its main paths work, within minutes of the merge. Staging asks whether it works with production-shaped configuration and data. Production asks whether real users are better off, so the checks continue after the deploy.
 
 ## What may differ between environments, and what must not
 
@@ -82,7 +82,7 @@ A gate is a condition a release must meet before it moves on. Most gates should 
 | SLO health after deploy | Production | Errors and latency that only real traffic triggers | Needs good metrics and a baseline |
 | Human approval | Before production | Timing, coordination, regulated changes | Hours of queueing, every release |
 
-A human approval adds value where a person knows something the pipeline cannot: that a customer migration is running tonight, that support is not staffed this weekend, or that a regulation requires a named approver. It adds nothing when the approver clicks without looking, and that is where most approvals end up once releases are frequent. Keep one approval in front of production, give it a short checklist, and spend the effort on automated gates.
+A human approval adds value where a person knows something the pipeline cannot: a customer migration tonight, an unstaffed weekend, a regulation that requires a named approver. It adds nothing when the approver clicks without looking, which is where approvals drift once releases are frequent. Keep one approval in front of production and spend the effort on automated gates.
 
 Automatic rollback is the gate that runs after the deploy. At the simplest level, Kubernetes tells you whether the new pods became ready (`kubectl rollout status` exits non-zero after a timeout), and the pipeline runs `kubectl rollout undo`, which restores the previous ReplicaSet's pod template. The stronger signal is your service level objective: if the error rate after the release burns the error budget many times faster than allowed, roll back. [SLOs and error budgets](/learn/reliability/slos-and-error-budgets) explains burn rates, and canary releases with automated analysis, which expose a small share of traffic first and abort on bad metrics, are covered in [safe deploys](/learn/reliability/safe-deploys) and [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize).
 
@@ -242,8 +242,7 @@ On the AWS side, the role trusts GitHub's OIDC provider only for one repository 
 }
 ```
 
-When a job references an environment, GitHub writes `repo:OWNER/REPO:environment:NAME` into the token's `sub` claim. A job that skipped the approval, or a workflow on a feature branch, presents a different subject and AWS refuses it. The role then needs access to the cluster, through an EKS access entry, limited to the `orders` namespace. Any cloud with OIDC federation works the same way; only the action and the trust policy syntax change.
-
+When a job references an environment, GitHub writes `repo:OWNER/REPO:environment:NAME` into the token's `sub` claim. A job that skipped the approval, or a workflow on a feature branch, presents a different subject and AWS refuses it. The role then needs access to the cluster, through an EKS access entry, limited to the `orders` namespace.
 ## Push from CI or pull with GitOps
 
 The workflow above is push-based: CI holds credentials to the cluster and changes it. The alternative is pull-based GitOps, where CI only commits the new digest to a configuration repository and a controller inside the cluster applies it.
@@ -257,7 +256,7 @@ The workflow above is push-based: CI holds credentials to the cluster and change
 | Many clusters | One job per cluster, each with credentials | Each cluster pulls on its own |
 | Moving parts | Few: a workflow | A controller to install, upgrade and monitor |
 
-Push is simpler to start and fine for one or two clusters. GitOps wins when several teams share clusters, when auditors want one record of what runs where, or when drift is a recurring problem. [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) builds the pull model for this same service; its promotion step is a commit instead of `kubectl set image`, and everything else in this lesson still applies.
+Push is simpler to start and fine for one or two clusters. GitOps wins when several teams share clusters, when auditors want one record of what runs where, or when drift keeps recurring. [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) builds the pull model for this service; promotion becomes a commit instead of `kubectl set image`.
 
 ## How you know it is working
 

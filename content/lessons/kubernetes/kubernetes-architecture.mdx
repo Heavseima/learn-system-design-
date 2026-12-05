@@ -42,32 +42,29 @@ Follow one `kubectl apply` of a Deployment with three replicas:
   title="Applying a Deployment with three replicas"
   nodes={[
     { id: "kubectl", label: "kubectl", kind: "client", col: 1, row: 2 },
-    { id: "api", label: "API server", kind: "gateway", col: 3, row: 2, note: "the only door" },
-    { id: "etcd", label: "etcd", kind: "database", col: 3, row: 3, note: "every object" },
-    { id: "ctrl", label: "Controller manager", kind: "worker", col: 2, row: 1, note: "Deployment, RS, Node" },
-    { id: "sched", label: "Scheduler", kind: "worker", col: 4, row: 1 },
-    { id: "nodea", label: "kubelet on node A", kind: "service", col: 5, row: 1 },
-    { id: "nodeb", label: "kubelet on node B", kind: "service", col: 5, row: 3 },
+    { id: "api", label: "API server", kind: "gateway", col: 3, row: 2, note: "persists to etcd" },
+    { id: "ctrl", label: "Controller manager", kind: "worker", col: 3, row: 1, note: "Deployment, RS, Node" },
+    { id: "sched", label: "Scheduler", kind: "worker", col: 3, row: 3 },
+    { id: "nodea", label: "kubelet on node A", kind: "service", col: 5, row: 2 },
+    { id: "nodeb", label: "kubelet on node B", kind: "service", col: 5, row: 3, note: "powered off" },
   ]}
   edges={[
     { from: "kubectl", to: "api", label: "apply", both: true },
-    { from: "api", to: "etcd", label: "persist", both: true },
-    { from: "api", to: "ctrl", label: "watch, write", via: "v", both: true },
-    { from: "api", to: "sched", label: "watch, bind", via: "v", both: true },
+    { from: "api", to: "ctrl", label: "watch, write", both: true },
+    { from: "api", to: "sched", label: "watch, bind", both: true },
     { from: "api", to: "nodea", label: "watch, status", both: true },
-    { from: "api", to: "nodeb", label: "watch, status", both: true },
   ]}
   groups={[
-    { label: "Control plane", col: 2, row: 1, cols: 3, rows: 3 },
-    { label: "Worker nodes", col: 5, row: 1, cols: 1, rows: 3 },
+    { label: "Control plane", col: 2, row: 1, cols: 2, rows: 3 },
+    { label: "Worker nodes", col: 5, row: 2, cols: 1, rows: 2 },
   ]}
   steps={[
-    { title: "Apply", text: "The API server authenticates you, validates the Deployment against its schema, runs admission, writes it to etcd and answers created. No container exists yet.", path: ["kubectl", "api", "etcd"] },
-    { title: "Controllers close the gap", text: "The Deployment controller sees a Deployment with no ReplicaSet and creates one. The ReplicaSet controller sees zero of three Pods and creates three Pod objects with no node assigned.", path: ["api", "ctrl", "api", "etcd"] },
-    { title: "Schedule and run", text: "The scheduler sees unassigned Pods, scores the nodes and writes a binding for each. Each kubelet sees Pods bound to its node, has the runtime start the containers and reports status back.", path: ["api", "sched", "api", "nodea", "api"] },
-    { title: "Node B dies", text: "Node B's heartbeats stop. The node controller marks it NotReady and taints it; after the default 300-second toleration its Pods are evicted, the ReplicaSet controller creates replacements and the scheduler binds them to node A.", path: ["nodeb", "api", "ctrl", "api", "sched", "api", "nodea"] },
+    { title: "Apply", text: "The API server authenticates you, validates the Deployment against its schema, runs admission, writes it to etcd and answers created. No container exists yet.", path: ["kubectl", "api"] },
+    { title: "Controllers close the gap", text: "The Deployment controller sees a Deployment with no ReplicaSet and creates one. The ReplicaSet controller sees zero of three Pods and creates three Pod objects with no node assigned.", path: ["api", "ctrl", "api"] },
+    { title: "Schedule and run", text: "The scheduler sees unassigned Pods, scores the nodes and writes a binding for each. Each kubelet watches for Pods bound to its node, has the runtime start the containers and reports status back.", path: ["api", "sched", "api", "nodea", "api"] },
+    { title: "Node B dies", text: "Node B's kubelet stops renewing its heartbeat. The node controller marks it NotReady and taints it; after the default 300-second toleration its Pods are evicted, the ReplicaSet controller creates replacements and the scheduler binds them to node A.", path: ["api", "ctrl", "api", "sched", "api", "nodea"] },
   ]}
-  caption="Nothing calls anything else directly. Each component watches the API server and writes its own small piece of the state."
+  caption="Nothing calls anything else directly. Each component watches the API server, which keeps all state in etcd, and writes its own small piece of it. Node B has no line because it has gone silent."
 />
 
 Three consequences fall out of this design, and you will lean on them weekly:
@@ -239,7 +236,7 @@ Keep the cluster: the rest of the track builds on it.
 
 **The image is not in the cluster.** Symptom: Pods show `ErrImagePull`, then `ImagePullBackOff`, and `kubectl describe pod` reports that pulling `orders:1.0.0` failed. The kind nodes have their own containerd and never see your Docker images. Fix: `kind load docker-image orders:1.0.0` (or `minikube image load`), and do not use the `latest` tag locally, because it defaults `imagePullPolicy` to `Always`.
 
-**Editing a Pod a Deployment owns.** Symptom: `kubectl edit pod` to change the image fails with `The Pod "orders-..." is invalid: spec: Forbidden: pod updates may not change fields other than` a short list, and deleting the Pod only brings back an identical one. Fix: change the Deployment's template.
+**Editing a Pod a Deployment owns.** Symptom: `kubectl edit pod` to add an environment variable fails with `spec: Forbidden: pod updates may not change fields other than` a short list. The image is on that list, so changing it "works" until the Pod is replaced and the old image comes back. Deleting the Pod only brings back an identical one. Fix: change the Deployment's template.
 
 **Imperative drift.** Symptom: you scaled to six during a traffic spike, someone applied the manifest for an unrelated change, and you are back to three. Fix: change the file and apply it, or let an autoscaler own `replicas` and remove it from the file.
 

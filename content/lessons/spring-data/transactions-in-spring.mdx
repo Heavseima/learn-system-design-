@@ -1,0 +1,374 @@
+export const reviewed = "2026-12";
+
+Operations asks for a bulk import: a partner sends a JSON array of orders, and either all of them go in or none do, because a half-imported file is worse than a rejected one. A colleague has written it, put `@Transactional` on the method that saves, and tested it with a good file. You send a file whose third order has no items. The response is an error, and the first two orders are in the database anyway.
+
+This lesson explains why, by following what `@Transactional` actually does. By the end you will have reproduced two classic bugs against Postgres (a self-invocation that silently runs without a transaction, and a checked exception that commits instead of rolling back), watched the rows each one leaves, and fixed both. It starts from the service built in [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories). Written against Spring Boot 4.2 (Spring Framework 7.1, Hibernate ORM 7.4), Java 25 and PostgreSQL 18.
+
+## What @Transactional does, through a proxy
+
+`@Transactional` is not compiled into your method. At startup Spring sees the annotation on a bean and registers a proxy in its place: a generated subclass (CGLIB, Boot's default) that every other bean receives when it asks for yours. When a caller invokes a method through that proxy, the `TransactionInterceptor` runs around the call:
+
+1. Ask the `PlatformTransactionManager` (here `JpaTransactionManager`) for a transaction: borrow a connection from the pool, set auto-commit off, open a persistence context and bind both to the current thread.
+2. Call your real method on the real object.
+3. If it returns normally, flush the persistence context and commit. If it throws an exception that matches the rollback rules, roll back. Either way, release the connection.
+
+Repositories join whatever transaction is bound to the thread. `SimpleJpaRepository` is itself `@Transactional`, so a repository call made with no transaction open runs in its own short transaction and commits immediately. Remember that; it is how both bugs below leave rows behind.
+
+<SequenceDiagram
+  title="The transaction proxy, and the call that skips it"
+  actors={["Controller", "Proxy", "ImportService", "TxManager", "Postgres"]}
+  messages={[
+    { from: "Controller", to: "Proxy", label: "importAll(requests)" },
+    { note: "importAll has no annotation: no transaction" },
+    { from: "Proxy", to: "ImportService", label: "importAll(requests)" },
+    { from: "ImportService", to: "ImportService", label: "this.saveAll(): proxy skipped" },
+    { from: "ImportService", to: "Postgres", label: "save 1: own tx, COMMIT" },
+    { from: "ImportService", to: "Postgres", label: "save 2: own tx, COMMIT" },
+    { from: "ImportService", to: "Controller", label: "InvalidOrderException", kind: "fail" },
+    { note: "Fixed: the annotation is on the method the caller enters" },
+    { from: "Controller", to: "Proxy", label: "importAll(requests)" },
+    { from: "Proxy", to: "TxManager", label: "begin" },
+    { from: "Proxy", to: "ImportService", label: "importAll(requests)" },
+    { from: "ImportService", to: "Postgres", label: "nextval, inserts queued" },
+    { from: "ImportService", to: "Proxy", label: "throws", kind: "fail" },
+    { from: "Proxy", to: "TxManager", label: "rollback (rule matches)" },
+  ]}
+  caption="Only calls that come in through the proxy get a transaction. A call on this inside the class goes straight to the target."
+/>
+
+## Where the boundary goes, and what readOnly changes
+
+Put `@Transactional` on service methods: one service call is one unit of work, a business operation that must succeed or fail as a whole. Not on controllers (HTTP concerns would hold a connection), not on repositories alone (each call would commit separately and two writes would not be atomic). A common pattern, used by `OrderService` in the previous lesson, is `@Transactional(readOnly = true)` on the class and a plain `@Transactional` on each method that writes.
+
+`readOnly = true` is not a comment. With Hibernate and Postgres it does three concrete things, all confirmed in this lesson's project:
+
+- **Hibernate's flush mode becomes `MANUAL`.** Changes to managed entities are never flushed. A read-only method that modifies an entity returns normally and the change is silently dropped.
+- **Hibernate loads entities read-only** (Spring calls `setDefaultReadOnly(true)` on the session), so it keeps no snapshot for dirty checking, which saves memory on large reads.
+- **The connection is marked read-only**, and the Postgres driver turns that into a read-only transaction. A write fails in the database: an insert attempted inside a read-only method gives `ERROR: cannot execute nextval() in a read-only transaction`.
+
+Routing read-only transactions to a replica is something you build on top of this flag; Spring does not do it for you.
+
+## Propagation: joining or suspending
+
+Propagation decides what happens when a transactional method is called while a transaction is already open.
+
+| Propagation | With an open transaction | With none | Use it for |
+| --- | --- | --- | --- |
+| `REQUIRED` (default) | Joins it | Starts one | Almost everything |
+| `REQUIRES_NEW` | Suspends it, starts a separate one | Starts one | Work that must commit even if the caller rolls back, such as recording a failed import attempt |
+| `MANDATORY` | Joins it | Throws | Methods that must never run on their own |
+| `SUPPORTS` | Joins it | Runs without | Rarely useful; reads that do not care |
+| `NOT_SUPPORTED` | Suspends it | Runs without | Long non-database work inside a caller's transaction |
+| `NESTED` | Savepoint inside it | Starts one | Partial rollback in plain JDBC code; off by default in `JpaTransactionManager`, because a savepoint cannot roll back the persistence context |
+
+`REQUIRES_NEW` is the one to understand concretely. An import that fails should still leave an audit row saying who sent which file and why it failed. Write that row from a method on another bean annotated `@Transactional(propagation = Propagation.REQUIRES_NEW)`: it commits on its own connection, and the import's rollback cannot undo it. The cost is a second pooled connection held while the first waits, so a pool of 10 can deadlock under 10 concurrent callers that each need a second one.
+
+Joining has a sharp edge. When a method that joined the transaction throws a runtime exception through its proxy, the shared transaction is marked rollback-only, even if the caller catches the exception and carries on. The caller's commit then fails with `UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only`, and none of its work is saved.
+
+## Rollback rules: unchecked only, unless you say so
+
+By default Spring rolls back for `RuntimeException` and `Error`, and commits for checked exceptions. The rule comes from EJB, where a checked exception was a business outcome rather than a failure. It surprises nearly everyone, because "an exception escaped my transactional method" sounds like it must mean rollback.
+
+Three ways to change it:
+
+- Per method: `@Transactional(rollbackFor = InvalidOrderException.class)`.
+- Make the exception unchecked by extending `RuntimeException`.
+- Globally, since Spring Framework 6.2: `@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)` on a configuration class, which the Spring reference recommends unless you rely on commit-on-checked-exception behaviour. Boot backs off its own transaction setup when you declare the annotation.
+
+The global setting, in `TransactionConfig.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.context.annotation.Configuration;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.annotation.RollbackOn;
+
+@Configuration
+@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)
+class TransactionConfig {
+}
+```
+
+## Isolation and optimistic locking
+
+Each transaction runs at an isolation level; Postgres defaults to Read Committed, and `@Transactional(isolation = ...)` changes it per transaction. [Transactions and isolation](/learn/data/transactions-and-isolation) covers what each level allows. In practice, most Spring services stay at Read Committed and protect the read-modify-write cycle with the `@Version` column from the previous lesson.
+
+Every update Hibernate sends for `Order` ends in `where id=? and version=?`. If another transaction changed the row since you read it, the version no longer matches, the update touches zero rows, and Hibernate throws. What arrives in your code, captured by cancelling one order from two overlapping transactions:
+
+```text
+org.springframework.orm.ObjectOptimisticLockingFailureException: Batch update returned unexpected row count from update 0 (expected row count 1 but was 0) [update orders set created_at=?,customer_id=?,status=?,version=? where id=? and version=?] for entity [com.example.orders.Order with id '205']
+```
+
+Spring translates Hibernate's `StaleStateException` into `ObjectOptimisticLockingFailureException`, a subclass of `OptimisticLockingFailureException`. Catch the parent type at the edge and return 409 Conflict, or retry the whole transaction (reload, reapply, save) a bounded number of times. Retrying only the `save` inside the failed transaction does not work: the persistence context still holds the stale version.
+
+## Keep remote calls out of the transaction
+
+A transaction holds a pooled connection and row locks from its first statement until commit. Put an HTTP call to a payment provider inside it and both are held for the call's full duration, timeouts included. With a 10-connection pool and a provider that takes 2 seconds, ten concurrent checkouts exhaust the pool, and every other endpoint that needs the database waits.
+
+It is also wrong on failure. If the call succeeds and the commit then fails, the provider has charged for an order that does not exist. If you call after commit and the process dies in between, the order exists and nobody was told. The reliable pattern writes an outbox row in the same transaction and lets a separate process make the call; see [outbox and sagas](/learn/distributed/outbox-and-sagas).
+
+When the boundary does not match a whole method, use `TransactionTemplate`, which Boot auto-configures. It runs a callback in a transaction and commits when it returns, or rolls back if it throws a runtime exception or you call `status.setRollbackOnly()`. Here it lets the import validate before any connection is taken, and keeps the transaction to the inserts. In `OrderImportService.java`, this version of `importAll` is an alternative to the annotation-based fix in the hands-on:
+
+```java
+    public List<Long> importAll(List<CreateOrderRequest> requests) throws InvalidOrderException {
+        for (int i = 0; i < requests.size(); i++) {
+            List<CreateOrderRequest.Item> items = requests.get(i).items();
+            if (items == null || items.isEmpty()) {
+                throw new InvalidOrderException("order " + (i + 1) + " has no items");
+            }
+        }
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        return transactions.execute(status -> requests.stream()
+                .map(r -> orders.save(new Order(r.customerId(), r.toLineItems(), now)).id())
+                .toList());
+    }
+```
+
+It needs a `private final TransactionTemplate transactions;` field set from the constructor, and the import `org.springframework.transaction.support.TransactionTemplate`.
+
+## Hands-on
+
+Start from the finished project of [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), with its Postgres container running.
+
+1. Add the import's checked exception, in `InvalidOrderException.java`:
+
+```java
+package com.example.orders;
+
+public class InvalidOrderException extends Exception {
+
+    public InvalidOrderException(String message) {
+        super(message);
+    }
+}
+```
+
+2. Add the service with both bugs, in `OrderImportService.java`. The public entry point delegates to a transactional method in the same class:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class OrderImportService {
+
+    private final OrderRepository orders;
+
+    public OrderImportService(OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    public List<Long> importAll(List<CreateOrderRequest> requests) throws InvalidOrderException {
+        return saveAll(requests);
+    }
+
+    @Transactional
+    public List<Long> saveAll(List<CreateOrderRequest> requests) throws InvalidOrderException {
+        List<Long> ids = new ArrayList<>();
+        for (CreateOrderRequest request : requests) {
+            if (request.items() == null || request.items().isEmpty()) {
+                throw new InvalidOrderException("order " + (ids.size() + 1) + " has no items");
+            }
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            ids.add(orders.save(new Order(request.customerId(), request.toLineItems(), now)).id());
+        }
+        return ids;
+    }
+}
+```
+
+3. Expose it, in `OrderImportController.java`. The handler turns the exception into a 422 with a problem body:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class OrderImportController {
+
+    private final OrderImportService imports;
+
+    public OrderImportController(OrderImportService imports) {
+        this.imports = imports;
+    }
+
+    @PostMapping("/orders/import")
+    public List<Long> importAll(@RequestBody List<CreateOrderRequest> requests)
+            throws InvalidOrderException {
+        return imports.importAll(requests);
+    }
+
+    @ExceptionHandler
+    ProblemDetail invalid(InvalidOrderException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, e.getMessage());
+    }
+}
+```
+
+4. Add one line to `application.properties` so the transaction manager narrates, then empty the tables and start the service:
+
+```properties
+logging.level.org.springframework.orm.jpa.JpaTransactionManager=debug
+```
+
+```bash
+docker exec orders-db psql -U orders -c 'truncate order_line_items, orders'
+./mvnw spring-boot:run
+```
+
+5. In a second terminal, import three orders where the third is invalid, then look at the table:
+
+```bash
+curl -s -X POST localhost:8080/orders/import -H 'Content-Type: application/json' -d '[{"customerId":"c-1","items":[{"sku":"BOOK-1","quantity":1,"unitPrice":12.50}]},{"customerId":"c-2","items":[{"sku":"MUG-3","quantity":2,"unitPrice":8.00}]},{"customerId":"c-3","items":[]}]'
+docker exec orders-db psql -U orders -c 'select customer_id, status from orders order by id'
+```
+
+```text
+{"detail":"order 3 has no items","status":422,"title":"Unprocessable Content"}
+ customer_id | status 
+-------------+--------
+ c-1         | NEW
+ c-2         | NEW
+(2 rows)
+```
+
+The log names every transaction that ran (prefixes trimmed). There is no transaction for `saveAll`, only one per repository call, each committed on its own:
+
+```text
+Creating new transaction with name [org.springframework.data.jpa.repository.support.SimpleJpaRepository.save]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT
+Committing JPA transaction on EntityManager [SessionImpl(2068222246<open>)]
+Creating new transaction with name [org.springframework.data.jpa.repository.support.SimpleJpaRepository.save]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT
+Committing JPA transaction on EntityManager [SessionImpl(2113694759<open>)]
+```
+
+6. Fix the self-invocation: move `@Transactional` from `saveAll` to `importAll`, and make `saveAll` private. Truncate, restart and repeat step 5. The response is the same, and so are the two rows. The log now shows the exception escaping and the transaction committing anyway:
+
+```text
+Creating new transaction with name [com.example.orders.OrderImportService.importAll]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT
+Participating in existing transaction
+Initiating transaction commit
+insert into orders (created_at,customer_id,status,version,id) values (?,?,?,?,?)
+```
+
+That is the second bug: `InvalidOrderException` is checked, so the default rule commits.
+
+7. Fix the rollback rule: change the annotation on `importAll` to `@Transactional(rollbackFor = InvalidOrderException.class)`. Truncate, restart, repeat step 5:
+
+```text
+Creating new transaction with name [com.example.orders.OrderImportService.importAll]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT,-com.example.orders.InvalidOrderException
+Initiating transaction rollback
+Rolling back JPA transaction on EntityManager [SessionImpl(1910134203<open>)]
+ customer_id | status 
+-------------+--------
+(0 rows)
+```
+
+The `-com.example.orders.InvalidOrderException` in the transaction description is the rollback rule. Send the first two orders on their own and both rows appear. Their ids skip a block of numbers: sequence values handed out to a rolled-back transaction are never returned, which is normal.
+
+## Common mistakes
+
+| Pitfall | Symptom | Fix |
+| --- | --- | --- |
+| Self-invocation (`this.method()`) | No `Creating new transaction` line for the method; rows from a failed call remain | Annotate the method callers enter, move the method to another bean, or use `TransactionTemplate` |
+| `@Transactional` on a `private` method | Same as self-invocation; no error or warning | Make it non-private and call it through the proxy |
+| `final` method on a CGLIB-proxied bean | Startup warning `Public final method [...] cannot get proxied via CGLIB`, then `NullPointerException: ... because "this.orders" is null` | Remove `final` |
+| Called from the constructor or `@PostConstruct` | Runs before or outside the proxy, so no transaction | Use an `ApplicationReadyEvent` listener on another bean, or `TransactionTemplate` |
+| Checked exception escapes | Exception reaches the caller and the data commits | `rollbackFor`, an unchecked exception, or `rollbackOn = ALL_EXCEPTIONS` |
+| Exception caught inside the method | Method returns normally and commits half its work; or `UnexpectedRollbackException` if a joined call already marked it rollback-only | Let it propagate, or call `setRollbackOnly()` deliberately |
+| Write inside `readOnly = true` | Change silently dropped, or `cannot execute nextval() in a read-only transaction` | Separate read and write methods |
+
+**HTTP call inside a transaction.** Symptom: HikariCP's `Connection is not available, request timed out after 30000ms` on unrelated endpoints when a downstream slows down. Fix: call outside the transaction, or through an outbox.
+
+**Retrying an optimistic lock failure inside the same transaction.** Symptom: the retry fails again with the same `ObjectOptimisticLockingFailureException`. Fix: retry the whole transactional method from outside it.
+
+## Checklist
+
+- [ ] Transactions start in the service layer, on the methods external callers enter.
+- [ ] No transactional method is `private`, `final` or reached only through `this`.
+- [ ] Checked exceptions roll back, through `rollbackFor` or a global `rollbackOn = ALL_EXCEPTIONS`.
+- [ ] Read paths use `readOnly = true`, and no read-only method modifies entities.
+- [ ] No HTTP, message-broker or file call happens while a transaction is open, or the outbox pattern covers it.
+- [ ] Optimistic lock failures map to 409 or a bounded retry of the whole operation.
+- [ ] `REQUIRES_NEW` is used only where a separate commit is the requirement, with the pool sized for the second connection.
+- [ ] A test proves the all-or-nothing behaviour of each multi-write operation against a real database.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A @Service has a public method process() with no annotation, which calls this.persistAll(), annotated @Transactional. persistAll saves three orders and throws IllegalStateException on the third. How many orders are in the table afterwards?",
+      options: ["0", "2", "3", "It depends on the isolation level"],
+      answer: 1,
+      why: "The call to persistAll does not pass through the proxy, so there is no transaction around it. Each save runs in the repository's own transaction and commits; the third never saves. The exception type does not matter when no transaction exists.",
+    },
+    {
+      q: "A @Transactional method saves an order and then throws java.io.IOException, a checked exception. No rollback rules are configured. What happens?",
+      options: [
+        "The transaction rolls back and the IOException reaches the caller",
+        "The transaction commits, the order is saved, and the IOException reaches the caller",
+        "Spring wraps the IOException in an UnexpectedRollbackException",
+        "The transaction stays open until the exception is handled",
+      ],
+      answer: 1,
+      why: "Spring's default rolls back only for RuntimeException and Error. A checked exception commits. rollbackFor, an unchecked exception or rollbackOn = ALL_EXCEPTIONS changes that.",
+    },
+    {
+      q: "A @Transactional(readOnly = true) method loads an order, calls order.cancel() and returns. There is no error. What is in the database?",
+      options: [
+        "The order is cancelled",
+        "The order is cancelled and the version incremented twice",
+        "The order is unchanged, because the session's flush mode is MANUAL and nothing was flushed",
+        "The order is unchanged, because Postgres rejected the update",
+      ],
+      answer: 2,
+      why: "readOnly sets Hibernate's flush mode to MANUAL, so no UPDATE is ever sent and Postgres never sees a write to reject. The change is dropped without an error.",
+    },
+    {
+      q: "Outer @Transactional method A calls B on another bean, also @Transactional (REQUIRED). B throws a RuntimeException, A catches it and returns normally. What does A's caller see?",
+      options: [
+        "A normal return, with A's writes committed",
+        "A normal return, with nothing committed",
+        "UnexpectedRollbackException, and none of A's writes are saved",
+        "The original RuntimeException",
+      ],
+      answer: 2,
+      why: "B joined A's transaction, and the exception crossing B's proxy marked it rollback-only. When A tries to commit, Spring rolls back and throws UnexpectedRollbackException. REQUIRES_NEW on B would isolate it.",
+    },
+    {
+      q: "A checkout method is @Transactional and calls a payment API with a 5-second timeout. The pool has 10 connections. The provider degrades and starts timing out. What breaks first?",
+      options: [
+        "Only checkout, which returns errors after 5 seconds",
+        "Every endpoint that needs a database connection, because checkouts hold all 10 connections while waiting",
+        "The payment provider, from too many retries",
+        "Nothing, because the transaction is rolled back after the timeout",
+      ],
+      answer: 1,
+      why: "Each waiting checkout holds a pooled connection for the length of the call. Ten slow checkouts take the whole pool, and other requests queue for a connection until Hikari's 30-second timeout. Keep remote calls outside the transaction.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Using @Transactional](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html), Spring Framework reference. Proxy mode, method visibility, self-invocation, the settings table and the global `rollbackOn` option.
+- [Transaction propagation](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html), Spring Framework reference. `REQUIRED`, `REQUIRES_NEW` and `NESTED`, including rollback-only marking in joined transactions.
+- [Rolling back a declarative transaction](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html), Spring Framework reference. Default rollback rules and how to configure them.
+- [Programmatic transaction management](https://docs.spring.io/spring-framework/reference/data-access/transaction/programmatic.html), Spring Framework reference. `TransactionTemplate` and when to prefer it.
+- [Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html), PostgreSQL documentation. What Read Committed, Repeatable Read and Serializable guarantee in Postgres.

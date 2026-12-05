@@ -1,0 +1,168 @@
+export const reviewed = "2026-12";
+
+Keep this sheet open while you estimate or review a design. Each row stands alone: find the quantity, read the figure, check the source and the year it holds for, and carry the order of magnitude rather than the last digit. Figures marked as assumptions are inputs for your own arithmetic, not facts about your system; replace them with measurements as soon as you have some. The methods behind these numbers are taught in [latency, throughput and the numbers that matter](/learn/foundations/latency-and-throughput) and [back-of-envelope capacity estimation](/learn/foundations/capacity-estimation).
+
+## Latency orders of magnitude
+
+The classic table. All rows except the two SSD rows are from the "Numbers Everyone Should Know" slide in Jeff Dean's LADIS 2009 keynote (the slide deck is dated October 2009). Peter Norvig published an earlier, overlapping table of "approximate timing for various operations on a typical PC" in his essay "Teach Yourself Programming in Ten Years". The SSD rows come from the widely shared "Latency Comparison Numbers" gist, which credits Dean and Norvig and dates its figures to "~2012".
+
+| Operation | Time | Relative to a memory reference |
+| --- | --- | --- |
+| L1 cache reference | 0.5 ns | 0.005 |
+| Branch mispredict | 5 ns | 0.05 |
+| L2 cache reference | 7 ns | 0.07 |
+| Mutex lock/unlock | 25 ns | 0.25 |
+| Main memory reference | 100 ns | 1 |
+| Compress 1 KB with Zippy | 3 µs | 30 |
+| Send 2 KB over a 1 Gbit/s network | 20 µs | 200 |
+| Read 4 KB randomly from SSD (2012 row) | 150 µs | 1,500 |
+| Read 1 MB sequentially from memory | 250 µs | 2,500 |
+| Round trip within the same datacenter | 500 µs (0.5 ms) | 5,000 |
+| Read 1 MB sequentially from SSD (2012 row) | 1 ms | 10,000 |
+| Disk seek | 10 ms | 100,000 |
+| Read 1 MB sequentially from disk | 20 ms | 200,000 |
+| Packet California to the Netherlands and back | 150 ms | 1,500,000 |
+
+**The caveat.** These are 2009 and 2012 figures for the hardware of the time. Caches, SSDs and networks have all changed since, and the SSD rows vary widely between drive generations. Use the table for orders of magnitude and for ratios (a network round trip costs thousands of memory references; an intercontinental one costs hundreds of in-datacenter ones), never as a measurement of your system. When a design turns on one of these rows, measure it on your own hardware.
+
+## Network round trips from distance
+
+Light in fibre is slower than in vacuum by the fibre's group index. Corning's SMF-28 Ultra product sheet (revision of February 2024) gives an effective group index of 1.4682 at 1550 nm, so:
+
+```text
+speed in fibre = 299,792 km/s / 1.4682 = about 204,000 km/s
+round with:      200,000 km/s, so 1 ms of round trip per 100 km of path
+minimum RTT    = 2 * distance / 200,000 km/s = distance / 100,000 km/s
+```
+
+| Path | Distance assumed | Minimum RTT from fibre alone | Where the distance comes from |
+| --- | --- | --- | --- |
+| Within one zone | 2 km of cable (assumption) | 0.02 ms | Propagation is negligible; the 0.5 ms datacenter row is switching and software |
+| Across zones in one region | Up to 100 km | Up to 1 ms | AWS documents its Availability Zones as within 100 km (60 miles) of each other |
+| US east to west coast (New York to San Francisco) | 4,130 km | 41 ms | Great-circle distance, computed |
+| Across the Atlantic (New York to London) | 5,570 km | 56 ms | Great-circle distance, computed |
+| Across the Pacific (San Francisco to Tokyo) | 8,270 km | 83 ms | Great-circle distance, computed |
+| Virginia to Sydney | 15,680 km | 157 ms | Great-circle distance, computed |
+
+Great-circle distances are computed with the haversine formula from city-centre coordinates and an Earth radius of 6,371 km. Real cable routes are longer than the great circle and add routers and queues, so measured RTTs are higher than this column; treat it as a floor no software change can beat. AWS describes the cross-zone figure as "single-digit millisecond latency" in its fault isolation whitepaper. The [network path lesson](/learn/foundations/network-path) counts how many of these round trips one cold HTTPS request costs.
+
+## Time
+
+| Period | Exact seconds | Use in your head | Error of the shortcut |
+| --- | --- | --- | --- |
+| Minute | 60 | 60 | None |
+| Hour | 3,600 | 3.6 * 10^3 | None |
+| Day | 86,400 | 10^5 | Shortcut is 16% too large, so rates come out 14% low |
+| 30-day month | 2,592,000 | 2.5 * 10^6 | 3.5% low |
+| 365-day year | 31,536,000 | 3 * 10^7 (or pi * 10^7) | 5% low (0.4% low with pi) |
+| Mean Gregorian year (365.25 days) | 31,557,600 | Same | Matters only past three significant figures |
+
+This sheet and the lessons use 30-day months and 365-day years. The [availability lab](/labs/availability) uses mean months (30.44 days) and years (365.25 days), so its downtime figures are up to 1.5% larger than the table below.
+
+## Sizes
+
+| Quantity | Exact | Use in your head |
+| --- | --- | --- |
+| 2^10 bytes (KiB) | 1,024 | 10^3 (the true value is 2.4% larger) |
+| 2^20 bytes (MiB) | 1,048,576 | 10^6 (4.9% larger) |
+| 2^30 bytes (GiB) | 1,073,741,824 | 10^9 (7.4% larger) |
+| 2^40 bytes (TiB) | 1,099,511,627,776 | 10^12 (10% larger) |
+| 1 Gbit/s | 125 MB/s | Divide bits by 8 |
+
+Bytes for common types. Storage sizes are from the PostgreSQL 19 documentation (data types chapter, checked December 2026); other databases are similar but check yours.
+
+| Type | Bytes | Source |
+| --- | --- | --- |
+| `smallint`, `integer`, `bigint` | 2, 4, 8 | PostgreSQL numeric types table |
+| `real`, `double precision` | 4, 8 | PostgreSQL numeric types table |
+| `numeric` | Variable: 2 per 4 decimal digits plus 3 to 8 overhead | PostgreSQL numeric types |
+| `timestamp`, `timestamptz` | 8 | PostgreSQL date/time types table |
+| `date` | 4 | PostgreSQL date/time types table |
+| UUID, binary | 16 | RFC 9562 (2024): "A UUID is 128 bits long" |
+| UUID as text | 36 characters | 32 hex digits and 4 hyphens, per the RFC 9562 format |
+| Timestamp as ISO 8601 text, `2026-12-06T10:15:30Z` | 20 characters | Count of the example |
+| Unix time in seconds as int64 | 8 | 64-bit integer |
+
+A small JSON document, as a stated assumption. This order record, minified, is 183 bytes:
+
+```json
+{"id":"f81d4fae-7dec-11d0-a765-00a0c91e6bf6","user_id":"1b4e28ba-2fa1-11d2-883f-0016d3cca427","status":"paid","amount_cents":1999,"currency":"EUR","created_at":"2026-12-06T10:15:30Z"}
+```
+
+Two text UUIDs and a text timestamp are 92 of those bytes. Assume about 200 B for a small record like this on the wire, and 1 to 2 KB for a typical API response with a few nested objects; then measure your real payloads. Stored size adds row headers and indexes, so estimates in the [capacity lesson](/learn/foundations/capacity-estimation) state bytes "including indexes".
+
+## Availability nines
+
+`allowed downtime = (1 - availability) * period`, with a 365-day year (8,760 hours), a 30-day month (43,200 minutes) and a 1,440-minute day. All rows recomputed.
+
+| Availability | Per year | Per 30-day month | Per day |
+| --- | --- | --- | --- |
+| 99% | 87.6 h | 7.2 h (432 min) | 14.4 min |
+| 99.5% | 43.8 h | 3.6 h (216 min) | 7.2 min |
+| 99.9% | 8.76 h | 43.2 min | 86.4 s |
+| 99.95% | 4.38 h | 21.6 min | 43.2 s |
+| 99.99% | 52.6 min | 4.32 min | 8.64 s |
+| 99.999% | 5.26 min | 25.9 s | 0.86 s |
+
+Each extra nine divides the budget by ten. Google's SRE book has the same conversion as an appendix ("Availability Table"). How these compose across dependencies is in [availability and failure math](/learn/foundations/availability-math); turning them into an error budget is in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets).
+
+## Throughput rules of thumb
+
+Every row is arithmetic on 86,400 seconds a day or a 30-day month. These are averages; multiply by a peak factor measured from your own traffic.
+
+| Volume | Exact average rate | Remember as |
+| --- | --- | --- |
+| 1 million a day | 1,000,000 / 86,400 = 11.6 per second | About 12 a second |
+| 100 million a day | 1,157 per second | About 1,200 a second |
+| 1 billion a day | 11,574 per second | About 12,000 a second |
+| 1 billion a month (30 days) | 10^9 / 2,592,000 = 386 per second | About 400 a second |
+| 1,000 a second, sustained | 86.4 million a day | About 10^8 a day |
+| 10 KB per request at 1,000 a second | 10 MB/s = 80 Mbit/s | Multiply bytes by 8 for bits |
+
+Little's law, `concurrency = throughput * latency`, turns a rate into requests in flight: 2,000 a second at 50 ms is 100 in flight. The [capacity lab](/labs/capacity) runs the whole chain.
+
+## Percentiles and fan-out
+
+| Fact | Arithmetic | Use it for |
+| --- | --- | --- |
+| p99 at 1,000 requests a second | 1% of 1,000 = 10 slow requests a second, 600 a minute | Turning a percentile into a count of unhappy users |
+| Percentiles do not average | Mean of per-host p99s is not the fleet p99 | Merge histograms, then compute the percentile |
+| Share of requests hitting a 1% tail across N parallel calls | `1 - 0.99^N` | Predicting the user-facing tail from a backend p99 |
+
+`1 - 0.99^N`, recomputed, assuming independent calls:
+
+| Calls per request (N) | Share of requests that wait on at least one call slower than its p99 |
+| --- | --- |
+| 1 | 1.0% |
+| 5 | 4.9% |
+| 10 | 9.6% |
+| 20 | 18.2% |
+| 50 | 39.5% |
+| 100 | 63.4% |
+
+The 100-call row is the example in Dean and Barroso's "The Tail at Scale" (Communications of the ACM, 2013): 63% of user requests take longer than the backends' one-second p99. At p99.9 per call, 100 calls give `1 - 0.999^100`, about 9.5%. Correlated slowness (a shared saturated database) makes it worse than this model. See [tail latency and fan-out](/learn/scaling/tail-latency) and the [tail latency lab](/labs/tail-latency).
+
+## Tokens for LLM work
+
+Approximations for English text, as each provider's own documentation states them (checked December 2026). Tokenisers differ between models and languages; count with your provider's tokeniser or token-counting API before you commit to a budget.
+
+| Rule of thumb | Source |
+| --- | --- |
+| 1 token is about 4 characters of English | OpenAI Help Center, "What are tokens and how to count them?" |
+| 1 token is about three quarters of a word; 100 tokens about 75 words | Same OpenAI article |
+| A token is about 4 characters; 100 tokens about 60 to 80 English words | Google Gemini API documentation, "Understand and count tokens" |
+| Other languages have different character, word and token ratios | The OpenAI article, which gives no figures for them |
+
+Derived, as illustration: a 750-word English document is about 1,000 tokens by the OpenAI ratio, and a 4,000-token retrieved context is about 3,000 words. Prices, context-window sizes and output speeds change too often for a sheet; put assumed values into the formulas in [cost and latency for LLM systems](/learn/ai-systems/llm-cost-and-latency) and the [LLM cost lab](/labs/llm-cost).
+
+## Sources
+
+- [Designs, Lessons and Advice from Building Large Distributed Systems](https://www.cs.cornell.edu/projects/ladis2009/talks/dean-keynote-ladis2009.pdf), Jeff Dean, LADIS 2009 keynote.
+- [Teach Yourself Programming in Ten Years](https://norvig.com/21-days.html), Peter Norvig, the timing table under "Answers".
+- [Latency Comparison Numbers](https://gist.github.com/jboner/2841832), the gist credited to Dean and Norvig, source of the SSD rows.
+- [Corning SMF-28 Ultra optical fiber product information](https://www.corning.com/media/worldwide/coc/documents/Fiber/product-information-sheets/PI-1424-AEN.pdf), the group index.
+- [AWS Regions and Availability Zones](https://aws.amazon.com/about-aws/global-infrastructure/regions_az/), the 100 km figure.
+- [RFC 9562: Universally Unique IDentifiers](https://www.rfc-editor.org/rfc/rfc9562), and the [PostgreSQL date/time types](https://www.postgresql.org/docs/current/datatype-datetime.html) and [numeric types](https://www.postgresql.org/docs/current/datatype-numeric.html) pages.
+- [Availability Table](https://sre.google/sre-book/availability-table/), Google SRE book, appendix A.
+- [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/), Dean and Barroso, 2013.
+- [What are tokens and how to count them?](https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them), OpenAI, and [Understand and count tokens](https://ai.google.dev/gemini-api/docs/tokens), Google.

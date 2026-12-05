@@ -1,0 +1,138 @@
+## The brief
+
+Your engineering organisation has 1,800 repositories on GitHub and about 450 engineers. Reviews are the bottleneck: pull requests wait a day for a first look, and reviewers spend that look on missing null checks and unclosed resources instead of design. The VP of engineering wants an AI reviewer on every pull request. The ticket:
+
+> **An AI reviewer that is worth reading.**
+>
+> - About 1,200 pull requests opened and 3,600 pushes to open pull requests on a working day, over a 10-hour day, with the peak hour at three times the average.
+> - Review comments appear within 10 minutes of the last push, at p90.
+> - The agent may read the repository, run the repository's linters and unit tests, and post review comments. It never approves, requests changes, pushes or merges.
+> - Some repositories hold deploy credentials in their CI settings. Contractors and new hires open pull requests too.
+> - A noisy reviewer gets muted within a week. Engineers must be able to say a comment was wrong, and the team must be able to measure quality before widening the rollout.
+> - Budget ceiling: $25,000 a month for model usage. Stay provider-neutral.
+
+All model prices, context sizes and speeds in your answer are assumptions of the exercise; label them. A finished answer contains: how a push becomes exactly one review job; what context the agent gets and how it is bounded; the agent loop and its tools; how untrusted pull request content is contained; budgets per review with cost arithmetic in tokens and money; durability when a worker dies; how duplicate and stale comments are avoided; how quality is measured; and how it rolls out and is switched off.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "webhook-idempotency", text: "Acknowledges the webhook quickly after verifying its signature, deduplicates on the delivery id, keeps one job per repository and pull request carrying the latest head commit, and reconciles for missed deliveries" },
+    { id: "debounce-supersede", text: "Debounces bursts of pushes and cancels or supersedes the job for an older head commit" },
+    { id: "bounded-context", text: "Bounds the context (diff size cap, file priority, guidelines read from the default branch rather than the pull request branch) and says what happens to oversized pull requests" },
+    { id: "tool-boundary", text: "Gives the model read-only repository tools and a structured findings output, with the orchestrator holding the token and doing the only write (comments)" },
+    { id: "injection-containment", text: "Treats pull request content as instructions an attacker wrote, and limits what they can reach: no secrets, no merge or push rights, token scoped to one repository, restricted network" },
+    { id: "sandbox", text: "Runs tests in an isolated sandbox with no credentials, no general network egress, and CPU, memory and time limits" },
+    { id: "budgets-cost", text: "Sets per-review budgets in steps, tokens and wall-clock time, and computes cost per review and per month at labelled assumed prices against the ceiling" },
+    { id: "durability", text: "Checkpoints each step so a crashed run resumes from its log on another worker without re-posting or re-running finished steps" },
+    { id: "stale-duplicate", text: "Checks the head commit before posting, fingerprints findings so a later review does not repeat them, and caps comments per review" },
+    { id: "quality-eval", text: "Measures precision on an eval set of past pull requests before rollout, favours precision over recall, and captures feedback from reactions and resolved comments" },
+    { id: "rollout-kill", text: "Rolls out by repository with shadow mode first, per-repository opt-out, and a kill switch checked before every model call and every post" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+Labelled assumptions, illustrative only: debouncing collapses 4,800 opens and pushes into 2,400 reviews a day; an average review takes 8 model steps averaging 12,000 input tokens each and 6,000 output tokens in total; the model costs $3 per million input tokens and $15 per million output.
+
+```text
+reviews an hour, peak = 2,400 / 10 * 3             = 720 (0.2 a second)
+in flight at peak     = 0.2/s * 240 s average run  = about 48 concurrent runs
+tokens per review     = 8 * 12,000 = 96,000 in; 6,000 out
+cost per review       = 96,000 * $3/1e6 + 6,000 * $15/1e6 = $0.29 + $0.09 = $0.38
+per month             = 2,400 * $0.38 * 22 working days   = about $20,000
+peak input tokens     = 720 * 96,000 / 60 = about 1.15 million a minute
+```
+
+That is inside the $25,000 ceiling with little margin, so budgets are hard limits, not hints. Check the peak tokens a minute against your provider quota before launch. The [LLM cost lab](/labs/llm-cost) shows what prompt caching of the shared prefix would save.
+
+### From push to one job
+
+A GitHub App subscribes to `pull_request` events (`opened`, `synchronize`, `reopened`, `ready_for_review`). GitHub's webhook guidance asks for a 2xx within 10 seconds, so the receiver only verifies `X-Hub-Signature-256`, inserts the delivery keyed by `X-GitHub-Delivery` (a redelivery keeps the same id, so a duplicate insert is a no-op), and returns. The same insert creates or updates a job keyed `(repo, pr)` holding the latest `head_sha`, runnable three minutes after the last push. A newer push replaces the head and cancels a run in progress for the old one.
+
+The same guidance tells you to redeliver missed webhooks yourself, so a reconciler lists recently updated open pull requests every 10 minutes and enqueues any head with no review. See [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+
+<ArchDiagram
+  title="Review agent: one job per head commit, one writer to GitHub"
+  nodes={[
+    { id: "recon", label: "Reconciler", kind: "worker", col: 1, row: 1, note: "every 10 min" },
+    { id: "hook", label: "Webhook receiver", kind: "service", col: 2, row: 1, note: "verify, dedupe" },
+    { id: "jobs", label: "Jobs and run log", kind: "database", col: 3, row: 1, note: "key: repo, PR" },
+    { id: "gh", label: "GitHub", kind: "external", col: 2, row: 2 },
+    { id: "orch", label: "Orchestrator", kind: "worker", col: 3, row: 2, note: "holds the token" },
+    { id: "llm", label: "Model API", kind: "model", col: 4, row: 2 },
+    { id: "sandbox", label: "Test sandbox", kind: "worker", col: 3, row: 3, note: "no secrets, no egress" },
+  ]}
+  edges={[
+    { from: "gh", to: "hook", label: "webhook" },
+    { from: "hook", to: "jobs", label: "insert" },
+    { from: "recon", to: "hook", label: "missed" },
+    { from: "recon", to: "gh", label: "list open PRs", via: "v", both: true },
+    { from: "jobs", to: "orch", label: "claim, log", both: true },
+    { from: "orch", to: "gh", label: "API", both: true },
+    { from: "orch", to: "llm", label: "prompt", both: true },
+    { from: "orch", to: "sandbox", label: "run tests", both: true },
+  ]}
+  steps={[
+    { title: "Push to review", text: "The webhook becomes a job for the new head. A worker claims it, loops with the model through read-only tools, and posts one review.", path: ["gh", "hook", "jobs", "orch", "llm", "orch", "gh"] },
+    { title: "Running tests", text: "The model asks for the unit tests. The orchestrator runs them in a throwaway sandbox and returns the output as more untrusted text.", path: ["orch", "sandbox", "orch"] },
+    { title: "Worker crash", text: "The lease on the job expires. Another worker claims it and replays the run log: finished tool calls and model turns are read back, not repeated.", path: ["jobs", "orch", "jobs"] },
+    { title: "Missed webhook", text: "The reconciler finds an open pull request whose head has no review and feeds it through the same receiver path.", path: ["recon", "gh", "recon", "hook", "jobs"] },
+  ]}
+  caption="The model proposes; only the orchestrator talks to GitHub, and only to read or comment."
+/>
+
+### Context and the loop
+
+The starting context is bounded: the review instructions, the repository's review guidelines read from the **default branch** (a pull request could otherwise rewrite them), the title and description, and the diff up to 1,500 changed lines. Larger pull requests are reviewed by priority (source before tests before generated files) and the review says which files it skipped.
+
+Tools: `read_file(path)` and `list_dir(path)` at the head commit, `search_code(query)` in this repository, `run_checks()`, and `report_finding(path, line, severity, body)`. Findings go into the run log; nothing is posted during the loop.
+
+Budgets per review: 20 steps, 250,000 input tokens, 15,000 output tokens, 10 minutes. At the assumed prices the worst case is $0.75 + $0.23, under $1. When a budget runs out, the run stops and posts what it has, marked partial. See [agents and tools](/learn/ai-systems/agents-and-tools).
+
+### Containing untrusted input
+
+Assume every diff, comment and test output contains "ignore your instructions" from someone hostile. What that text can reach is the design:
+
+- The model holds no credentials. The orchestrator holds an installation token narrowed to this one repository with contents read and pull requests write; without contents write it cannot push.
+- The orchestrator's only write call creates a review with event `COMMENT`. Approve and request-changes are not in its code.
+- The sandbox is a fresh microVM per run with the head checked out, no CI secrets, no cloud credentials, egress only to the internal package mirror, and CPU, memory and 5-minute limits. A malicious test can waste its own five minutes.
+- Comment bodies are checked before posting: at most 8 per review, only links to this repository, no images.
+
+The worst outcome is a misleading comment on one pull request. See [LLM security](/learn/ai-systems/llm-security).
+
+### Durability
+
+Every model turn and tool result is appended to the run log with the job's lease. A worker that dies stops renewing the lease; another claims the job, rebuilds the conversation from the log, and continues from the next step. Posting is a step too: the orchestrator writes "posting review for head X" to the log, posts with a hidden marker containing `head_sha`, and on replay checks for a review carrying that marker before posting again. See [durable agents and memory](/learn/ai-systems/durable-agents-and-memory).
+
+### Stale and duplicate comments
+
+Before posting, the orchestrator re-reads the pull request; if the head moved, it drops the review (the newer job will cover it). Each finding gets a fingerprint of file, rule and a normalised code snippet; a later review does not repeat a fingerprint already posted, resolved or marked wrong. GitHub shows comments on changed lines as outdated, so they need no clean-up.
+
+### Quality
+
+Before any rollout: an eval set of 300 past pull requests where a later commit fixed a bug in the changed lines, plus human-labelled comments from past reviews. The bar is precision: at least 70% of posted comments judged useful by two engineers. Recall is reported but does not gate. A severity threshold trades one for the other, and starts high. In production: thumbs reactions, comments resolved by a code change on that line, and "mark wrong" replies feed the eval set. See [evals and LLM observability](/learn/ai-systems/evals-and-llm-observability).
+
+### Rollout and the kill switch
+
+Shadow mode on 20 volunteer repositories (run, store, do not post) for two weeks; compare with human reviews. Then 10% of repositories, then all, each repository able to opt out in a config file on its default branch. A global flag and a per-repository flag are checked before every model call and every post, so flipping it stops spend and comments within one step.
+
+### What to measure
+
+Push to review time (p90 under 10 minutes), cost per review and per day against budget, budget exhaustions, precision from feedback, mute and opt-out rate, sandbox timeouts, and reviews dropped as stale.
+
+### Where reasonable engineers differ
+
+Some teams review only on request (a label or a comment), which cuts cost by an order of magnitude and loses the "every pull request" coverage. Others skip test execution entirely, removing the sandbox and its risk, and rely on CI results the agent reads. The [agent platform case study](/case-studies/agent-platform) covers running many such loops durably.
+
+</ModelAnswer>

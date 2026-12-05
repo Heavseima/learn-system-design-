@@ -1,0 +1,324 @@
+export const reviewed = "2026-12";
+
+The order service is leaving the single server under someone's desk. Your lead asks for the infrastructure under it: a network, somewhere to run containers, a managed Postgres, an image registry and a DNS name, on whichever cloud the company signs with next quarter. Before anyone writes Terraform, you need a design you can defend in review: what runs where, who can reach what, and what the bill will surprise you with.
+
+This lesson gives you the mental model that transfers between providers, a reference architecture for the order service, and a local model of the same network built with Docker, where you prove that Postgres is unreachable from outside. Concrete examples use AWS, the largest provider; Azure and Google Cloud have an equivalent for every building block, named in the tables. Written against Docker 29, PostgreSQL 19, nginx 1.30 and Spring Boot 4.2 on Java 25, with provider documentation checked in December 2026.
+
+## Regions and zones, and what each one protects against
+
+A **region** is a geographic area with its own copy of the provider's control plane: `eu-west-1`, `westeurope`, `europe-west1`. An **availability zone** is one or more data centres inside a region with independent power, cooling and networking, connected to the other zones by low-latency links. AWS documents that its zones are physically separated by a meaningful distance; Azure and Google Cloud use the same zone concept.
+
+The two protect against different failures:
+
+| You spread across | Survives | Does not survive | What it costs you |
+| --- | --- | --- | --- |
+| Several instances in one zone | One machine or rack failing | A zone losing power or network | Nothing extra |
+| Several zones in one region | A whole zone failing | A region-wide control plane or network fault | Cross-zone data transfer, a standby database |
+| Several regions | A region failing | A bad deploy or bad data, which you replicate everywhere | Data replication, failover tooling, a lot of testing |
+
+The default for a production service like this one is **multi-zone, single region**: two or three zones, a load balancer that spans them, and a managed Postgres with a synchronous standby in a second zone. Multi-region is a business decision with its own lesson, [multi-region and disaster recovery](/learn/reliability/multi-region-and-dr). [Availability math](/learn/foundations/availability-math) shows how to put numbers on the choice.
+
+One detail that does not transfer: on AWS a subnet lives in exactly one zone, so "two zones" means two subnets of each kind. On Google Cloud a subnet spans the zones of its region, and an Azure virtual network spans the zones of its region. The idea is the same, the shapes in the console are not.
+
+## Compute is a spectrum of control
+
+Every provider sells the same four shapes of compute. Moving down the table you hand more of the operational work to the provider, and give up control over the machine, the runtime and sometimes the request model.
+
+| Option | You still manage | Provider manages | AWS | Azure | Google Cloud |
+| --- | --- | --- | --- | --- | --- |
+| Virtual machines | OS patches, runtime, scaling, placement | Hardware, hypervisor | Amazon EC2 | Azure Virtual Machines | Compute Engine |
+| Managed Kubernetes | Workloads, node pools (unless auto mode), add-ons, upgrades you schedule | Control plane, its availability | Amazon EKS | Azure Kubernetes Service | Google Kubernetes Engine |
+| Managed containers | Image, CPU and memory, scaling rules | Servers, scheduling, OS | Amazon ECS on AWS Fargate | Azure Container Apps | Cloud Run |
+| Functions | Function code, timeouts | Everything else, including scaling to zero | AWS Lambda | Azure Functions | Cloud Run functions |
+
+For a Spring Boot service with a connection pool, a warm JIT and steady traffic, the realistic choices are the middle two. Managed containers are less to operate. Managed Kubernetes is the right call when the company already runs a cluster or needs what it brings (the Kubernetes track in this path assumes it). Functions fit event handlers and spiky jobs better than a JVM service with a pool of database connections; [autoscaling and serverless](/learn/scaling/autoscaling-and-serverless) covers the trade-off.
+
+<Callout kind="decision">
+Pick the highest-level option that runs your workload without workarounds. Every step down the table is a team's worth of patching, upgrading and capacity planning you take back.
+</Callout>
+
+## The network: subnets, routes and stateful allow-lists
+
+A **virtual network** (AWS and Google Cloud call it a VPC, Azure a VNet) is a private IP range, such as `10.0.0.0/16`, that only your resources live in. You carve it into **subnets**. What makes a subnet public or private is not a flag but its **route table**:
+
+- A **public subnet** has a route `0.0.0.0/0` to an internet gateway. Resources in it can have public IP addresses and be reached from the internet. Only the load balancer and the NAT gateway belong here.
+- A **private subnet** has no route from the internet. Its default route, if it has one, points to a **NAT gateway** in a public subnet, which lets instances open connections outward (to a payment provider, to pull a base image) while nothing outside can open a connection in.
+
+On top of routing sit **security groups** (Azure: network security groups; Google Cloud: VPC firewall rules). They are **stateful allow-lists**: you list what may connect in, everything else is dropped, and the replies to an allowed connection are let back automatically. The best rule names another group instead of an address range: "port 5432 from the app's security group" keeps working when pods move and addresses change. AWS also has network ACLs, which are stateless and evaluated per subnet; most teams leave them at the default.
+
+A **load balancer** in the public subnets terminates TLS and forwards to targets in the private subnets. The database goes in private subnets of its own, with a security group that admits only the app.
+
+Why the database is private, even with a strong password: a reachable Postgres port gets found by internet-wide scanners, and from then on every authentication bug, leaked credential and unpatched CVE is exploitable from anywhere. A private address with an allow-list means an attacker needs to be inside your network first. Managed services that live outside your VPC, such as the registry or object storage, are reached through **private endpoints** (AWS PrivateLink and gateway endpoints, Azure Private Endpoint, Google Private Service Connect), so that traffic stays on the provider's network instead of crossing the NAT gateway.
+
+<ArchDiagram
+  title="The order service on one region, two or more zones"
+  nodes={[
+    { id: "dns", label: "DNS", kind: "external", col: 1, row: 1, note: "orders.example.com" },
+    { id: "user", label: "Mobile client", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "TLS, all zones" },
+    { id: "app", label: "Order service", kind: "service", col: 3, row: 2, note: "containers or pods" },
+    { id: "db", label: "Managed Postgres", kind: "database", col: 4, row: 2, note: "standby in zone 2" },
+    { id: "scanner", label: "Internet scanner", kind: "client", col: 5, row: 2 },
+    { id: "nat", label: "NAT gateway", kind: "gateway", col: 2, row: 4, note: "outbound only" },
+    { id: "pay", label: "Payment provider", kind: "external", col: 1, row: 4 },
+  ]}
+  edges={[
+    { from: "user", to: "dns", label: "resolve", both: true },
+    { from: "user", to: "lb", label: "HTTPS", both: true },
+    { from: "lb", to: "app", label: "HTTP", both: true },
+    { from: "app", to: "db", label: "5432", both: true },
+    { from: "app", to: "nat", label: "outbound", via: "v", both: true },
+    { from: "nat", to: "pay", label: "HTTPS", both: true },
+    { from: "scanner", to: "db", label: "5432" },
+  ]}
+  groups={[
+    { label: "VPC 10.0.0.0/16", col: 2, row: 1, cols: 3, rows: 4 },
+    { label: "Public subnets", col: 2, row: 2, cols: 1, rows: 3 },
+    { label: "Private subnets", col: 3, row: 2, cols: 2, rows: 1 },
+  ]}
+  steps={[
+    { title: "Inbound request", text: "DNS resolves the name to the load balancer, the only thing with a public address. It forwards to a healthy task in a private subnet, which queries Postgres; the database's security group admits the app's group and nothing else.", path: ["user", "dns", "user", "lb", "app", "db", "app", "lb", "user"] },
+    { title: "Outbound through NAT", text: "The app calls the payment provider. Its private subnet's default route points at the NAT gateway, which rewrites the source address to its own public IP. Replies come back on the same connection; nobody outside can start one.", path: ["app", "nat", "pay", "nat", "app"] },
+    { title: "Direct connection blocked", text: "A scanner tries port 5432. The database has no public address and no route from the internet, and its security group would drop the packet anyway. Two independent controls, so one misconfiguration is not a breach.", path: ["scanner", "db"] },
+  ]}
+  caption="Only the load balancer and the NAT gateway have public addresses. The database is reachable from one security group."
+/>
+
+## Identity: who may do what, and why workloads get roles, not keys
+
+Every call to a cloud API is made by a **principal**: a human user, a group, or a workload. **Policies** are documents that allow (or deny) actions on resources, such as "read objects in this bucket" or "pull images from this repository". A **role** is a set of policies that a principal can assume for a limited time, receiving short-lived credentials.
+
+Two rules carry most of the weight:
+
+- **Least privilege.** The order service needs to pull its image and read one secret. It does not need `*:*`, and a policy that grants it turns any remote code execution in the app into an account takeover.
+- **Roles for workloads, not long-lived keys.** An access key pasted into an environment variable works until it leaks, and it never expires on its own. Instead, the platform gives the workload an identity: an IAM role attached to the task or instance on AWS (EKS Pod Identity for pods), a managed identity on Azure, a service account on Google Cloud. The SDK fetches temporary credentials automatically and they rotate without you. The same idea lets CI deploy without stored secrets, covered in [pipeline security](/learn/cicd/pipeline-security).
+
+Then there is the **shared responsibility model**: the provider secures the hardware, the data centres and the managed service's internals; you are responsible for what you configure on top, including network rules, identities, encryption settings, patches on anything you run yourself, and your data. A public bucket is your misconfiguration, not the provider's breach.
+
+## Managed or self-run, decided one service at a time
+
+You will face the same choice for Postgres, Redis, Kafka, the registry and DNS: run it yourself on VMs or in the cluster, or buy the managed version. Managed Postgres (Amazon RDS or Aurora, Azure Database for PostgreSQL, Cloud SQL) gives you automated backups, point-in-time restore, minor-version patching and a standby with automatic failover, in exchange for a higher unit cost, fewer extensions and settings you can change, and maintenance windows you schedule but do not control.
+
+The question to ask is not "is managed cheaper" but "who gets paged when it breaks, and do they know how to fix it". For the order service's database the answer is almost always managed. Running Postgres in Kubernetes is a reasonable choice for teams with operators and the skills to restore from backup under pressure; [storage and stateful workloads](/learn/kubernetes/storage-and-stateful-workloads) shows what that takes.
+
+Storage comes in three kinds, and each cloud sells all three:
+
+| Kind | Looks like | Attached to | AWS / Azure / Google Cloud | In the order service |
+| --- | --- | --- | --- | --- |
+| Block | A raw disk you format | One instance at a time, in one zone | EBS / Managed Disks / Persistent Disk | Postgres data files, inside the managed service |
+| File | A shared POSIX file system (NFS or SMB) | Many instances at once | EFS / Azure Files / Filestore | Rarely needed; legacy apps that share a directory |
+| Object | Whole objects by key over HTTPS | Nothing; any client with permission | S3 / Blob Storage / Cloud Storage | Invoices, exports, backups, Terraform state |
+
+[Object storage and large files](/learn/data/object-storage) covers the third in depth.
+
+## The costs that surprise newcomers
+
+Compute shows up on the estimate. These do not, and they are the usual reason a first cloud bill is higher than the spreadsheet. No prices here, because they change and differ by region; look them up on the provider's pricing page on the day you design.
+
+- **Data transfer.** Traffic into the cloud is usually free. Traffic out to the internet is charged per GB, and on AWS so is traffic between zones in the same region. A chatty service talking to a database in another zone pays on every query.
+- **NAT gateways.** Charged per hour per gateway and per GB processed. One per zone is the resilient design, so a three-zone network pays three times. Pulling images or reaching object storage through the NAT gateway instead of a private endpoint pays the processing charge on every byte.
+- **Idle load balancers and addresses.** A load balancer bills by the hour whether or not traffic arrives, and AWS charges for every public IPv4 address. Ten forgotten preview environments with a load balancer each add up.
+- **Managed database standbys and storage.** A multi-zone database is roughly two databases, and provisioned storage and backups are billed whether used or not.
+
+[Cost as a design constraint](/learn/reliability/cost-engineering) turns this into a habit.
+
+## Hands-on
+
+You will build the reference architecture's network locally. Docker bridge networks stand in for subnets: an `edge` network for the public side and a `backend` network created with `--internal`, which Docker gives no route out of, like a private subnet without a NAT gateway. A reverse proxy joins both, as a load balancer spans public and private. You need Docker and about 20 minutes.
+
+1. Build a stand-in for the order service: the Spring Boot service with Actuator and the Postgres driver, so its health endpoint reports whether it can reach the database. If you already have an order service image with a datasource from [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), tag it `orders:1.0` and skip to step 3.
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,actuator,jdbc,postgresql -o orders.zip
+unzip orders.zip -d orders
+cd orders
+```
+
+2. Add a `Dockerfile` in the project root and build the image. The first stage compiles with the project's Maven wrapper; the second carries only the JRE and the jar, and runs as a non-root user:
+
+```dockerfile
+FROM eclipse-temurin:25-jdk AS build
+WORKDIR /src
+COPY .mvn .mvn
+COPY mvnw pom.xml ./
+RUN ./mvnw -q dependency:go-offline
+COPY src src
+RUN ./mvnw -q -DskipTests package
+
+FROM eclipse-temurin:25-jre
+WORKDIR /app
+COPY --from=build /src/target/orders-0.0.1-SNAPSHOT.jar app.jar
+USER 1000
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+```bash
+docker build -t orders:1.0 .
+cd ..
+```
+
+3. Create the two networks, then start Postgres and the service on the private one. Neither gets a `-p` flag, so neither is published on your machine:
+
+```bash
+docker network create edge
+docker network create --internal backend
+docker run -d --name orders-db --network backend -e POSTGRES_PASSWORD=dev-only -e POSTGRES_DB=orders postgres:19
+docker run -d --name orders-app --network backend -e SPRING_DATASOURCE_URL=jdbc:postgresql://orders-db:5432/orders -e SPRING_DATASOURCE_USERNAME=postgres -e SPRING_DATASOURCE_PASSWORD=dev-only orders:1.0
+```
+
+The password in an environment variable is acceptable for a throwaway local model only; [environments and secrets](/learn/platform/environments-and-secrets) replaces it.
+
+4. Write the proxy's configuration in `proxy/default.conf`. Docker's embedded DNS resolves `orders-app` to the container on the shared network:
+
+```nginx
+server {
+    listen 80;
+    location / {
+        proxy_pass http://orders-app:8080;
+    }
+}
+```
+
+5. Start the proxy on the public network with the only published port, then attach it to the private one too:
+
+```bash
+docker run -d --name proxy --network edge -p 8080:80 -v "$PWD/proxy/default.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.30
+docker network connect backend proxy
+```
+
+6. Make the inbound request. The service reports `UP` only if its database health check passes, so this proves the whole path, client to proxy to app to Postgres:
+
+```bash
+curl localhost:8080/actuator/health
+```
+
+```text
+{"status":"UP"}
+```
+
+7. Now try to reach Postgres from the outside. From your machine there is no published port, and from a container on the public network, by name or by address, nothing answers. The same probe from the private network succeeds:
+
+```bash
+docker port orders-db
+docker run --rm --network edge postgres:19 pg_isready -h orders-db -t 3
+docker run --rm --network edge postgres:19 pg_isready -h "$(docker inspect -f '{{.NetworkSettings.Networks.backend.IPAddress}}' orders-db)" -t 3
+docker run --rm --network backend postgres:19 pg_isready -h orders-db
+```
+
+```text
+orders-db:5432 - no response
+172.19.0.2:5432 - no response
+orders-db:5432 - accepting connections
+```
+
+`docker port` prints nothing, and your address will differ. The name does not resolve on `edge`, and even the raw address is unreachable, because Docker isolates bridge networks from each other: the same two controls as the diagram's blocked step, missing name and missing route.
+
+8. Check the missing NAT gateway. A container on `backend` cannot even resolve an external name, while one on `edge` can:
+
+```bash
+docker run --rm --network backend postgres:19 getent hosts example.com
+docker run --rm --network edge postgres:19 getent hosts example.com
+```
+
+The first prints nothing and exits with status 2; the second prints the addresses. In the cloud you would restore outbound access for the private subnet with a NAT route, keeping inbound closed.
+
+9. Clean up:
+
+```bash
+docker rm -f proxy orders-app orders-db
+docker network rm edge backend
+```
+
+### Optional: read the same design in a cloud console
+
+If you have an AWS account, open the VPC console, choose **Create VPC**, then **VPC and more**. Set two availability zones, two public and two private subnets, **NAT gateways** to **None** and **VPC endpoints** to **S3 Gateway**, and read the **Preview** pane: it draws the subnets, the route tables and which one points at the internet gateway. You can stop there without creating anything, which costs nothing. If you do create it, delete the VPC afterwards, and never leave a NAT gateway running in a personal account. Check the current free-tier terms first; AWS changed them in 2025. Azure's virtual network creation flow and Google Cloud's VPC network page show the same pieces under the names in the tables above.
+
+## Common mistakes
+
+**A database with a public IP "just for debugging".** Symptom: authentication failures from unknown addresses in the Postgres log within hours of creation. Fix: private subnets only; reach it through a bastion, a session manager or a port-forward from the cluster.
+
+**Security group rules by CIDR instead of by group.** Symptom: `0.0.0.0/0` on port 5432 because "the app's IPs kept changing", or connection timeouts after a node replacement. Fix: allow the app's security group as the source.
+
+**One NAT gateway for all zones.** Symptom: when that zone fails, every private subnet loses outbound access, and in normal times cross-zone transfer charges appear for NAT traffic. Fix: one NAT gateway per zone, each private subnet routing to the gateway in its own zone.
+
+**Long-lived access keys in the app.** Symptom: a key from 2023 still in use, found in a container image layer. Fix: a workload identity (task role, Pod Identity, managed identity), and an organisation policy that blocks creating user access keys.
+
+**Images pulled through the NAT gateway.** Symptom: NAT data-processing charges that track deploy frequency. Fix: private endpoints for the registry and object storage.
+
+**Everything in one zone.** Symptom: the whole service is down during a single-zone incident while the provider's status page shows the region as degraded but available. Fix: subnets, load balancer targets and the database standby in at least two zones.
+
+<Callout kind="failure">
+A timeout, not a refusal, is what a blocked security group looks like. `Connection refused` means a packet reached the host and nothing listened; a hang means a rule or route dropped it. Read that difference first when debugging cloud networking.
+</Callout>
+
+## Checklist
+
+- [ ] Every production subnet, load balancer target group and database standby spans at least two zones.
+- [ ] Only load balancers and NAT gateways sit in public subnets; nothing else has a public IP.
+- [ ] The database's security group admits only the application's security group on 5432.
+- [ ] Each private subnet routes outbound traffic to a NAT gateway in its own zone.
+- [ ] The registry and object storage are reached through private endpoints.
+- [ ] Workloads use roles or managed identities; no long-lived access keys exist for them.
+- [ ] Every policy names specific actions and resources, with no `*` on both.
+- [ ] Data transfer, NAT and idle load balancers are in the cost estimate, checked against the current pricing pages.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The order service runs in private subnets in three zones. All three subnets route 0.0.0.0/0 to one NAT gateway in zone A. Zone A has an outage. What happens?",
+      options: [
+        "Nothing, because the NAT gateway is a managed, highly available service",
+        "Calls to the payment provider fail from all three zones, while inbound requests still work",
+        "Inbound traffic stops because the load balancer depends on the NAT gateway",
+        "Only the tasks in zone A lose outbound access",
+      ],
+      answer: 1,
+      why: "A NAT gateway is zonal, so every route through it fails with zone A. Inbound traffic arrives through the load balancer and is unaffected. One NAT gateway per zone, with each subnet routing to its own, contains the failure.",
+    },
+    {
+      q: "A teammate cannot connect to the new Postgres from a pod. psql hangs for two minutes and then times out. What is the most likely cause?",
+      options: [
+        "Wrong password",
+        "Postgres is not listening on 5432",
+        "A security group or route is dropping the packets",
+        "The database is out of connections",
+      ],
+      answer: 2,
+      why: "A hang means packets are silently dropped, which is what a security group or missing route does. A wrong password or exhausted connections return an error at once, and a closed port returns Connection refused.",
+    },
+    {
+      q: "Your service must call a third-party API, and the third party wants a fixed list of source IPs to allow. The service runs in private subnets. What do you give them?",
+      options: [
+        "The private IPs of the tasks",
+        "The load balancer's public IP",
+        "The public IPs of the NAT gateways",
+        "The VPC's CIDR block",
+      ],
+      answer: 2,
+      why: "Outbound connections from private subnets leave through the NAT gateways, which rewrite the source to their own public addresses. The load balancer only handles inbound traffic, and private addresses are never seen on the internet.",
+    },
+    {
+      q: "The order service needs to read one secret and pull its image. Which identity setup do you choose?",
+      options: [
+        "An IAM user with an access key stored in the deployment's environment variables",
+        "A role assumed by the workload, with read on that one secret and pull on that one repository",
+        "The node's role with AdministratorAccess, since only trusted code runs there",
+        "A shared CI key, so rotation happens in one place",
+      ],
+      answer: 1,
+      why: "A workload role gets short-lived credentials automatically and can be scoped to exactly what the service needs. A static key never expires on its own and leaks with the environment, and a broad node role hands every pod the whole account.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Regions and Availability Zones](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-regions-availability-zones.html), Amazon EC2 documentation. How AWS defines regions and zones, with the zonal resources that follow from it.
+- [Create a VPC](https://docs.aws.amazon.com/vpc/latest/userguide/create-vpc.html), Amazon VPC documentation. The console flow used in the optional step, and the CLI commands that show each route table and gateway.
+- [Shared responsibility model](https://aws.amazon.com/compliance/shared-responsibility-model/), AWS. The split between security of the cloud and security in the cloud.
+- [Security in the cloud: shared responsibility](https://learn.microsoft.com/en-us/azure/security/fundamentals/shared-responsibility), Microsoft Learn. The same model for Azure, with how the split moves from VMs to managed services.
+- [VPC firewall rules](https://cloud.google.com/firewall/docs/firewalls), Google Cloud documentation. Stateful rules, targets by service account, and how Google's global VPC differs from a regional one.
+- [Networking with standalone containers](https://docs.docker.com/engine/network/tutorials/standalone/), Docker documentation. User-defined bridge networks and name resolution, which the hands-on relies on.

@@ -1,0 +1,385 @@
+export const reviewed = "2026-12";
+
+The order service is one of thirteen services your company wants on Kubernetes by spring, and the tech lead asks you for a plan: which managed offering, how many clusters, who upgrades them and when, and how the finance team will know which team spends what. The first draft from a vendor deck says "managed Kubernetes handles operations for you". That sentence is the thing to take apart.
+
+This lesson gives you what a managed control plane does and does not include, the upgrade cycle you are signing up for, how nodes, tenants and cost are managed inside a cluster, and a production-readiness table to review a cluster against. The hands-on runs on a four-node `kind` cluster: you apply quotas and limits to a namespace, then drain a node and watch a PodDisruptionBudget hold it. Written against Kubernetes 1.37 (current in December 2026), `kubectl` 1.37 and `kind` 0.33. Provider facts were checked against their documentation in December 2026 and change often; prices are deliberately left out.
+
+## What managed means, and what it does not
+
+A managed offering runs the control plane: the API server, etcd, the scheduler and the controller managers, replicated across zones, patched, backed up and monitored by the provider. You stop worrying about etcd quorum and certificate rotation.
+
+You still own everything that runs on the cluster: node versions (unless you choose a mode where the provider manages nodes too), the add-ons you install, your workloads' requests, probes, disruption budgets and replica counts, RBAC, network policy and the upgrade calendar. A managed cluster with a single-replica Deployment and no PodDisruptionBudget loses the service on the first node upgrade, exactly as a self-managed one would. The provider's SLA covers the API server answering, not your pods serving.
+
+| | Amazon EKS | Google Kubernetes Engine | Azure Kubernetes Service |
+| --- | --- | --- | --- |
+| Standard support per minor version | 14 months from EKS release | About 14 months | About 12 months; three GA minors supported |
+| Longer support | 12 months extended support, extra cost, on by default | About 10 months extended support (Extended channel) | One year Long Term Support, must be enabled |
+| At end of support | Control plane auto-upgraded; managed node groups are not | Control plane and nodes auto-upgraded | 60-day grace period, then platform-initiated upgrade |
+| Deprecated API protection | End-of-support upgrade runs regardless, with no advance notice of the exact time | Auto-upgrades pause on deprecated API use until end of extended support | Azure Advisor warns; platform-initiated upgrades skip the check |
+| Provider-managed nodes | EKS Auto Mode | Autopilot | AKS Automatic |
+
+Sources for each cell are the providers' version-support pages listed under Further reading. Two details deserve emphasis. AKS documents that its platform-initiated upgrades, starting June 2027, do not follow your maintenance window and can override a PodDisruptionBudget that blocks a drain. EKS documents that extended support costs more per cluster hour, so staying behind has a line item.
+
+Self-managing (kubeadm, Cluster API, or a distribution on your own hardware) makes sense when you need a control-plane configuration no provider offers, or you run on-premises. You then also own etcd backups, control-plane certificates and the upgrade of every component.
+
+## The upgrade treadmill
+
+Kubernetes ships about three minor releases a year, and the project maintains the three most recent, each with about a year of patches. As of December 2026 that is 1.37, 1.36 and 1.35, with 1.35 reaching end of life in February 2027. Whatever your provider adds on top, you are upgrading at least once a year, and skipping makes the next upgrade harder.
+
+The version skew policy fixes the order. The API server goes first, one minor version at a time. Controller manager and scheduler may be one minor older than the API server, never newer. The kubelet may be up to three minors older than the API server, never newer. So upgrade the control plane, then the nodes, and never the other way round. `kubectl` is supported within one minor version either side of the API server.
+
+The real risk in an upgrade is API removal. A minor release can stop serving a deprecated API version, and every manifest, Helm chart and controller still using it breaks on the day you upgrade. Find usage before you upgrade:
+
+- the API server's metric `apiserver_requested_deprecated_apis`, which records each deprecated API version requested, with the release that removes it;
+- audit log events annotated `k8s.io/deprecated` and `k8s.io/removed-release`;
+- the `Warning:` lines `kubectl` prints when you apply a deprecated version, which a pipeline should fail on;
+- your provider's upgrade checks, and the Kubernetes deprecated API migration guide for each release.
+
+Node upgrades replace nodes rather than patch them. A **surge upgrade** adds a new node at the new version, cordons and drains an old one (respecting PodDisruptionBudgets), deletes it, and repeats. With separate **node pools**, you can instead create a new pool at the new version, move workloads by draining the old pool, and delete it: slower, but easy to roll back.
+
+<ArchDiagram
+  title="One cluster, node pools across three zones"
+  nodes={[
+    { id: "cp", label: "Control plane", kind: "service", col: 3, row: 1, note: "provider-managed" },
+    { id: "a1", label: "Node a1", kind: "worker", col: 2, row: 2, note: "pool general, 1.36" },
+    { id: "a2", label: "Node a2 (surge)", kind: "worker", col: 2, row: 3, note: "pool general, 1.37" },
+    { id: "b1", label: "Node b1", kind: "worker", col: 3, row: 2, note: "pool general" },
+    { id: "c1", label: "Node c1", kind: "worker", col: 4, row: 2, note: "pool spot" },
+  ]}
+  edges={[
+    { from: "cp", to: "a1", label: "drain" },
+    { from: "cp", to: "b1", label: "schedule" },
+    { from: "cp", to: "c1", label: "schedule" },
+    { from: "a1", to: "a2", label: "pods move" },
+    { from: "a1", to: "b1", label: "evict" },
+    { from: "b1", to: "c1", label: "evict" },
+  ]}
+  groups={[
+    { label: "Zone A", col: 2, row: 2, cols: 1, rows: 2 },
+    { label: "Zone B", col: 3, row: 2, cols: 1, rows: 2 },
+    { label: "Zone C", col: 4, row: 2, cols: 1, rows: 2 },
+  ]}
+  steps={[
+    { title: "Node upgrade", text: "After the control plane is on 1.37, the provider adds surge node a2 at 1.37, cordons a1 and evicts its pods one PodDisruptionBudget at a time. They are rescheduled onto a2, then a1 is deleted.", path: ["cp", "a1", "a2"] },
+    { title: "Zone A fails", text: "Nodes in zone A stop reporting and turn NotReady. After the default five-minute toleration their pods are evicted and recreated in zones B and C, if spare capacity exists or the autoscaler can add it.", path: ["a1", "b1", "c1"] },
+    { title: "Spot reclaimed", text: "The cloud reclaims spot node c1 at short notice. Only workloads with replicas in other zones and a PodDisruptionBudget ride through without user-visible errors.", path: ["cp", "c1"] },
+  ]}
+  caption="Spreading replicas across zones only helps if the surviving zones have room: plan headroom for losing the largest zone."
+/>
+
+## Nodes: pools, autoscaling and spot
+
+A **node pool** is a group of identical nodes: one instance type, one OS image, one version, with labels and taints. Separate pools let you isolate workloads (a tainted pool for a noisy batch job), mix instance types, and upgrade in stages.
+
+Node autoscaling adds nodes when pods are `Pending` for lack of capacity and removes underused ones. The Kubernetes documentation describes the two autoscalers sponsored by SIG Autoscaling. **Cluster Autoscaler** resizes node groups you configure in advance, choosing the group that best fits the pending pods, and integrates with many providers. **Karpenter** provisions individual machines chosen from constraints in a `NodePool` (instance families, zones, capacity type), and also manages node lifecycle: it consolidates underused nodes, replaces nodes that drift from their configuration, and expires nodes after a maximum lifetime (720 hours by default in its v1.15 documentation). Both decide from pod **requests**, not real usage, so wrong requests produce wrong scaling.
+
+**Spot or preemptible** capacity is unused cloud capacity sold cheaper and reclaimable at short notice (AWS documents a two-minute warning, which Karpenter turns into a cordon and drain). It suits stateless services with several replicas spread across zones and a PodDisruptionBudget, CI runners, and batch jobs that checkpoint. It does not suit singletons, stateful workloads with slow failover, or anything whose startup takes longer than the warning.
+
+## Multi-tenancy inside one cluster
+
+Teams sharing a cluster need four controls per namespace, and they only work together:
+
+- **ResourceQuota** caps the total requests, limits and object counts in the namespace, so one team cannot consume the cluster.
+- **LimitRange** gives containers default requests and limits and sets per-container minimums and maximums, so pods without resources are still counted and bounded.
+- **RBAC** with namespaced RoleBindings, as in [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security).
+- **NetworkPolicy** default deny, as in [Networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress).
+
+This is soft isolation. Tenants share nodes, the kernel, the API server and cluster-scoped resources such as CRDs and admission webhooks. A container escape or a flood of API requests from one tenant reaches the others. Use separate clusters when tenants do not trust each other, when compliance requires separate environments, or when teams need different versions or cluster-wide add-ons.
+
+| | One large shared cluster | Many small clusters |
+| --- | --- | --- |
+| Isolation | Soft: namespaces, quotas, policy | Hard: separate control planes and nodes |
+| Utilisation | Better bin packing, less idle headroom | Headroom duplicated per cluster |
+| Upgrade blast radius | Everyone at once | One cluster at a time, canary clusters possible |
+| Operational load | One set of add-ons to run | Add-ons and upgrades multiplied, needs fleet tooling |
+| Fixed cost | One control plane fee | A control plane fee per cluster, on providers that charge one |
+| Good fit | Many small services from teams that trust each other | Regulated workloads, untrusted tenants, per-region isolation |
+
+Most organisations land between the two: one cluster per environment and region, shared by trusted teams, and dedicated clusters only where isolation is a requirement.
+
+## Cost follows requests
+
+The scheduler places pods by their requests, and node autoscalers buy nodes by requests. So you pay for what you request, whether you use it or not. Illustrative arithmetic: 40 order-service pods each requesting 1 CPU but using 0.2 at peak reserve 40 CPUs to do 8 CPUs of work, and the other 32 are paid for and idle.
+
+The loop is: measure usage against requests per workload (Prometheus with kube-state-metrics, or OpenCost), right-size requests to observed peak plus headroom, let the autoscaler pack nodes more tightly, and repeat after each release. Vertical Pod Autoscaler in recommendation mode gives a starting figure. Attribute spend by namespace and by labels such as `team` and `cost-center` enforced through admission policy, so a quota negotiation is about a number on a dashboard. [Cost as a design constraint](/learn/reliability/cost-engineering) turns this into unit cost per request.
+
+<Callout kind="production">
+Limits do not reduce the bill; requests do. A team that halves its limits and leaves requests alone saves nothing and gains throttling and OOM kills.
+</Callout>
+
+## Backup, recovery and the add-ons you will own
+
+Cluster state is the API objects plus persistent volumes. Keep the objects reproducible from Git (see [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd)), so a new cluster can be rebuilt by pointing the controller at the repository. Back up what Git does not hold, including Secrets created in-cluster, custom resources written by controllers and volumes, with a tool such as Velero, which exports objects and triggers volume snapshots. Self-managed clusters also need regular etcd snapshots (`etcdctl snapshot save`), stored off the cluster. Restore into a scratch cluster on a schedule: an untested backup is a guess. [Multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) covers choosing the recovery point and time.
+
+Every production cluster ends up running the same add-ons, and each is software you upgrade, monitor and patch on its own cadence:
+
+| Add-on | Common choice | What owning it costs |
+| --- | --- | --- |
+| Ingress or Gateway | A Gateway API implementation | Upgrades, CVEs, migrations: Ingress NGINX lost all maintenance in March 2026 |
+| DNS | CoreDNS, usually provider-managed | Scaling with cluster size |
+| Certificates | cert-manager | Issuer configuration, renewal alerts |
+| Metrics | metrics-server, Prometheus | Storage, retention, cardinality |
+| Logging and tracing | OpenTelemetry Collector, Fluent Bit | Volume and egress |
+| Policy | Kyverno, Gatekeeper or ValidatingAdmissionPolicy | A webhook in every write path |
+| Node autoscaling | Cluster Autoscaler or Karpenter | Configuration per pool, version coupling |
+
+## A production-readiness review
+
+| Area | Ready when |
+| --- | --- |
+| Versions | Control plane and nodes on a supported minor; next upgrade date in the calendar |
+| Deprecated APIs | `apiserver_requested_deprecated_apis` checked and pipelines fail on deprecation warnings |
+| Availability | Every service has two or more replicas across zones, a PodDisruptionBudget and probes |
+| Capacity | Headroom to lose the largest zone; autoscaler limits set |
+| Tenancy | Every namespace has ResourceQuota, LimitRange, RBAC and default-deny NetworkPolicy |
+| Security | Pod Security `restricted` enforced on application namespaces; audit logs shipped |
+| Cost | Requests reviewed against usage; spend attributed by namespace and team label |
+| Recovery | Objects in Git, volumes backed up, a restore rehearsed in the last quarter |
+
+## Hands-on
+
+You need Docker, `kind` 0.33, `kubectl` 1.37 and the `orders:1.0.0` image from [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers), with Actuator. Allow 25 minutes.
+
+1. Create a cluster with one control plane and three workers. In `kind-prod-lab.yaml`:
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+- role: worker
+```
+
+```bash
+kind create cluster --name prod-lab --config kind-prod-lab.yaml
+kind load docker-image orders:1.0.0 --name prod-lab
+kubectl create namespace shop
+```
+
+2. Give the namespace a quota and default limits. In `shop-limits.yaml`:
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: shop-quota
+  namespace: shop
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.memory: 4Gi
+    pods: "10"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: shop-limits
+  namespace: shop
+spec:
+  limits:
+  - type: Container
+    defaultRequest:
+      cpu: 250m
+      memory: 384Mi
+    default:
+      memory: 512Mi
+    max:
+      memory: 1Gi
+```
+
+```bash
+kubectl apply -f shop-limits.yaml
+```
+
+Because the quota covers `requests.cpu` and memory, every pod in `shop` must state them; the LimitRange fills in defaults for containers that do not, so plain manifests still work.
+
+3. Try a pod that asks for more than any container may have. In `orders-big.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: orders-big
+  namespace: shop
+spec:
+  containers:
+  - name: orders
+    image: orders:1.0.0
+    resources:
+      limits:
+        memory: 2Gi
+```
+
+```bash
+kubectl apply -f orders-big.yaml
+```
+
+It is rejected at admission, in this documented shape:
+
+```text
+Error from server (Forbidden): error when creating "orders-big.yaml": pods "orders-big" is forbidden: maximum memory usage per Container is 1Gi, but limit is 2Gi
+```
+
+4. Deploy three replicas with a disruption budget. In `orders-ha.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      containers:
+      - name: orders
+        image: orders:1.0.0
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: 8080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  minAvailable: 3
+  selector:
+    matchLabels:
+      app: orders
+```
+
+```bash
+kubectl apply -f orders-ha.yaml
+kubectl get pods -n shop -o wide
+kubectl get pdb -n shop
+kubectl describe resourcequota shop-quota -n shop
+```
+
+The pods spread over the workers, each with the LimitRange's defaults, and the quota shows `requests.cpu` used `750m` of `2`. The budget reports zero allowed disruptions:
+
+```text
+NAME     MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+orders   3               N/A               0                     <age>
+```
+
+5. Cordon and drain a worker that runs an order pod (`prod-lab-worker2` here; pick one from the `NODE` column):
+
+```bash
+kubectl cordon prod-lab-worker2
+kubectl drain prod-lab-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=60s
+```
+
+`cordon` marks the node unschedulable. `drain` skips the DaemonSet pods (kindnet and kube-proxy), then asks the Eviction API to remove each other pod. For the order pod, the API refuses, and `drain` retries every five seconds with lines of this shape until the timeout:
+
+```text
+error when evicting pods/"orders-<hash>-<id>" -n "shop" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+```
+
+The budget holds: three replicas must be available and there are exactly three. This is the trap in production, where a `minAvailable` equal to the replica count blocks every node upgrade.
+
+6. Fix the budget so one pod may be unavailable at a time. Edit the PodDisruptionBudget in `orders-ha.yaml`, replacing `minAvailable: 3` with `maxUnavailable: 1`, then apply and drain again:
+
+```bash
+kubectl apply -f orders-ha.yaml
+kubectl drain prod-lab-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=120s
+kubectl get pods -n shop -o wide
+```
+
+The drain finishes with `node/prod-lab-worker2 drained`. The evicted pod was recreated on another worker and passed its readiness probe. Run `kubectl uncordon prod-lab-worker2`, then `kind delete cluster --name prod-lab`.
+
+## Common mistakes
+
+**A PodDisruptionBudget that allows nothing.** Symptom: node upgrades hang and drains log `Cannot evict pod as it would violate the pod's disruption budget`. Fix: `maxUnavailable: 1`, or `minAvailable` below the replica count; single-replica services need a second replica, not a budget.
+
+**Quota without a LimitRange.** Symptom: plain pods are refused with a message of the shape `failed quota: shop-quota: must specify limits.memory for: orders; requests.cpu for: orders; requests.memory for: orders` and Deployments show `FailedCreate`. Fix: a LimitRange with defaults alongside every quota.
+
+**Upgrading nodes before the control plane.** Symptom: the provider refuses, or self-managed kubelets newer than the API server misbehave. Fix: control plane first, one minor at a time, then nodes.
+
+**Discovering removed APIs on upgrade day.** Symptom: `no matches for kind "X" in version "Y"` in the pipeline after the upgrade. Fix: check the deprecated-API metric and warnings a release ahead.
+
+**Requests copied from a template.** Symptom: nodes at 15% CPU while the autoscaler adds more. Fix: right-size requests from measured usage.
+
+## Checklist
+
+- [ ] The cluster's minor version, its end-of-support date and the next upgrade are written down.
+- [ ] Deprecated API usage is checked before every minor upgrade.
+- [ ] Every service has at least two replicas, spread across zones, and a PodDisruptionBudget that permits one eviction.
+- [ ] Every tenant namespace has a ResourceQuota and a LimitRange with defaults.
+- [ ] Node pools have autoscaling limits, and spot pools run only interruption-tolerant workloads.
+- [ ] Requests are reviewed against usage at least once a quarter.
+- [ ] Spend is attributable by namespace and team label.
+- [ ] A restore from backup into a new cluster has been rehearsed.
+- [ ] Every add-on has an owner and a place in the upgrade plan.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A provider upgrade is draining nodes. A Deployment has 2 replicas and a PodDisruptionBudget with minAvailable: 2. What happens?",
+      options: [
+        "The drain evicts one pod and waits for its replacement",
+        "The drain cannot evict either pod and stalls until a timeout or a forced upgrade",
+        "The PodDisruptionBudget is ignored during upgrades",
+        "Both pods are evicted at once",
+      ],
+      answer: 1,
+      why: "Allowed disruptions is replicas minus minAvailable, here zero, so every eviction is refused. Some providers then force the drain after a timeout, which is worse than a budget that allows one.",
+    },
+    {
+      q: "Your control plane is on 1.37. Which kubelet versions does the skew policy support on its nodes?",
+      options: [
+        "1.37 and 1.38",
+        "1.37 only",
+        "1.34 to 1.37",
+        "Any version from 1.30",
+      ],
+      answer: 2,
+      why: "The kubelet may be up to three minors older than the API server and never newer. That is why nodes are upgraded after the control plane.",
+    },
+    {
+      q: "Pods in a namespace use 25% of their CPU requests on average. The team lowers CPU limits by half. What happens to the cluster's cost?",
+      options: [
+        "It falls by about half",
+        "It falls by about 25%",
+        "Nothing changes, because scheduling and node autoscaling use requests",
+        "It rises, because throttled pods need more nodes",
+      ],
+      answer: 2,
+      why: "Nodes are bought to fit requests. Lowering limits only throttles the pods. Lowering requests towards observed usage is what lets the autoscaler remove nodes.",
+    },
+    {
+      q: "A namespace has a ResourceQuota on requests.cpu and requests.memory and no LimitRange. A developer applies a Deployment whose containers set no resources. What do they see?",
+      options: [
+        "The Deployment is rejected at apply time",
+        "Pods start with no requests and are not counted",
+        "The Deployment is created, but its ReplicaSet fails to create pods because they must specify requests",
+        "Pods are created with the quota divided equally",
+      ],
+      answer: 2,
+      why: "Quota admission checks pods, which the ReplicaSet creates. Without requests they are refused, visible as FailedCreate events. A LimitRange with defaults fixes it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Version skew policy](https://kubernetes.io/releases/version-skew-policy/), Kubernetes documentation. Supported skew between every component and the upgrade order it implies.
+- [Deprecated API migration guide](https://kubernetes.io/docs/reference/using-api/deprecation-guide/), Kubernetes documentation. What each release removed and how to find and migrate usage.
+- [Node autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/), Kubernetes documentation. Provisioning, consolidation and the Cluster Autoscaler and Karpenter comparison.
+- [Kubernetes version lifecycle on EKS](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html), Amazon EKS user guide. Standard and extended support and what happens at the end.
+- [GKE versioning and support](https://docs.cloud.google.com/kubernetes-engine/versioning), Google Cloud documentation. Release channels, support periods and auto-upgrade rules.
+- [Supported Kubernetes versions in AKS](https://learn.microsoft.com/en-us/azure/aks/supported-kubernetes-versions), Microsoft Learn. The support window, LTS and platform-initiated upgrades.

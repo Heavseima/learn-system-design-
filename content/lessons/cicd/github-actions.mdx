@@ -1,0 +1,383 @@
+export const reviewed = "2026-12";
+
+The order service lives on GitHub and nothing checks a pull request until a reviewer runs it locally. You are asked to add CI: every pull request is built and tested, every merge to `main` produces a container image in GitHub Container Registry, and nothing in the setup holds a long-lived password.
+
+By the end you will have one workflow file that does that, an understanding of what each line asks GitHub to do, and a run you watched on your own repository. Written against the current major versions as of December 2026: `actions/checkout` v7, `actions/setup-java` v6, `actions/upload-artifact` v7, `actions/download-artifact` v8, and Docker's `login-action` v4, `metadata-action` v6, `setup-buildx-action` v4 and `build-push-action` v7. The service is the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers): Spring Boot 4.2, Java 25, Maven wrapper.
+
+## The model: events, workflows, jobs, steps
+
+A **workflow** is a YAML file in `.github/workflows/`. An **event** (a push, a pull request, a schedule, a button press) triggers every workflow whose `on:` matches it. A workflow contains **jobs**; each job gets a fresh **runner**, a virtual machine such as `ubuntu-24.04`, and runs its **steps** in order. A step either runs a shell command (`run:`) or calls an **action** (`uses:`), a packaged piece of code from a repository at a given ref.
+
+Two consequences follow from "each job gets a fresh machine". Jobs run in parallel unless one declares `needs:` on another, and nothing on disk carries over between jobs: files move as artifacts, small values as job outputs. Steps within a job share the workspace and run one after another; the first failing step stops the job.
+
+| Trigger | When it fires | Typical use |
+| --- | --- | --- |
+| `pull_request` | A pull request is opened, or its branch gets new commits (default activity types: opened, synchronize, reopened) | Build and test the proposed change |
+| `push` with `branches: [main]` | A commit lands on `main` | Build the artifact that may ship |
+| `merge_group` | The merge queue tests a group of pull requests | Required checks for the queue |
+| `workflow_dispatch` | Someone presses "Run workflow" or calls the API | Manual deploys, one-off jobs |
+| `schedule` | A cron expression in UTC | Nightly scans, slow test suites |
+| `workflow_call` | Another workflow calls this one | Reusable workflows |
+| `pull_request_target` | Like `pull_request`, but runs with the base repository's permissions and secrets | Labelling forks' pull requests; never for building their code |
+
+## A complete CI workflow for the order service
+
+The whole file is `.github/workflows/ci.yml`, shown in four blocks in the order you paste them. First, triggers, default permissions and concurrency:
+
+```yaml
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+      - name: Build and test
+        run: ./mvnw -B verify
+```
+
+What each part makes GitHub do:
+
+- **`permissions: contents: read`** sets the `GITHUB_TOKEN` for every job to read the repository and nothing else. Any scope you do not list becomes `none`. Without this block, the token gets the repository's default, which may be read and write on everything.
+- **`concurrency`** puts runs in a group named after the workflow and the ref. A new push to the same pull request cancels the run still testing the old commit; on `main`, `cancel-in-progress` evaluates to false so every merge is built.
+- **`runs-on: ubuntu-24.04`** names the image rather than `ubuntu-latest`, which moves to a new Ubuntu release when GitHub decides. `timeout-minutes` stops a hung build long before the 6-hour job limit.
+- **`setup-java` with `cache: maven`** installs Temurin 25, then restores `~/.m2/repository` from a cache keyed on a hash of every `pom.xml` and the wrapper properties. After the job it saves the cache if the key was new. It also caches the wrapper's Maven distribution separately.
+- **`./mvnw -B verify`** runs the same command a developer runs. `-B` is batch mode: no colour codes or download progress in the log.
+
+Second, still inside the `build` job, keep the test reports and the jar:
+
+```yaml
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+          retention-days: 14
+      - name: Upload the jar
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orders-jar
+          path: target/orders-*.jar
+          if-no-files-found: error
+          retention-days: 7
+```
+
+A step's default condition is `success()`, so without `if: ${{ !cancelled() }}` the reports would not upload in exactly the run where you need them: the one where a test failed. The jar is uploaded so the next job ships the bytes this job tested, instead of compiling again. Artifact names must be unique within a run.
+
+Third, the image job. It runs only on pushes, waits for `build`, and is the only job allowed to write packages:
+
+```yaml
+  image:
+    name: Build and push image
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: orders-jar
+          path: target
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha
+            type=ref,event=branch
+```
+
+Fourth, the build and push, with layer caching:
+
+```yaml
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: echo "Pushed ghcr.io/${GITHUB_REPOSITORY}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+```
+
+Underneath the Docker steps:
+
+- **`login-action`** logs in to `ghcr.io` with the job's own `GITHUB_TOKEN`; the job-level `packages: write` is what lets that token push. No personal access token is stored anywhere.
+- **`metadata-action`** turns the event into tags: `type=sha` gives `sha-` plus the short commit hash, `type=ref,event=branch` gives `main`. It also emits OCI labels such as the source repository and revision.
+- **`context: .`** matters. By default `build-push-action` uses a Git context: BuildKit fetches the commit itself and ignores every file earlier steps created, including the jar you just downloaded. A path context builds from the workspace.
+- **`cache-from` and `cache-to: type=gha`** store BuildKit layer cache in the GitHub Actions cache service; `mode=max` also caches intermediate layers. It needs the Buildx builder that `setup-buildx-action` creates.
+- **The digest** (`sha256:...`) identifies exactly what was pushed. The job exports it as an output for later jobs, and the last step writes it to the run summary. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) explains why the digest, not the tag, is what you deploy.
+
+The `Dockerfile` this job builds copies the tested jar rather than compiling again. In the repository root:
+
+```dockerfile
+FROM eclipse-temurin:25-jre-noble
+WORKDIR /app
+COPY target/*.jar app.jar
+USER ubuntu
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+`USER ubuntu` runs the JVM as the unprivileged user that the Ubuntu 24.04 base image already contains. [Writing good Dockerfiles](/learn/containers/writing-dockerfiles) covers the multi-stage alternative and when each fits.
+
+<ArchDiagram
+  title="One run of the CI workflow"
+  nodes={[
+    { id: "event", label: "Push or pull request", kind: "client", col: 1, row: 2 },
+    { id: "build", label: "build job", kind: "worker", col: 2, row: 2, note: "./mvnw -B verify" },
+    { id: "artifacts", label: "Run artifacts", kind: "storage", col: 2, row: 1, note: "jar, test reports" },
+    { id: "cache", label: "Actions cache", kind: "cache", col: 3, row: 3, note: "~/.m2, layers" },
+    { id: "image", label: "image job", kind: "worker", col: 3, row: 2, note: "needs: build" },
+    { id: "ghcr", label: "ghcr.io", kind: "storage", col: 4, row: 2, note: "tag sha-abc1234" },
+    { id: "deploy", label: "deploy job", kind: "worker", col: 5, row: 2, note: "environment" },
+    { id: "cloud", label: "Cloud account", kind: "external", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "event", to: "build", label: "starts" },
+    { from: "build", to: "artifacts", label: "upload" },
+    { from: "build", to: "cache", label: "restore, save", via: "v", both: true },
+    { from: "build", to: "image", label: "needs" },
+    { from: "artifacts", to: "image", label: "download" },
+    { from: "image", to: "cache", label: "layers", both: true },
+    { from: "image", to: "ghcr", label: "push" },
+    { from: "ghcr", to: "deploy", label: "digest" },
+    { from: "deploy", to: "cloud", label: "OIDC" },
+  ]}
+  steps={[
+    { title: "Pull request", text: "build restores the Maven cache, runs verify and uploads the reports. The image job's if condition is false, so the run ends green without pushing anything.", path: ["event", "build", "cache", "build", "artifacts"] },
+    { title: "A test fails", text: "verify exits non-zero, the job fails and image never starts because it needs build. The reports still upload, so the failure is readable from the run page.", path: ["event", "build", "artifacts"] },
+    { title: "Merge to main", text: "build passes, image downloads the tested jar, builds with cached layers and pushes to ghcr.io. Its digest becomes a job output.", path: ["event", "build", "artifacts", "image", "cache", "image", "ghcr"] },
+    { title: "Deploy", text: "A deploy job that needs image waits for the environment's approval, exchanges an OIDC token for short-lived cloud credentials and deploys the image by the digest that image recorded.", path: ["image", "ghcr", "deploy", "cloud"] },
+  ]}
+  caption="Jobs share nothing on disk: the jar travels as an artifact, the digest as an output, and the cache is the only thing that survives between runs."
+/>
+
+## Matrices, reusable workflows and composite actions
+
+A **matrix** runs one job definition once per combination of values. To also test on the next JDK, add to the `build` job, next to `runs-on`:
+
+```yaml
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['25', '26']
+```
+
+and set `java-version: ${{ matrix.java }}` in the `setup-java` step. `fail-fast: false` lets the other combinations finish when one fails, which tells you whether the failure is version-specific. With a matrix, the uploaded artifact names must include `${{ matrix.java }}` to stay unique.
+
+When several repositories need the same pipeline, put it in a **reusable workflow**: a file with `on: workflow_call` that declares `inputs` and `secrets`. A caller uses it as a whole job (`jobs.build.uses: my-org/pipelines/.github/workflows/java-ci.yml@<sha>`), and GitHub allows up to ten levels of nesting. A **composite action** is smaller: an `action.yml` with `runs: using: composite` and a list of steps, used as one step. Use reusable workflows for whole jobs with their own runners and permissions, composite actions for a few repeated steps.
+
+## Secrets, environments and the GITHUB_TOKEN
+
+**Secrets** (`secrets.NAME`) are encrypted values set at the repository, environment or organisation level and masked in logs. **Variables** (`vars.NAME`) are the same for non-sensitive configuration. Workflows triggered by a pull request from a fork receive no secrets except a read-only `GITHUB_TOKEN`, which is why fork pull requests can run CI safely.
+
+An **environment** (`environment: production` on a job) adds protection rules: required reviewers who must approve before the job starts, a wait timer, and which branches may deploy. Secrets stored on the environment are only available to jobs that pass those rules.
+
+The **`GITHUB_TOKEN`** is created for each job, is scoped to this repository, and expires when the job finishes (at most 24 hours on self-hosted runners). Its permissions are whatever `permissions:` says, so set them per workflow and widen them per job, as `image` does with `packages: write`. Events caused by this token, such as a push it makes, do not start new workflow runs, which prevents loops.
+
+<Callout kind="failure">
+Never interpolate untrusted text into a `run:` script. `run: echo "${{ github.event.pull_request.title }}"` pastes an attacker-controlled title into the shell script before it runs. Pass it through `env:` and reference the shell variable, as the digest step above does.
+</Callout>
+
+## Short-lived cloud credentials with OpenID Connect
+
+Storing a cloud access key as a secret means a long-lived credential that works from anywhere until someone rotates it. OpenID Connect replaces it with a trust relationship. You register GitHub's issuer, `https://token.actions.githubusercontent.com`, as an identity provider in your cloud account, and create a role whose trust policy accepts tokens only with specific claims. The subject claim (`sub`) encodes where the job runs, for example `repo:my-org/orders:environment:production` for a job using that environment, or `repo:my-org/orders:ref:refs/heads/main` for a branch.
+
+At run time a job with `permissions: id-token: write` asks GitHub for a signed JWT describing itself (repository, ref, environment, workflow, event). It presents that to the cloud provider, which checks the signature and the claims against the role's conditions and returns short-lived credentials (one hour by default for an AWS role). Nothing reusable is stored in GitHub. On AWS, for example:
+
+```yaml
+  deploy:
+    needs: image
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/orders-deploy
+          aws-region: eu-west-1
+      - run: echo "Deploy ghcr.io/${GITHUB_REPOSITORY}@${{ needs.image.outputs.digest }}"
+```
+
+The trust policy is where the security lives: a condition on `sub` that allows `repo:my-org/*` lets any repository in the organisation assume the production role. Match the full subject, including the environment. The account number and role here are placeholders.
+
+## Pinning, self-hosted runners and debugging
+
+Every `uses:` above is pinned to a full commit SHA with the version in a comment. A tag like `@v7` is a movable pointer: if an action's repository is compromised, the attacker can move the tag to malicious code and every workflow using it runs that code with its secrets. A commit SHA cannot be moved. GitHub's secure use reference recommends pinning to a full-length commit SHA for exactly this reason; Dependabot can still open pull requests that bump the SHA and the comment together.
+
+**Self-hosted runners** run jobs on machines you own, useful for special hardware or network access. The caveat: they are not wiped between jobs, so code from one job can leave something behind for the next. GitHub's guidance is that they should almost never be used for public repositories, where anyone can open a pull request; for private ones, prefer ephemeral, single-job runners.
+
+When a run fails, open it from the pull request's checks, pick the red job and expand the failing step. Download the `test-reports` artifact for the surefire XML. "Re-run jobs" offers debug logging, which also turns on runner diagnostic output. If a failure only happens on the runner, compare tool versions printed by `setup-java` with yours before suspecting the code.
+
+## Hands-on
+
+You need a free GitHub account, `git`, and the order service from the REST controllers lesson (or any project generated from Spring Initializr with `artifactId=orders`, Java 25 and the Maven wrapper). This exercise runs on GitHub, not locally.
+
+1. Create an empty public repository on github.com named `orders`, without a README. Then, in your project directory:
+
+```bash
+git init -b main
+git add .
+git commit -m "Add order service"
+git remote add origin https://github.com/YOUR-USER/orders.git
+git push -u origin main
+```
+
+Replace `YOUR-USER` with your username, in lowercase: image names on `ghcr.io` must be lowercase.
+
+2. Make a branch for the change:
+
+```bash
+git switch -c add-ci
+mkdir -p .github/workflows
+```
+
+Create `Dockerfile` and `.github/workflows/ci.yml` with the contents above, then commit and push:
+
+```bash
+git add Dockerfile .github/workflows/ci.yml
+git commit -m "Add CI workflow"
+git push -u origin add-ci
+```
+
+3. Open a pull request from `add-ci`. Its checks section shows **CI / Build and test** running. Open it from the Actions tab: the graph shows `Build and test` and a skipped `Build and push image` (the `if:` is false on pull requests). In the job log, the `setup-java` step reports a cache miss on this first run; the job ends green, and the run's summary page lists two artifacts, `test-reports` and `orders-jar`.
+
+4. Push one more commit to the branch while the run is in progress. The older run shows as cancelled: that is the concurrency group.
+
+5. Merge the pull request. A new run starts for the push to `main`. This time `Build and push image` runs after `Build and test`, and its summary shows `Pushed ghcr.io/your-user/orders@sha256:` followed by the digest. The package appears under your profile's Packages tab, with tags `main` and `sha-` plus seven hex characters. Push another commit to `main` and the `setup-java` step now reports restoring the Maven cache.
+
+## Common mistakes
+
+**Pushing with a token that cannot write packages.** Symptom: the build step fails at the push with a `denied` or 403 response from `ghcr.io`. Fix: `packages: write` on the job, and if the package already exists, give this repository access in the package's settings.
+
+**Uppercase in the image name.** Symptom: `invalid reference format: repository name must be lowercase`. Fix: lowercase the owner and repository in `images:`.
+
+**Required checks that never run in the merge queue.** Symptom: pull requests wait in the queue and are removed. Fix: the `merge_group` trigger, already in this workflow.
+
+**The image does not contain your jar.** Symptom: `COPY failed` or `"/target": not found` in the build step, though the download step succeeded. Fix: `context: .`, because the default Git context ignores files created by earlier steps.
+
+**Reports missing exactly when tests fail.** Symptom: the upload step shows as skipped on red runs. Fix: `if: ${{ !cancelled() }}` on the upload step.
+
+**Secrets in fork pull requests.** Symptom: a step reading a secret gets an empty string on a contributor's pull request, and someone proposes `pull_request_target` to fix it. Fix: do not; keep secret-using jobs on `push` or behind an environment.
+
+## Checklist
+
+- [ ] Every workflow sets `permissions:` at the top, and jobs widen it only where needed.
+- [ ] Every `uses:` is pinned to a full commit SHA with the version in a comment, and Dependabot updates them.
+- [ ] Pull requests and pushes to `main` run the same build and test command developers run locally.
+- [ ] Superseded pull request runs are cancelled by a concurrency group; runs on `main` are not.
+- [ ] Test reports upload on failure, with a retention period set.
+- [ ] The image is built from the jar the tests ran against, pushed to the registry, and its digest is recorded.
+- [ ] Cloud access uses OIDC with a trust policy that matches the full subject, not stored keys.
+- [ ] Production jobs use an environment with required reviewers and environment-scoped secrets.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The image job downloads the tested jar, then runs build-push-action without a context input. The Dockerfile does COPY target/*.jar app.jar. What happens?",
+      options: [
+        "The image builds with the downloaded jar",
+        "The build fails because target/ does not exist in the Git context BuildKit fetched",
+        "BuildKit compiles the project itself because the jar is missing",
+        "The push is skipped because no tags were given",
+      ],
+      answer: 1,
+      why: "Without context, the action uses a Git context and builds from the commit, ignoring files earlier steps created. target/ is not committed, so the COPY finds nothing. context: . builds from the workspace.",
+    },
+    {
+      q: "A workflow has permissions: contents: read at the top. A job logs in to ghcr.io with GITHUB_TOKEN and pushes. What do you expect?",
+      options: [
+        "The push succeeds because GITHUB_TOKEN always has packages: write",
+        "The login step fails before any build",
+        "The push is denied because packages is none for that token",
+        "The image is pushed as private",
+      ],
+      answer: 2,
+      why: "Every scope not listed becomes none. The login itself usually succeeds; the write is refused. Add packages: write on that job only.",
+    },
+    {
+      q: "Your AWS role trusts token.actions.githubusercontent.com with the condition sub like repo:my-org/*. Which job can now assume the production role?",
+      options: [
+        "Only jobs using the production environment in my-org/orders",
+        "Any job in any repository in my-org, including a new one anyone in the organisation creates",
+        "No job, because the wildcard is not allowed",
+        "Only jobs triggered by a push to main",
+      ],
+      answer: 1,
+      why: "The cloud provider only checks the claims you constrain. A wildcard over the organisation matches every repository, branch and event in it. Match the full subject, such as repo:my-org/orders:environment:production.",
+    },
+    {
+      q: "A teammate pushes three commits to a pull request in quick succession. With this lesson's concurrency block, what runs?",
+      options: [
+        "Three full runs, one per commit",
+        "One run for the first commit; later pushes are ignored",
+        "Earlier in-progress runs are cancelled and the run for the latest commit completes",
+        "All three are queued and run one after another",
+      ],
+      answer: 2,
+      why: "All three runs share the group CI-refs/pull/N/merge, and cancel-in-progress is true for pull requests, so each new run cancels the one before it.",
+    },
+    {
+      q: "A popular action you use with @v7 has its repository compromised and the v7 tag moved to a malicious commit. Which workflows run the malicious code?",
+      options: [
+        "None, because tags on GitHub are immutable",
+        "Only workflows that pin a commit SHA",
+        "Every workflow referencing @v7, on its next run, with that job's token and secrets",
+        "Only workflows on public repositories",
+      ],
+      answer: 2,
+      why: "A tag is a movable pointer resolved at run time. Pinning to a full commit SHA is the only reference an attacker cannot move.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Workflow syntax for GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax), GitHub Docs. Every key used in this lesson, including `permissions`, `concurrency` and job `outputs`.
+- [OpenID Connect](https://docs.github.com/en/actions/concepts/security/openid-connect), GitHub Docs. The token, its claims and the trust relationship with a cloud provider.
+- [Secure use reference](https://docs.github.com/en/actions/reference/security/secure-use), GitHub Docs. Pinning to SHAs, script injection, self-hosted runner risks.
+- [Publishing Docker images](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images), GitHub Docs. The official ghcr.io workflow with attestations.
+- [Cache management with GitHub Actions](https://docs.docker.com/build/ci/github-actions/cache/), Docker Docs. The `gha` cache backend and its modes.

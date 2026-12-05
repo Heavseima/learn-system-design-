@@ -1,0 +1,159 @@
+export const reviewed = "2026-12";
+
+Run through this sheet before an LLM feature goes to real users, and again before any change of model, prompt or retrieval index. Each section is a set of checks you can verify in code, configuration or a dashboard, with a note on what "done" looks like. It is provider-neutral on purpose: limits, prices, model names and data terms differ between providers and change often, so wherever a check depends on them, the check is to read your provider's current documentation and write down what it said and when. Nothing here states a price or a limit as a fact. Each section links to the lesson in the [AI systems track](/learn/ai-systems/llm-app-architecture) that teaches it.
+
+## Evals and release gates
+
+Taught in [evals and LLM observability](/learn/ai-systems/evals-and-llm-observability) and [feedback and adaptation](/learn/ai-systems/feedback-and-adaptation).
+
+| Check | Done looks like |
+| --- | --- |
+| An eval set exists and came from real use | Production samples and every reported failure, tagged by slice (tenant type, language, task) |
+| A held-out test set exists | Run only at release, refreshed from new traffic, never used to tune prompts or train |
+| Quality is defined in writing | A rubric, with two labellers agreeing on a shared subset |
+| Model graders are calibrated | Measured agreement with human labels, and the grader's own model and prompt pinned |
+| A release gate blocks regressions | CI fails a prompt, model or index change on a per-slice drop beyond a threshold set in advance, using paired comparison and repeated samples |
+| Retrieval is scored apart from answers | Recall and precision at k on labelled documents, separate from faithfulness and answer quality |
+| Error analysis came before the fix | Failing and random traces read, labelled by cause and counted; the fix targets the largest bucket |
+
+## Prompt and model versioning
+
+Taught in [evals and LLM observability](/learn/ai-systems/evals-and-llm-observability) and [the model gateway](/learn/ai-systems/model-gateway).
+
+| Check | Done looks like |
+| --- | --- |
+| Model identifiers are pinned | A dated or versioned model identifier in config, never a floating alias that the provider can move |
+| Requested and served model are compared | The model name the response reports is logged, and a mismatch raises an alert |
+| Prompts are versioned artefacts | Stored in the repository or a prompt registry, with a version id carried on every call |
+| Every trace records what produced it | Prompt version, model version and retrieval index version on each request |
+| Each fallback route has its own prompt | A prompt variant per model, passing the same eval set as the primary |
+| Model deprecation dates are tracked | The provider's published retirement date for each pinned model, with an owner and a migration plan |
+
+## Limits, quotas, budgets and cost alerts
+
+Taught in [LLM cost and latency](/learn/ai-systems/llm-cost-and-latency), [the model gateway](/learn/ai-systems/model-gateway) and [cost engineering](/learn/reliability/cost-engineering).
+
+| Check | Done looks like |
+| --- | --- |
+| Cost per request is computed | From input, cached and output tokens per feature, at your provider's current price list, with the date you read it |
+| Capacity is planned in tokens | Input and output tokens per minute at peak, against the rate limits your account actually has |
+| Your quotas sit below the provider's | Per-tenant and per-feature token quotas, so one tenant cannot use up the shared account limit |
+| Output length is capped per route | `max_tokens` (or the provider's equivalent) set from measured output lengths |
+| Agents are bounded | Step limit, cost budget and wall-clock timeout enforced in code for every run |
+| Budgets alert before they trip | Per tenant and per feature, with a defined action at 100% that degrades rather than fails |
+| Spend anomalies page someone | A daily or hourly spend alert per environment, owned by a team |
+
+## Timeouts, retries, fallbacks and degradation
+
+Taught in [LLM app architecture](/learn/ai-systems/llm-app-architecture), [the model gateway](/learn/ai-systems/model-gateway) and [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+
+| Check | Done looks like |
+| --- | --- |
+| All model calls go through one gateway | No product service holds a provider key or calls a provider directly |
+| Streaming calls have three deadlines | Time to first token, idle time between tokens, and total time |
+| Retries happen only before the first token | After tokens have reached the user, a retry would duplicate or contradict them |
+| Exactly one layer retries | With a retry budget, capped backoff with jitter, and the provider's `retry-after` honoured |
+| Fallback triggers on the right errors | Timeouts, overload and 5xx only; never on 400s or your own quota rejections |
+| A degraded mode exists | What the feature does when every model route is down, agreed with product and tested |
+
+## Streaming and user experience under latency
+
+Taught in [LLM app architecture](/learn/ai-systems/llm-app-architecture) and [LLM cost and latency](/learn/ai-systems/llm-cost-and-latency).
+
+| Check | Done looks like |
+| --- | --- |
+| Interactive answers stream | Server-sent events or equivalent, with time to first token as a tracked metric |
+| Errors travel in band | The stream has an error event, and the client shows an interrupted answer as interrupted |
+| Disconnects cancel upstream | A closed client connection cancels the model call, so nobody pays for unread tokens |
+| Latency is split | Time to first token and generation time measured separately, each with a target |
+| Structured output is not streamed raw to users | Parsed and validated before rendering, or rendered only from validated fields |
+
+## Retrieval quality and permissions
+
+Taught in [RAG pipelines](/learn/ai-systems/rag-pipelines) and [vector search](/learn/ai-systems/vector-search).
+
+| Check | Done looks like |
+| --- | --- |
+| Retrieval is the right tool | Written reason why this is not a tool call, a SQL query or the whole corpus in a cached prompt |
+| Chunks carry their provenance | Document id, stable chunk id, title path, updated time and ACL on every chunk |
+| Permission filters run inside the query | Tenant and user filters in both lexical and vector retrieval, with a cross-tenant test that returns nothing |
+| The index stays fresh | Ingestion driven by change events, index lag as a metric with an alert |
+| Deletes really delete | Chunks removed by document id, plus a reconciliation job for missed deletes |
+| Low relevance means no answer | Below a threshold, the system says it has no source instead of generating |
+| Citations are checked | Each citation matched against the passages actually provided |
+| Embedding model is pinned | Model and dimension stored with every vector, and a written plan for changing it |
+
+## Prompt-injection boundaries and tool permissions
+
+Taught in [LLM security](/learn/ai-systems/llm-security) and [agents and tools](/learn/ai-systems/agents-and-tools).
+
+| Check | Done looks like |
+| --- | --- |
+| Untrusted text is listed | Every source the model reads (documents, web pages, emails, tool output) marked trusted or untrusted |
+| Each tool's worst case is acceptable | The worst outcome under fully hostile arguments written down per tool |
+| Tools act as the user | Credentials scoped to the calling user and tenant, never one shared key |
+| Dangerous actions need a human | Irreversible and outward-facing actions require approval at the executor, showing the exact arguments |
+| Tool arguments are validated | A strict JSON Schema checked by the executor, not trusted because the model produced it |
+| Write tools are idempotent | An idempotency key derived from the run and call id, honoured downstream |
+| Model-written code is sandboxed | No secrets, restricted network, resource limits |
+| No secret or rule lives in a prompt | Authorization is enforced in code; prompts are assumed readable by the user |
+
+## Output validation and safe rendering
+
+Taught in [LLM security](/learn/ai-systems/llm-security) and [LLM app architecture](/learn/ai-systems/llm-app-architecture).
+
+| Check | Done looks like |
+| --- | --- |
+| Structured output is validated in code | Parsed and schema-checked even when the provider offers constrained output, with one bounded repair retry and a fallback |
+| Output is encoded for its sink | HTML-escaped before the page, parameterised before SQL, never passed to a shell |
+| Links and images are allow-listed | Rendered only for allow-listed hosts, backed by Content Security Policy, so output cannot exfiltrate data through a URL |
+| Guardrails are treated as probabilistic | A classifier or moderation layer adds defence, but the architecture holds without it |
+
+## Data handling, logging, retention and provider terms
+
+Taught in [LLM security](/learn/ai-systems/llm-security), [the model gateway](/learn/ai-systems/model-gateway) and [privacy and the data lifecycle](/learn/security/privacy-and-data-lifecycle).
+
+| Check | Done looks like |
+| --- | --- |
+| Provider data terms are recorded | Whether inputs are retained or used for training, for your account tier, read from the provider's current terms, with the date |
+| Content logs are separate from usage logs | One usage record per call without user content; content stored separately |
+| Content logs are controlled | Redaction, short retention, restricted access, and their own approval |
+| Personal data stays out of datasets | Redacted before examples enter eval or training sets, with deletion propagating to them |
+| Consent is tracked per use | Eval use and training use tracked separately per tenant |
+| Conversation history is yours | Stored in your own database with a trimming or summarising policy and a deletion path |
+
+## Observability with traces, tokens and cost
+
+Taught in [evals and LLM observability](/learn/ai-systems/evals-and-llm-observability) and [observability](/learn/reliability/observability).
+
+| Check | Done looks like |
+| --- | --- |
+| Every request is one trace | Spans for retrieval, each model call and each tool call |
+| Spans carry the economics | Input, cached and output tokens, cost, latency, model and prompt version |
+| Calls are attributed | Tenant, feature, model and prompt version on every call, costed at write time |
+| Quality signals are on a dashboard | Refusal, fallback, guardrail and validation-failure rates per prompt version |
+| Caching is visible | Prompt cache hit rate on a dashboard with an alert, prompts ordered stable content first |
+| Agent runs are traceable | One trace per run, tagged with run id, tenant and stop reason |
+
+## Human escalation and feedback capture
+
+Taught in [feedback and adaptation](/learn/ai-systems/feedback-and-adaptation).
+
+| Check | Done looks like |
+| --- | --- |
+| A user can reach a human | An escalation path from the feature to a person, with the conversation attached |
+| Feedback is joinable | Every feedback event carries a trace id |
+| Feedback goes to review | Explicit and implicit signals feed a review queue, not a headline quality number |
+| Failures become eval cases | Reviewed failures are added to the eval set, so the same mistake is caught next release |
+
+## Incident readiness and the kill switch
+
+Taught in [incident response](/learn/reliability/incident-response) and [safe deploys](/learn/reliability/safe-deploys).
+
+| Check | Done looks like |
+| --- | --- |
+| A kill switch exists and has been used | A flag that turns the feature off or to its degraded mode in seconds, exercised before launch |
+| Model and prompt rollback is a config change | The previous pinned model and prompt version can be restored without a deploy |
+| Rollout is gradual | A flag or canary with a quality metric as well as error rate, and the old version kept warm |
+| Runbooks cover LLM-specific failures | Provider outage, rate-limit exhaustion, cost spike, harmful output reported, prompt injection found |
+| Someone owns it at 3 a.m. | The feature is on a named rotation, and on-call can read traces and flip the kill switch |

@@ -1,0 +1,96 @@
+export const reviewed = "2026-12";
+
+Use this sheet with a blank page and a calculator. Each row gives the formula, what it decides, one worked example with units, and the mistake that most often breaks it. Run them in the order of the sections: rates feed storage and bandwidth, which feed machines, caches and pools. Every input in the examples is a labelled assumption taken from the worked estimates in [back-of-envelope capacity estimation](/learn/foundations/capacity-estimation) and the other lessons linked in each section, so the numbers match what those lessons show. Replace them with your own measurements, keep one or two significant figures, and write the unit on every line.
+
+## Load: rates, peaks and the read and write split
+
+Lesson: [capacity estimation](/learn/foundations/capacity-estimation). Lab: [capacity estimator](/labs/capacity).
+
+| Formula | What it is for | Worked example | Common mistake |
+| --- | --- | --- | --- |
+| `average req/s = users * actions per user per day / 86,400` | The base rate everything else scales from | 20 M users * 50 reads = 10^9 a day / 86,400 s = 11,600 reads/s | Dividing by 8,640 (a lost zero); use 10^5 as a check, which gives a rate 14% low |
+| `peak req/s = average * peak factor` | Instance count and database limits | 11,600 * 3 = about 35,000 reads/s | Sizing for the average; the fleet falls over every evening |
+| `reads/s` and `writes/s` separately; `ratio = reads per day / writes per day` | Read-heavy (cache, replicas) or write-heavy (batch, partition) | 10^9 reads / 4 * 10^7 writes = 25 to 1 | One combined rate, which hides which path needs scaling |
+| `recovery peak = steady rate + backlog / catch-up time` | Bursts after an outage, when clients flush buffers | 2 M devices * 60 buffered readings / 300 s = 400,000/s extra on 200,000/s steady | Leaving it out; the reconnect storm prolongs the outage |
+
+The peak factor is an assumption to read from today's traffic graph, not a constant. The capacity lab's presets use 2 and 3.
+
+## Storage and bandwidth
+
+Lesson: [capacity estimation](/learn/foundations/capacity-estimation). Lab: [capacity estimator](/labs/capacity).
+
+| Formula | What it is for | Worked example | Common mistake |
+| --- | --- | --- | --- |
+| `storage = writes per day * bytes per write * 365 * years * replication` | Database choice, partitioning, cost | 4 * 10^7 * 1 KB = 40 GB/day; * 365 * 3 years = 44 TB; * 3 replicas = about 130 TB | Counting one copy with no indexes; add replication and index overhead as separate lines |
+| `bandwidth (bit/s) = req/s * bytes per response * 8` | Network limits, egress cost, whether a CDN pays | 35,000 req/s * 20 KB = 700 MB/s = 5.6 Gbit/s | Comparing bytes with bits; links are sold in bits, storage in bytes |
+| `drain time = backlog / (consumer capacity - arrival rate)` | How long lag lasts after a burst | 1.2 * 10^8 readings / (300,000 - 200,000)/s = 1,200 s, 20 minutes | Dividing by total capacity instead of spare capacity |
+
+The capacity lab works in decimal units (1 KB = 1,000 bytes), as these examples do.
+
+## Machines, caches and connection pools
+
+Lessons: [capacity estimation](/learn/foundations/capacity-estimation), [caching strategies](/learn/scaling/caching-strategies), [latency and throughput](/learn/foundations/latency-and-throughput). Labs: [capacity](/labs/capacity), [cache](/labs/cache).
+
+| Formula | What it is for | Worked example | Common mistake |
+| --- | --- | --- | --- |
+| `servers = ceil(peak req/s / (req/s per server * target utilisation))` | Fleet size | 36,400 / (2,000 * 0.6) = 30.3, so 33 to split evenly over 3 zones (11 each) | Per-server throughput guessed instead of load tested at the latency target |
+| `target utilisation below (zones - 1) / zones` | Surviving the loss of a zone at peak | 3 zones: under 2/3; lose one, 22 left: 36,400 / 22 = 1,650 per instance, under 2,000 | Running at 90% at peak, so one zone failure overloads the rest |
+| `cache size = hot share of data * bytes * (1 + overhead)` | Whether the working set fits in memory | Hot set one day of comments: 40 GB * 1.5 = 60 GB | Sizing from the whole dataset; past the working set, more memory buys a few points |
+| `average read latency = t_cache + (1 - h) * t_db` | What a hit ratio buys | 0.5 ms + 0.10 * 50 ms = 5.5 ms at h = 0.9 | Forgetting the other result: the database sees `(1 - h)` of reads, so an empty cache multiplies its load by `1 / (1 - h)`, 10 times at 0.9 |
+| `busy connections = queries/s * seconds per query` (Little's law) | Pool size per instance | 2,000 queries/s * 0.005 s = 10 busy on average; add headroom | A pool of 100 "to be safe" that the database must hold memory for |
+| `instances * pool size per instance <= database connection limit` | Pools against the database's limit | 33 instances * 20 = 660 against an assumed limit of 500: over | Autoscaling the app tier until new instances cannot connect |
+
+The two cache formulas differ in where the hot share comes from. The capacity lesson assumes the hot set is one day of writes plus 50% overhead; the [capacity lab](/labs/capacity) caches the hottest 20% of a day's reads at the response size. The caching lesson sizes from skew: if 1% of 10 million products take 90% of reads at 2 KB each, 100,000 entries, about 200 MB, give a hit ratio near 0.9. All three are assumptions to replace with a measured hit ratio curve.
+
+## Queues and Little's law
+
+Lessons: [queues and streams](/learn/distributed/queues-and-streams), [latency and throughput](/learn/foundations/latency-and-throughput). Lab: [queue and backpressure](/labs/queue).
+
+| Formula | What it is for | Worked example | Common mistake |
+| --- | --- | --- | --- |
+| `L = λ * W` (in flight = arrival rate * time in system) | Threads, connections, open streams | 2,000 req/s * 0.05 s = 100 in flight; a dependency slows to 0.5 s, now 1,000 | Sizing for normal latency; a slow dependency fills the pool |
+| `max throughput = workers / latency` | What a fixed pool can complete | 200 threads / 0.5 s = 400 req/s against 2,000 arriving | Assuming throughput holds while latency rises |
+| `ρ = λ / (consumers * per-consumer rate)` | Utilisation of a consumer pool | 200/s / (14 * 20/s) = 0.71; with 10 consumers, 1.0 | Sizing so averages match (ρ = 1), which never catches up after a burst |
+| `time in system = S / (1 - ρ)` (M/M/1) | Why wait explodes near full | S = 50 ms: ρ 0.5 gives 100 ms, 0.9 gives 500 ms, 0.99 gives 5 s | Treating wait as linear in load; target about 0.7 at peak |
+
+Little's law (John Little, 1961) holds for long-run averages in a stable system whatever the latency distribution. The `S / (1 - ρ)` line is the textbook single-server model with random arrivals and service times; pools of many consumers degrade less sharply, and the queue lab compares its simulation with the M/M/c formula. The shape is the point: the last 10% of utilisation costs more waiting than the first 90%.
+
+## Availability and error budgets
+
+Lessons: [availability and failure math](/learn/foundations/availability-math), [SLOs and error budgets](/learn/reliability/slos-and-error-budgets). Lab: [availability and error budget](/labs/availability).
+
+| Formula | What it is for | Worked example | Common mistake |
+| --- | --- | --- | --- |
+| `A_series = A_1 * A_2 * ... * A_n` | A request path where every hop is hard | 0.999^5 = 0.995; short cut: add the unavailabilities, 5 * 0.1% = 0.5% | Promising the weakest component's figure; the path is always worse |
+| `A_parallel = 1 - (1 - A)^n` | Redundant replicas, any one can serve | Two at 99%: 1 - 0.01^2 = 99.99% | Assuming independence; what the replicas share (zone, deploy, config) is serial in front of them |
+| `A = MTBF / (MTBF + MTTR)` | Choosing between fewer failures and faster recovery | 720 h / (720 + 4) h = 99.45%; halve MTTR: 720 / 722 = 99.72% | Investing only in prevention when detection and rollback are cheaper |
+| `budget minutes = (1 - SLO) * window minutes` | Downtime the objective allows | 99.9% over 28 days: 0.001 * 40,320 = 40.3 min; over 30 days, 43.2 min | Mixing 28-day and 30-day windows between dashboards |
+| `budget requests = (1 - SLO) * req/s * window seconds` | Request-based SLIs | 200 req/s * 2,419,200 s = 483,840,000; * 0.001 = 483,840 failures allowed | Counting minutes when the SLI counts requests; a peak-hour outage costs far more |
+| `burn rate = observed error rate / (1 - SLO)` | How fast the budget is going | 1% errors on a 99.9% SLO: 0.01 / 0.001 = 10, a 30-day budget gone in 3 days | Alerting on raw error rate with no link to the objective |
+
+The lessons use 365-day years and 30-day months; the availability lab uses means of 365.25 and 30.44 days, so its minutes run up to 1.5% higher.
+
+## Tail latency and retries
+
+Lessons: [tail latency and fan-out](/learn/scaling/tail-latency), [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers). Lab: [tail latency and fan-out](/labs/tail-latency).
+
+| Formula | What it is for | Worked example | Common mistake |
+| --- | --- | --- | --- |
+| `P(slow request) = 1 - (1 - p)^N` | Share of fanned-out requests that hit a backend's tail | p = 0.01, N = 100: 1 - 0.99^100 = 63% | Adding (100 * 1% = 100%) or ignoring it because each backend's p99 looks fine |
+| `per-call p = 1 - (1 - target)^(1/N)` | Backend target that keeps the user-facing tail | 1% user-facing at N = 100: 1 - 0.99^(1/100) = about 0.01%, a p99.99 | Setting backend SLOs at p99 for a high fan-out endpoint |
+| `load multiplier = attempts per layer ^ layers` | Retry amplification through a call chain | 3 attempts at 3 layers: 3^3 = 27 queries per click | Retrying at every layer; retry at one, with a budget |
+
+These assume independent slow calls. A shared cause, such as a saturated database, makes every call slow together and defeats hedging.
+
+## LLM cost and latency per request
+
+Lesson: [cost and latency for LLM systems](/learn/ai-systems/llm-cost-and-latency). Lab: [LLM cost and latency](/labs/llm-cost).
+
+| Formula | What it is for | Worked example (assumed $3 and $15 per million input and output tokens) | Common mistake |
+| --- | --- | --- | --- |
+| `cost = input tokens * input price / 10^6 + output tokens * output price / 10^6` | Cost per request, then per day | 6,100 * 3 / 10^6 + 350 * 15 / 10^6 = 0.0183 + 0.0053 = $0.0236 | Trimming output because it is pricier per token when input is 78% of the bill |
+| `latency = TTFT + output tokens / output tokens per second` | Total and perceived wait | 0.7 s + 350 / 60 = 6.5 s; streamed, the user waits 0.7 s for first text | Cutting input to speed up; output length dominates total time |
+| `requests/min = min(input limit / input tokens, output limit / output tokens)` | Throughput under provider token limits | Assumed 2,000,000 and 400,000 tokens/min: min(328, 1,143) = 328/min | Planning in requests when the provider limits tokens |
+| `prefix factor = h * read multiplier + (1 - h) * write multiplier` | Effect of prompt caching on the stable prefix | Assumed 0.1 and 1.25, h = 0.9: 0.09 + 0.125 = 0.215 of plain input price | A timestamp at the top of the prompt makes h zero and the factor 1.25 |
+
+Prices, limits and speeds here are labelled assumptions for arithmetic, as in the lesson and the lab's presets. Put your provider's current figures into the same formulas; never carry these into a budget.

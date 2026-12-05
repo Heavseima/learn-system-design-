@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useState } from "react";
-import { CELL_H, CELL_W, NODE_H, NODE_W, PAD, centre, findEdge, labelPoint, route, toPath, wrapLabel, type Point } from "./geometry";
+import { CELL_H, CELL_W, NODE_H, NODE_W, PAD, centre, findEdge, placeLabels, route, toPath, wrapLabel, type Point } from "./geometry";
 import type { ArchDiagramProps, DiagramNode, NodeKind } from "./types";
 import styles from "./diagram.module.css";
 
@@ -119,6 +119,8 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
     return from && to ? [{ edge, points: route(from, to, edge.via) }] : [];
   });
 
+  const labels = placeLabels(routed.map(({ edge, points }) => ({ points, label: edge.label })), nodes);
+
   const step = active === null ? undefined : steps[active];
   const onPathNodes = new Set(step?.path ?? []);
   const onPathEdges = new Set<number>();
@@ -175,11 +177,7 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
 
           {routed.map(({ edge, points }, index) => {
             const dim = step !== undefined && !onPathEdges.has(index);
-            const at = labelPoint(points);
-            const labelWidth = (edge.label?.length ?? 0) * 6.7 + 8;
-            // Between neighbouring boxes there is no room on the line, so the label rides above it.
-            const short = points.length === 2 && points[0].y === points[1].y && Math.abs(points[1].x - points[0].x) < labelWidth + 30;
-            if (short) at.y -= 13;
+            const at = labels[index];
             return (
               <g key={`${edge.from}-${edge.to}-${index}`} className={styles.edge} data-dim={dim} data-on={step !== undefined && !dim}>
                 <path
@@ -188,9 +186,9 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
                   markerEnd={`url(#${arrow})`}
                   markerStart={edge.both ? `url(#${arrow})` : undefined}
                 />
-                {edge.label && (
+                {edge.label && at && (
                   <>
-                    {!short && <rect className={styles.edgeLabelBg} x={at.x - labelWidth / 2} y={at.y - 9} width={labelWidth} height={18} />}
+                    {!at.above && <rect className={styles.edgeLabelBg} x={at.x - at.width / 2} y={at.y - 9} width={at.width} height={18} />}
                     <text className={styles.edgeLabel} x={at.x} y={at.y + 4} textAnchor="middle">
                       {edge.label}
                     </text>

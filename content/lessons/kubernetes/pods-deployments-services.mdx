@@ -1,0 +1,319 @@
+export const reviewed = "2026-12";
+
+The order service is running in the cluster as three Pods, and the checkout team wants to call it. They ask for an address. You could give them a Pod IP, and it would work until the next deploy, node failure or `kubectl delete pod`, at which point their calls would go to an IP that no longer exists or, worse, now belongs to someone else.
+
+This lesson gives the order service a production-shaped Deployment, scales it, puts a stable name in front of it with a Service, and calls it from your laptop. Then you break the link between the two on purpose and diagnose it the way you will at 3 a.m. Written against Kubernetes 1.37 (current patch 1.37.3 as of late November 2026), kind 0.33 and kubectl 1.37. It starts from the cluster and the `orders:1.0.0` image from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture).
+
+## The Pod is the unit, and it is disposable
+
+A **Pod** is one or more containers that share a network namespace (one IP, one port space, `localhost` between them) and can share volumes. Kubernetes schedules, starts and kills Pods, never individual containers. Most Pods hold one application container; a second container appears when something must live next to the application, such as a log shipper or a proxy.
+
+Pods are ephemeral. A Pod is bound to one node for its whole life; if the node dies, the Pod dies with it and is never moved. A replacement is a new Pod with a new name and a new IP. That is why you never create a bare Pod in production: nothing would replace it. You create an object whose controller creates Pods for you.
+
+| Workload | Its controller keeps | Use it for |
+| --- | --- | --- |
+| Deployment | N interchangeable Pods, replaced and rolled out freely | Stateless services such as the order service |
+| StatefulSet | N Pods with stable names and their own volumes | Databases, brokers, anything with identity |
+| DaemonSet | One Pod on each (selected) node | Node agents: log collectors, network plugins |
+| Job | Pods until a number of them succeed | Migrations, one-off batch work |
+| CronJob | A Job on a schedule | Nightly reports, cleanup |
+
+StatefulSets and DaemonSets are covered in [storage and stateful workloads](/learn/kubernetes/storage-and-stateful-workloads). A Job differs from a Deployment in one way that matters: a container that exits with status 0 is finished, not crashed. Give a Job a `backoffLimit` so a failing migration stops retrying, and give a CronJob a `concurrencyPolicy: Forbid` if two overlapping runs would corrupt something.
+
+## A Deployment manages ReplicaSets, which manage Pods
+
+A **Deployment** does not create Pods. It creates a **ReplicaSet** for each version of its Pod template, and each ReplicaSet keeps a number of identical Pods alive. When you change the template (a new image, a new variable), the Deployment creates a new ReplicaSet and shifts the replica count from old to new in steps: that is a rolling update, covered in [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize). The old ReplicaSet stays, scaled to zero, so a rollback is a scale back.
+
+The order service's full Deployment, which replaces the contents of `orders-deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  labels:
+    app: orders
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /orders
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+```
+
+Field by field:
+
+- `apiVersion: apps/v1` and `kind` select the API and the schema the server validates against. `kubectl explain deployment.spec` lists every field.
+- `metadata.labels` label the Deployment itself, so `kubectl get deployments -l app=orders` finds it. They do not affect Pods.
+- `spec.replicas` is the desired count. Leave it out of the file if an autoscaler will own it.
+- `spec.selector` is how the ReplicaSet counts its Pods. It is immutable after creation.
+- `spec.template` is a Pod spec. Its `metadata.labels` must match the selector; the API server rejects a Deployment whose template would not be selected by its own selector.
+- `image` with an explicit version, and `imagePullPolicy: IfNotPresent`, so the kubelet uses the image you loaded instead of trying a registry.
+- `ports` names port 8080 `http`. The name is documentation and lets probes and Services refer to the port without repeating the number.
+- `readinessProbe` asks the kubelet to `GET /orders` every 5 seconds; until it gets a 2xx or 3xx, the Pod is not ready and receives no Service traffic. A real service points this at Spring Boot Actuator's readiness endpoint, as [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) shows.
+- `resources.requests` is what the scheduler reserves on a node: a quarter of a CPU and 512 MiB. The memory `limit` makes the kernel kill the container if it exceeds 512 MiB. No CPU limit, so the JVM can burst during startup.
+
+**Scaling** is a change to `replicas`. `kubectl scale deployment orders --replicas=5` writes the new number; the ReplicaSet controller creates two Pods and the scheduler places them. Scaling down deletes Pods, and the controller prefers to delete Pods that are not yet ready or that share a node with others.
+
+## Labels and the selector contract
+
+The selector is a contract between three parties: the ReplicaSet counts Pods with `app: orders`, the template stamps `app: orders` on every Pod, and the Service you are about to write sends traffic to Pods with `app: orders`. The Deployment controller also adds a `pod-template-hash` label to each ReplicaSet's selector and Pods, so two versions of the template never claim each other's Pods.
+
+When the parties disagree, nothing errors at the point of the mistake:
+
+- **Template and Deployment selector disagree:** the API server refuses the Deployment with `selector does not match template labels`. This is the only case that fails loudly.
+- **Service selector matches nothing:** the Service is created, gets an IP, and has no endpoints. Connections to it are refused or time out.
+- **Service selector matches too much:** a leftover `app: orders` on a debug Pod, or another team's Pods in the same namespace, and a share of traffic goes somewhere you did not intend.
+- **You relabel a running Pod:** it leaves the ReplicaSet, which creates a replacement, and the relabelled Pod keeps running unmanaged. Useful for debugging a misbehaving Pod; surprising if done by accident.
+
+## Services give Pods a stable name
+
+Pod IPs change on every replacement, and with three replicas a caller would also have to balance across them. A **Service** gives a set of Pods one stable virtual IP and one DNS name, and spreads connections across the Pods that are ready. In `orders-service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  type: ClusterIP
+  selector:
+    app: orders
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+```
+
+Callers use port 80; `targetPort: http` resolves to the container port named `http`, 8080. The Service's ClusterIP never changes for the Service's lifetime.
+
+Underneath, the EndpointSlice controller watches Services and Pods. For each Service with a selector it writes **EndpointSlice** objects listing the IP and port of every matching Pod, with a `ready` condition taken from the Pod's readiness. kube-proxy on every node (or an eBPF replacement) watches EndpointSlices and programs the node so that packets for the ClusterIP are rewritten to one ready endpoint. A Pod that fails its readiness probe stays in the slice marked not ready and stops receiving new connections, without being restarted. The older Endpoints API is deprecated as of Kubernetes 1.33; read EndpointSlices.
+
+Cluster DNS (CoreDNS) gives the Service the name `orders.default.svc.cluster.local`. A Pod in the same namespace can use just `orders`; from another namespace, `orders.default`. [Networking and Ingress](/learn/kubernetes/networking-and-ingress) covers how those short names are expanded and what that costs.
+
+| Type | Reachable from | How | Use it for |
+| --- | --- | --- | --- |
+| `ClusterIP` (default) | Inside the cluster | A virtual IP and DNS name | Service-to-service calls |
+| `NodePort` | Any client that can reach a node | ClusterIP plus a port (30000 to 32767 by default) opened on every node | Bare-metal setups, or behind your own load balancer |
+| `LoadBalancer` | Outside, through a cloud load balancer | NodePort plus a load balancer provisioned by the cloud-controller-manager | One service exposed directly; each one costs a load balancer |
+
+On kind, a `LoadBalancer` Service gets no external IP unless you run [cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind). For HTTP, most teams expose many Services through one Gateway instead, which is the next-but-one lesson.
+
+<ArchDiagram
+  title="Deployment, ReplicaSet, Pods and a Service"
+  nodes={[
+    { id: "client", label: "Caller", kind: "client", col: 1, row: 3 },
+    { id: "svc", label: "Service orders", kind: "balancer", col: 2, row: 3, note: "reads EndpointSlices" },
+    { id: "p1", label: "Pod orders-a", kind: "service", col: 3, row: 2 },
+    { id: "p2", label: "Pod orders-b", kind: "service", col: 3, row: 3 },
+    { id: "p3", label: "Pod orders-c", kind: "service", col: 3, row: 4 },
+    { id: "rs", label: "ReplicaSet", kind: "worker", col: 4, row: 3, note: "replicas: 3" },
+    { id: "dep", label: "Deployment orders", kind: "worker", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "svc", label: "GET", both: true },
+    { from: "svc", to: "p1", via: "v", label: "if ready" },
+    { from: "svc", to: "p2", label: "if ready" },
+    { from: "svc", to: "p3", via: "v", label: "if ready" },
+    { from: "rs", to: "p1", via: "v", label: "owns" },
+    { from: "rs", to: "p2", label: "owns" },
+    { from: "rs", to: "p3", via: "v", label: "owns" },
+    { from: "dep", to: "rs", label: "manages" },
+  ]}
+  steps={[
+    { title: "A request", text: "The caller connects to the ClusterIP. Node rules built from the Service's EndpointSlice rewrite the connection to one ready Pod, chosen at random by kube-proxy in iptables mode.", path: ["client", "svc", "p2"] },
+    { title: "A Pod crashes", text: "Pod a's container exits. The kubelet restarts it in place, and until its readiness probe passes again the EndpointSlice marks it not ready, so new connections go to b and c.", path: ["p1", "svc", "p3"] },
+    { title: "Scale up", text: "You raise replicas. The Deployment updates the ReplicaSet, which creates a Pod; once it is scheduled, started and ready, the EndpointSlice controller adds it and the Service starts sending it traffic.", path: ["dep", "rs", "p3", "svc"] },
+  ]}
+  caption="The Service never talks to the ReplicaSet. Labels and the EndpointSlice are the only link between traffic and the Pods a controller keeps alive."
+/>
+
+## Reaching the service from your laptop
+
+A ClusterIP is not routable from your machine. For development and debugging, `kubectl port-forward service/orders 8080:80` opens local port 8080 and tunnels it through the API server and the kubelet into one Pod chosen from the Service. It is a debugging tool: one Pod, no balancing, and the tunnel dies with that Pod or with your terminal.
+
+<Callout kind="failure">
+The order service from the Spring track keeps orders in memory, so each Pod has its own orders. Through a port-forward you always talk to the same Pod and everything looks consistent. Through the Service from inside the cluster, a `GET` for an order created a moment ago can land on another Pod and return 404. Moving state out of the process, as in [stateless services](/learn/scaling/stateless-services), is what makes replicas interchangeable.
+</Callout>
+
+## Hands-on
+
+Start from the kind cluster and loaded `orders:1.0.0` image from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture). If you recreated the cluster, run `kind load docker-image orders:1.0.0` again.
+
+1. Replace `orders-deployment.yaml` with the full Deployment above, create `orders-service.yaml`, and apply both:
+
+```bash
+kubectl apply -f orders-deployment.yaml -f orders-service.yaml
+kubectl rollout status deployment/orders
+kubectl get pods -l app=orders -o wide --show-labels
+```
+
+`rollout status` waits until all three Pods are ready, then prints `deployment "orders" successfully rolled out`. Every Pod carries `app=orders,pod-template-hash=<hash>`.
+
+2. Scale to five and look at the endpoints the Service now has:
+
+```bash
+kubectl scale deployment orders --replicas=5
+kubectl get endpointslices -l kubernetes.io/service-name=orders
+```
+
+```text
+NAME           ADDRESSTYPE   PORTS   ENDPOINTS                                        AGE
+orders-<id>    IPv4          8080    10.244.1.5,10.244.2.4,10.244.1.6 + 2 more...     <age>
+```
+
+Your IPs differ. If you run the second command quickly, fewer than five addresses may be listed: new Pods are added as soon as they exist and marked ready once their probe passes. Run `kubectl apply -f orders-deployment.yaml` to return to the three replicas in the file.
+
+3. Forward a local port to the Service and leave it running:
+
+```bash
+kubectl port-forward service/orders 8080:80
+```
+
+```text
+Forwarding from 127.0.0.1:8080 -> 8080
+Forwarding from [::1]:8080 -> 8080
+```
+
+4. In a second terminal, create an order and read it back:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl localhost:8080/orders/1
+```
+
+The first call returns `HTTP/1.1 201` with `Location: http://localhost:8080/orders/1` and the order as JSON; the second returns the same order. Both went to the one Pod the port-forward picked.
+
+5. Break the selector. Stop the port-forward with Ctrl+C, then point the Service at a label no Pod has:
+
+```bash
+kubectl patch service orders -p '{"spec":{"selector":{"app":"order"}}}'
+kubectl get endpointslices -l kubernetes.io/service-name=orders
+```
+
+```text
+NAME           ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+orders-<id>    IPv4          <unset>   <unset>     <age>
+```
+
+The Service still exists and still has its ClusterIP; it just leads nowhere.
+
+6. Diagnose it the general way: compare what the Service selects with what the Pods carry.
+
+```bash
+kubectl get service orders -o wide
+kubectl get pods --show-labels
+```
+
+The `SELECTOR` column shows `app=order`; the Pods show `app=orders`. Fix the Service by applying the file again, which sets the selector back, and check that the endpoints return:
+
+```bash
+kubectl apply -f orders-service.yaml
+kubectl get endpointslices -l kubernetes.io/service-name=orders
+```
+
+## Common mistakes
+
+**Selector typo between Service and Pods.** Symptom: callers get `Connection refused` or time out, `kubectl get pods` shows everything `Running`, and the EndpointSlice's `ENDPOINTS` column reads `<unset>`. Fix: compare `kubectl get service -o wide` with `kubectl get pods --show-labels`; use one shared label set in every manifest.
+
+**`targetPort` pointing at the wrong port.** Symptom: endpoints are listed but every call fails, because the Service forwards to a port nothing listens on (`targetPort: 80` when the JVM listens on 8080). Fix: name the container port and use the name as `targetPort`.
+
+**Changing a Deployment's selector.** Symptom: `kubectl apply` fails with `field is immutable` for `spec.selector`. Fix: choose labels once; if you must change them, create a new Deployment and delete the old one.
+
+**No readiness probe.** Symptom: during every rollout, a burst of 502s or connection resets from callers, because new Pods receive traffic as soon as the container starts, seconds before Spring has opened its port. Fix: a readiness probe on every Pod that serves traffic.
+
+**Bare Pods.** Symptom: after a node drain or failure, a Pod created with `kubectl run` or a `kind: Pod` manifest is simply gone. Fix: wrap it in a Deployment, Job or StatefulSet.
+
+**A CronJob that piles up.** Symptom: a nightly job that sometimes takes longer than its interval ends up running twice at once. Fix: `concurrencyPolicy: Forbid`, a `startingDeadlineSeconds`, and a `backoffLimit` on the Job template.
+
+## Checklist
+
+- [ ] No workload in the namespace is a bare Pod.
+- [ ] Each Deployment's selector, template labels and Service selector use the same label set, written once.
+- [ ] Container ports are named, and Services refer to them by name.
+- [ ] Every Pod that serves traffic has a readiness probe that checks the application, not just the port.
+- [ ] Every container sets CPU and memory requests and a memory limit.
+- [ ] Callers use Service DNS names, never Pod IPs.
+- [ ] Image tags are pinned versions and `imagePullPolicy` is deliberate.
+- [ ] Jobs set `backoffLimit`; CronJobs set `concurrencyPolicy`.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Your Deployment template labels Pods app: orders, version: v1. The Service selects app: orders, tier: backend. All Pods are Running and ready. What do callers see?",
+      options: [
+        "Traffic is balanced across all three Pods, because app matches",
+        "No endpoints: a Service selects Pods that carry every label in its selector",
+        "The API server rejects the Service",
+        "Traffic goes to one Pod chosen at random",
+      ],
+      answer: 1,
+      why: "A selector is a logical AND of its labels. No Pod has tier: backend, so the EndpointSlice is empty and connections fail. Only the Deployment's own selector is checked against its template at creation time.",
+    },
+    {
+      q: "During a rollout, the new Pods start and Spring takes 20 seconds to open port 8080. There is no readiness probe. What happens to requests in those 20 seconds?",
+      options: [
+        "They wait in a queue until the application is ready",
+        "They go only to the old Pods, because the new ones are still starting",
+        "Some are sent to the new Pods and fail with connection refused",
+        "The rollout pauses automatically until the port opens",
+      ],
+      answer: 2,
+      why: "Without a readiness probe a Pod is ready as soon as its containers start, so its IP is added to the EndpointSlice immediately. Nothing queues requests for it. A readiness probe keeps the Pod out of the slice until the application answers.",
+    },
+    {
+      q: "You run kubectl get endpointslices for a Service and see three IPs listed, but one Pod's readiness probe is failing. What happens to new connections to that Pod's IP through the Service?",
+      options: [
+        "They still reach it, because it is listed in the EndpointSlice",
+        "They do not: its endpoint is marked not ready, and kube-proxy routes only to ready endpoints",
+        "The Pod is deleted and recreated",
+        "The Service returns 503",
+      ],
+      answer: 1,
+      why: "The table lists every address in the slice; the ready condition on each endpoint decides routing. A failing readiness probe removes a Pod from rotation without restarting it. Restarts come from liveness probes.",
+    },
+    {
+      q: "You create an order through kubectl port-forward service/orders, then another Pod in the cluster calls GET http://orders/orders/1 and gets 404. Why?",
+      options: [
+        "Cluster DNS has not propagated the Service name yet",
+        "The port-forward wrote to one Pod's in-memory store, and the in-cluster call was routed to a different Pod",
+        "Services do not support GET requests with path variables",
+        "The ClusterIP changed after the port-forward ended",
+      ],
+      answer: 1,
+      why: "A port-forward tunnels to a single Pod, and this service keeps orders in process memory. The Service spreads in-cluster calls across Pods, so the second call can land elsewhere. Shared state belongs in a database or cache.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/), Kubernetes documentation. ReplicaSets, the `pod-template-hash` label, scaling, rollouts and rollbacks.
+- [Service](https://kubernetes.io/docs/concepts/services-networking/service/), Kubernetes documentation. Selectors, port definitions, Service types and headless Services.
+- [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/), Kubernetes documentation. The ready, serving and terminating conditions, and the deprecation of the Endpoints API.
+- [Use port forwarding to access applications in a cluster](https://kubernetes.io/docs/tasks/access-application-cluster/port-forward-access-application-cluster/), Kubernetes documentation. What `kubectl port-forward` tunnels and its limits.
+- [Jobs](https://kubernetes.io/docs/concepts/workloads/controllers/job/), Kubernetes documentation. Completions, parallelism, `backoffLimit` and the CronJob that schedules them.

@@ -1,0 +1,395 @@
+export const reviewed = "2026-12";
+
+The mobile app now talks to two services, orders on 8080 and inventory on 8081, and the next release would add a third address. Security wants one place to check tokens, the platform team wants one place to rate-limit abusive clients, and nobody wants the app to know how the backend is split. You are asked to put a gateway in front, and to decide whether the team also needs a service registry and a config server.
+
+By the end you will have Spring Cloud Gateway routing `/orders/**` and `/inventory/**` to the two services, a per-client rate limit answering 429, and a 502 instead of a 500 when a backend is down, all checked with `curl`. Written against Spring Boot 4.2.0, Spring Cloud 2026.0.0 (the release train for Boot 4.2, with Spring Cloud Gateway 5.1.0) and Java 25.
+
+## What a gateway is for
+
+An API gateway is a reverse proxy that understands your API. Clients see one host; the gateway decides which service gets each request.
+
+What belongs there is the work that is the same for every service:
+
+- **One entry point and routing.** Clients call `api.example.com/orders/...` and never learn the internal topology, so you can split or merge services without a client release.
+- **Authentication at the edge.** Validate the token once, reject anonymous traffic before it reaches any service, and pass the identity on. Services still authorise; see [securing service-to-service calls](/learn/spring-microservices/securing-microservices).
+- **Rate limiting.** Protect every service from one noisy client with a single policy, as described in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure).
+- **Request shaping.** Strip a path prefix, add or remove headers, set timeouts, and refuse methods or paths that should never be public.
+
+What does not belong there is **business logic**. A gateway that checks stock, merges responses into a domain view or knows order states has become a service that every team must change and release, which is the coupling microservices were meant to remove. If clients need an aggregated view, build a small backend-for-frontend service and route to it.
+
+## Spring Cloud Gateway: two variants, new names
+
+Spring Cloud Gateway comes in two server variants. Their artifacts and property prefixes were renamed in Spring Cloud 2025.0 (Gateway 4.3), and the old names have no 5.x releases on Maven Central, so tutorials that use `spring-cloud-starter-gateway` describe the old line.
+
+| | Server Web MVC | Server WebFlux |
+| --- | --- | --- |
+| Starter | `spring-cloud-starter-gateway-server-webmvc` | `spring-cloud-starter-gateway-server-webflux` |
+| Old name (4.2 and earlier) | `spring-cloud-starter-gateway-mvc` | `spring-cloud-starter-gateway` |
+| Property prefix | `spring.cloud.gateway.server.webmvc` | `spring.cloud.gateway.server.webflux` |
+| Runs on | Servlet stack (Tomcat), blocking I/O; virtual threads work well | Reactor Netty, non-blocking |
+| Route Java API | `RouterFunction` with gateway handler and filter functions | `RouteLocatorBuilder` |
+| Built-in rate limiter | `RateLimiter` filter on Bucket4j | `RequestRateLimiter` filter on Redis |
+| Choose it when | Your team writes Spring MVC and wants the same debugging, filters and security | You need very many concurrent long-lived connections and know Reactor |
+
+This lesson uses the MVC variant, because it shares the programming model of every other service in this track. The concepts carry over: a **route** has an id, a destination **URI**, **predicates** that decide whether a request matches, and **filters** that change the request or response on the way through.
+
+Routes can live in configuration. In the gateway project's `src/main/resources/application.yml`:
+
+```yaml
+server:
+  port: 8090
+services:
+  orders-url: http://localhost:8080
+  inventory-url: http://localhost:8081
+spring:
+  application:
+    name: gateway
+  http:
+    clients:
+      connect-timeout: 1s
+      read-timeout: 3s
+  cloud:
+    gateway:
+      server:
+        webmvc:
+          routes:
+            - id: inventory
+              uri: ${services.inventory-url}
+              predicates:
+                - Path=/inventory/**
+                - Method=GET
+              filters:
+                - StripPrefix=1
+                - AddRequestHeader=X-Forwarded-By, gateway
+```
+
+The inventory route matches only `GET` requests under `/inventory/`, so the internal `POST /reservations` endpoint is not reachable from outside. `StripPrefix=1` removes the first path segment, turning `/inventory/stock/BOOK-1` into `/stock/BOOK-1` before forwarding. The gateway's outbound calls use Spring Boot's HTTP client settings, so `spring.http.clients` sets its timeouts to its backends.
+
+## A rate limit per client
+
+The MVC gateway's `RateLimiter` filter uses Bucket4j's token bucket. As of Gateway 5.1 the key resolver, which decides whose bucket a request draws from, can only be set in the Java DSL, so the orders route is a bean. Add Bucket4j's Caffeine module and Caffeine to `pom.xml`; 8.22.0 is the Bucket4j version Gateway 5.1.0 is built against, and Boot manages Caffeine's:
+
+```xml
+<dependency>
+    <groupId>com.bucket4j</groupId>
+    <artifactId>bucket4j_jdk17-caffeine</artifactId>
+    <version>8.22.0</version>
+</dependency>
+<dependency>
+    <groupId>com.github.ben-manes.caffeine</groupId>
+    <artifactId>caffeine</artifactId>
+</dependency>
+```
+
+The filter stores buckets through an `AsyncProxyManager` bean. In `RateLimiterConfig.java`, buckets live in a local Caffeine cache:
+
+```java
+package com.example.gateway;
+
+import java.time.Duration;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import com.github.benmanes.caffeine.cache.Caffeine;
+
+import io.github.bucket4j.caffeine.CaffeineProxyManager;
+import io.github.bucket4j.distributed.proxy.AsyncProxyManager;
+import io.github.bucket4j.distributed.remote.RemoteBucketState;
+
+@Configuration(proxyBeanMethods = false)
+class RateLimiterConfig {
+
+    @Bean
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    AsyncProxyManager<String> buckets() {
+        Caffeine<String, RemoteBucketState> cache = (Caffeine) Caffeine.newBuilder().maximumSize(100_000);
+        return new CaffeineProxyManager<>(cache, Duration.ofMinutes(1)).asAsync();
+    }
+}
+```
+
+The route, in `OrdersRoute.java`. Each client address gets a bucket of 5 tokens that refills over a minute:
+
+```java
+package com.example.gateway;
+
+import static org.springframework.cloud.gateway.server.mvc.filter.BeforeFilterFunctions.uri;
+import static org.springframework.cloud.gateway.server.mvc.filter.Bucket4jFilterFunctions.rateLimit;
+import static org.springframework.cloud.gateway.server.mvc.handler.GatewayRouterFunctions.route;
+import static org.springframework.cloud.gateway.server.mvc.handler.HandlerFunctions.http;
+import static org.springframework.cloud.gateway.server.mvc.predicate.GatewayRequestPredicates.path;
+
+import java.time.Duration;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.function.RouterFunction;
+import org.springframework.web.servlet.function.ServerResponse;
+
+@Configuration(proxyBeanMethods = false)
+class OrdersRoute {
+
+    @Bean
+    RouterFunction<ServerResponse> orders(@Value("${services.orders-url}") String ordersUrl) {
+        return route("orders")
+                .route(path("/orders/**"), http())
+                .before(uri(ordersUrl))
+                .filter(rateLimit(c -> c
+                        .setCapacity(5)
+                        .setPeriod(Duration.ofMinutes(1))
+                        .setKeyResolver(request -> request.servletRequest().getRemoteAddr())))
+                .build();
+    }
+}
+```
+
+`http()` is the handler that proxies the request; `before(uri(...))` sets where it goes. On each request the filter takes one token from the caller's bucket and sets `X-RateLimit-Remaining`; with none left it answers 429 without calling orders.
+
+<Callout kind="production">
+A Caffeine bucket store is per gateway instance: with three instances each client gets up to three times the limit. For a real limit, back Bucket4j with a shared store (Redis, a database) through its distributed proxy managers. And behind a load balancer, `getRemoteAddr()` is the balancer's address, so key on an API key or the authenticated principal instead.
+</Callout>
+
+## When a backend is down
+
+Without help, a refused connection inside the gateway is an unhandled `ResourceAccessException`, and the client gets a 500 that blames the gateway. A gateway should answer 502 (the upstream failed) or 504 (it timed out). The MVC gateway runs inside Spring MVC, so an ordinary exception handler applies to its routes. In `GatewayErrors.java`:
+
+```java
+package com.example.gateway;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.client.ResourceAccessException;
+
+@RestControllerAdvice
+class GatewayErrors {
+
+    @ExceptionHandler(ResourceAccessException.class)
+    ProblemDetail backendUnreachable(ResourceAccessException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY, "Upstream service did not answer");
+    }
+}
+```
+
+<ArchDiagram
+  title="Three requests through the gateway"
+  nodes={[
+    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2 },
+    { id: "gw", label: "Spring Cloud Gateway", kind: "gateway", col: 2, row: 2, note: ":8090" },
+    { id: "limiter", label: "Bucket per client", kind: "cache", col: 2, row: 1, note: "5 per minute" },
+    { id: "orders", label: "orders", kind: "service", col: 4, row: 2, note: ":8080" },
+    { id: "inventory", label: "inventory", kind: "service", col: 4, row: 3, note: ":8081" },
+  ]}
+  edges={[
+    { from: "client", to: "gw", label: "HTTPS", both: true },
+    { from: "gw", to: "limiter", label: "token?", both: true },
+    { from: "gw", to: "orders", label: "/orders/**", both: true },
+    { from: "gw", to: "inventory", label: "GET /stock/**", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Routed request", text: "GET /inventory/stock/BOOK-1 matches the inventory route. StripPrefix turns it into /stock/BOOK-1 and the gateway forwards it, adding X-Forwarded headers.", path: ["client", "gw", "inventory", "gw", "client"] },
+    { title: "Rate limited", text: "POST /orders matches the orders route. The client's bucket is empty, so the filter answers 429 at once and orders never sees the request.", path: ["client", "gw", "limiter", "gw", "client"] },
+    { title: "Backend down", text: "Inventory refuses the connection, or does not answer within the 3 s read timeout. The exception handler turns that into a 502 problem body instead of a 500.", path: ["client", "gw", "inventory", "gw", "client"] },
+  ]}
+  caption="The gateway decides three things on every request: where it goes, whether this client may send it, and what to say when the destination fails."
+/>
+
+## Service discovery: often already solved by the platform
+
+The gateway's routes above use fixed URLs. With several instances of each service, starting and stopping, something must know where they are.
+
+**Client-side discovery** puts that in a registry. Each instance registers itself with, say, Eureka (Spring Cloud Netflix, 5.1.0 in this train), and callers ask the registry for live instances and load-balance among them with Spring Cloud LoadBalancer, using `lb://orders` as the route URI. It works anywhere, at the price of running and securing a registry and putting a client library in every service.
+
+**Platform DNS** does the same job without a library. On Kubernetes, a Service named `inventory` gets a stable DNS name and virtual IP, and kube-proxy spreads connections across ready pods; readiness probes take unhealthy pods out. The route URI becomes `http://inventory:8081`, and nothing registers anywhere. [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services) covers how.
+
+On Kubernetes you usually do not need Eureka: the platform already maintains the registry, and a second one can disagree with it. A registry earns its place on VMs or bare metal without a platform, or when you need client-side policies that DNS cannot express (zone-aware routing, per-instance metadata), and then Spring Cloud Kubernetes discovery can read the Kubernetes API instead of running Eureka.
+
+## Centralised configuration: Config Server or the platform
+
+Spring Cloud Config Server serves configuration from a Git repository (or Vault, a database, object storage) to every service at startup, with history, per-environment files and, with Spring Cloud Bus, change notification. As of Spring Cloud 2026.0, Bus is part of Spring Cloud Stream, with unchanged coordinates.
+
+| Need | On Kubernetes | Elsewhere (VMs, bare metal) |
+| --- | --- | --- |
+| Per-environment values | ConfigMaps and environment variables, one set per namespace | Config Server with a profile per environment, or environment variables from your deploy tool |
+| Secrets | Kubernetes Secrets, or an external secret store synced into them | Config Server backed by Vault, or the cloud's secret manager |
+| History and review | Manifests in Git with GitOps | Config Server's Git backend |
+| Change without redeploy | Mounted ConfigMaps update the files; a rollout restart is simplest | Config Server plus refresh or Bus |
+| Spring integration | `spring.config.import=configtree:` for mounted files, or plain environment variables | `spring.config.import=configserver:` |
+| Extra moving part | None | A Config Server you must run highly available |
+
+On Kubernetes the platform covers this without another server; [ConfigMaps, Secrets and configuration](/learn/kubernetes/configuration-and-secrets) shows how. Reach for Config Server when there is no platform doing it, or when many services across environments must read one Git-backed source.
+
+<Callout kind="decision">
+Default to platform features (Kubernetes Services, ConfigMaps, Secrets) and add Spring Cloud components only for a gap you can name. Every component you add is one more thing that can be down at startup.
+</Callout>
+
+## The gateway as a single point of failure
+
+Every request goes through the gateway, so its availability caps everyone's. Run it like the most important service you have:
+
+- **At least two instances** in different zones, behind a load balancer or Kubernetes Service, with readiness probes.
+- **Stateless.** Rate-limit buckets and sessions go in a shared store, so any instance can serve any request.
+- **Timeouts shorter than the client's**, so the gateway answers 502 or 504 before the client gives up.
+- **No synchronous dependency at startup** that can stop it booting, such as a config server that is down.
+- **Separate gateways** for unrelated audiences (public API, partner API, internal admin), so one bad route or deploy does not take all of them down.
+
+## Hands-on
+
+You need the orders and inventory services from [service-to-service communication](/learn/spring-microservices/service-communication), a JDK 25 and `curl`.
+
+1. Generate the gateway with the Gateway (Web MVC) dependency:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=gateway -d name=gateway -d packageName=com.example.gateway -d dependencies=cloud-gateway -o gateway.zip
+unzip gateway.zip -d gateway
+cd gateway
+rm src/main/resources/application.properties
+```
+
+The generated `pom.xml` sets `spring-cloud.version` to `2026.0.0` and imports the `spring-cloud-dependencies` BOM.
+
+2. Add the two Bucket4j and Caffeine dependencies, then create `application.yml`, `RateLimiterConfig.java`, `OrdersRoute.java` and `GatewayErrors.java` from the sections above.
+
+3. Start inventory and orders (`./mvnw spring-boot:run` in each), then the gateway the same way.
+
+4. Fetch stock through the gateway:
+
+```bash
+curl -i localhost:8090/inventory/stock/BOOK-1
+```
+
+```text
+HTTP/1.1 200
+Content-Type: application/json
+Content-Length: 31
+
+{"sku":"BOOK-1","available":10}
+```
+
+5. Send six orders in a row and print the status and remaining tokens of each:
+
+```bash
+for i in 1 2 3 4 5 6; do curl -s -o /dev/null -D - -X POST localhost:8090/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":1,"unitPrice":12.50}]}' | grep -E 'HTTP|RateLimit'; done
+```
+
+```text
+HTTP/1.1 201
+X-RateLimit-Remaining: 4
+HTTP/1.1 201
+X-RateLimit-Remaining: 3
+HTTP/1.1 201
+X-RateLimit-Remaining: 2
+HTTP/1.1 201
+X-RateLimit-Remaining: 1
+HTTP/1.1 201
+X-RateLimit-Remaining: 0
+HTTP/1.1 429
+X-RateLimit-Remaining: 0
+```
+
+6. Try to reach the internal reservation endpoint from outside:
+
+```bash
+curl -i -X POST localhost:8090/inventory/reservations -H 'Content-Type: application/json' -d '{}'
+```
+
+```text
+HTTP/1.1 404
+Content-Type: application/json
+
+{"timestamp":"2026-12-05T18:02:07.170Z","status":404,"error":"Not Found","path":"/inventory/reservations"}
+```
+
+No route matches a `POST`, so the gateway answers 404 itself.
+
+7. Stop inventory and fetch stock again:
+
+```text
+HTTP/1.1 502
+Content-Type: application/problem+json
+
+{"detail":"Upstream service did not answer","status":502,"title":"Bad Gateway"}
+```
+
+Without `GatewayErrors` the same request returns `{"timestamp":"...","status":500,"error":"Internal Server Error","path":"/inventory/stock/BOOK-1"}`. Some headers are omitted above.
+
+## Common mistakes
+
+**Old artifact and property names.** Symptom: a tutorial's `spring-cloud-starter-gateway` has no version in the 2026.0 BOM and the build fails to resolve it, or routes under `spring.cloud.gateway.routes` are silently ignored by the MVC server. Fix: use the `-server-webmvc` or `-server-webflux` starter and the matching `spring.cloud.gateway.server.*` prefix.
+
+**Rate limiting by remote address behind a proxy.** Symptom: in production every client shares one bucket and the whole app gets 429 at once. `getRemoteAddr()` is the load balancer. Fix: key on an API key or principal, and configure trusted proxies before using forwarded headers.
+
+**500 for a dead backend.** Symptom: an inventory outage shows up as gateway errors and pages the wrong team. Fix: map `ResourceAccessException` to 502, and set read timeouts so a hung backend becomes a 504-class answer, not a hung client.
+
+**Business rules in filters.** Symptom: a custom filter checks order status or stock, and every rule change needs a gateway release. Fix: move it into the owning service, or a backend-for-frontend.
+
+**Eureka on Kubernetes by habit.** Symptom: instances that Kubernetes has already replaced linger in Eureka until their lease expires, and calls go to dead pods. Fix: use Kubernetes Services, or Spring Cloud Kubernetes discovery if you need instance lists.
+
+**One gateway instance.** Symptom: deploying the gateway is an outage. Fix: two or more instances, rolling deploys and readiness probes.
+
+## Checklist
+
+- [ ] The gateway uses the `-server-webmvc` or `-server-webflux` starter from the current Spring Cloud train, with the matching property prefix.
+- [ ] Every route has an explicit path and method predicate; internal endpoints have no route.
+- [ ] Gateway timeouts to backends are set, and shorter than the clients' timeouts.
+- [ ] A dead or slow backend produces 502 or 504 with a problem body, never 500.
+- [ ] Rate limits key on a client identity that survives load balancers, and buckets live in a shared store.
+- [ ] Filters contain no business rules.
+- [ ] At least two gateway instances run across zones, with readiness probes and rolling deploys.
+- [ ] Discovery and configuration use platform features unless a named gap justifies Eureka or Config Server.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You copy a route from a 2023 blog post into application.yml under spring.cloud.gateway.routes, using spring-cloud-starter-gateway-server-webmvc. Requests to the path return 404. Why?",
+      options: [
+        "The MVC server reads spring.cloud.gateway.server.webmvc.routes, so the old prefix is ignored",
+        "Path predicates need a trailing slash",
+        "Routes must be defined in Java",
+        "The gateway needs Eureka to resolve the URI",
+      ],
+      answer: 0,
+      why: "The properties moved under spring.cloud.gateway.server.webmvc in Gateway 4.3. Unknown properties are not an error, so the gateway starts with no route and 404s.",
+    },
+    {
+      q: "The gateway runs three instances with the Caffeine bucket store and a limit of 5 per minute per client. A client sends 15 requests spread evenly by the load balancer. How many get 429?",
+      options: ["10", "5", "None, or close to none", "All after the fifth"],
+      answer: 2,
+      why: "Each instance has its own bucket for the client, so about 5 requests land on each and none runs out. A shared store makes the limit global.",
+    },
+    {
+      q: "Your services run on Kubernetes. A colleague proposes Eureka so orders can find inventory instances. What do you recommend?",
+      options: [
+        "Eureka, because Kubernetes Services do not load-balance",
+        "Call http://inventory through a Kubernetes Service; add a registry only for a specific need DNS cannot meet",
+        "Hard-code pod IPs in configuration",
+      ],
+      answer: 1,
+      why: "A Service gives a stable name and spreads connections over ready pods. A second registry duplicates that and can drift from what Kubernetes knows.",
+    },
+    {
+      q: "Inventory hangs without closing connections. The gateway's read timeout is 3 s and the mobile app's is 2 s. What does the user see?",
+      options: [
+        "A 502 after 3 seconds",
+        "The app's own timeout error after 2 seconds, while the gateway keeps waiting",
+        "A 429",
+        "A 504 after 2 seconds",
+      ],
+      answer: 1,
+      why: "The client gives up first, so the gateway's clean error never reaches anyone and its thread stays busy. Gateway timeouts should be shorter than the client's.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Spring Cloud Gateway Server Web MVC](https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webmvc.html), Spring Cloud reference. Routes, predicates, filters and the Java DSL for the MVC variant.
+- [RateLimiter filter](https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webmvc/filters/ratelimiter.html), Spring Cloud reference. Bucket4j configuration and key resolvers.
+- [Spring Cloud 2026.0.0 release announcement](https://spring.io/blog/2026/11/20/spring-cloud-2026-0-0-has-been-released), Spring blog. The Boot 4.2 pairing and module versions.
+- [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/), Kubernetes documentation. How Service names resolve inside a cluster.
+- [Spring Cloud Config](https://docs.spring.io/spring-cloud-config/reference/), Spring Cloud reference. The Config Server and client, for when you do need it.

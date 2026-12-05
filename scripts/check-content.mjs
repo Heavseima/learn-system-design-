@@ -23,6 +23,7 @@ async function loadTs(path) {
   const js = ts.transpileModule(readFileSync(join(root, path), "utf8"), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
   return import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
 }
+const geo = await loadTs("src/components/diagram/geometry.ts");
 const { tracks, paths } = await loadTs("src/content/curriculum.ts");
 const buildTracks = new Set(tracks.filter((t) => paths.find((p) => p.id === t.path)?.anatomy === "build").map((t) => t.id));
 const { caseStudies, exercises, labs, sheets } = await loadTs("src/content/catalog.ts");
@@ -66,7 +67,50 @@ function walk(path) {
   return readdirSync(path).flatMap((name) => walk(join(path, name))).sort();
 }
 
-function checkDiagram(props, problems) {
+/** Geometric lint of a drawing as it will actually be routed: lines through boxes, chained lines sharing a run, labels with no clear spot. */
+function checkLayout(props, where, warnings) {
+  const nodes = props.nodes ?? [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const routed = [];
+  for (const edge of props.edges ?? []) {
+    const from = byId.get(edge.from);
+    const to = byId.get(edge.to);
+    if (!from || !to) continue;
+    const points = geo.route(from, to, edge.via);
+    const name = `${edge.from} to ${edge.to}`;
+    const segments = [];
+    for (let i = 0; i < points.length - 1; i++) segments.push({ x0: Math.min(points[i].x, points[i + 1].x), x1: Math.max(points[i].x, points[i + 1].x), y0: Math.min(points[i].y, points[i + 1].y), y1: Math.max(points[i].y, points[i + 1].y) });
+    for (const node of nodes) {
+      if (node === from || node === to) continue;
+      const b = geo.nodeRect(node);
+      const inner = { x0: b.x0 + 2, x1: b.x1 - 2, y0: b.y0 + 2, y1: b.y1 - 2 };
+      if (segments.some((g) => geo.rectsOverlap({ x0: g.x0 - 0.5, x1: g.x1 + 0.5, y0: g.y0 - 0.5, y1: g.y1 + 0.5 }, inner))) warnings.push(`${where}: the line ${name} is drawn through the box "${node.id}"; move a node or set via on the edge`);
+    }
+    routed.push({ name, segments, points, edge });
+  }
+  for (let i = 0; i < routed.length; i++) {
+    for (let j = i + 1; j < routed.length; j++) {
+      const a = routed[i];
+      const b = routed[j];
+      // Two lines out of one box, or into one box, may share their first run: that reads as a fork.
+      const fork = a.edge.from === b.edge.from || a.edge.to === b.edge.to;
+      const samePair = (a.edge.from === b.edge.from && a.edge.to === b.edge.to) || (a.edge.from === b.edge.to && a.edge.to === b.edge.from);
+      let shared = 0;
+      for (const g of a.segments) for (const h of b.segments) {
+        if (g.y0 === g.y1 && h.y0 === h.y1 && g.y0 === h.y0) shared = Math.max(shared, Math.min(g.x1, h.x1) - Math.max(g.x0, h.x0));
+        if (g.x0 === g.x1 && h.x0 === h.x1 && g.x0 === h.x0) shared = Math.max(shared, Math.min(g.y1, h.y1) - Math.max(g.y0, h.y0));
+      }
+      if (samePair) warnings.push(`${where}: two edges join ${a.edge.from} and ${a.edge.to}; use one edge with both: true`);
+      else if (shared > 14 && !fork) warnings.push(`${where}: the lines ${a.name} and ${b.name} run on top of each other for ${Math.round(shared)}px; set via "v" on one of them or move a node`);
+    }
+  }
+  const labels = geo.placeLabels(routed.map((r) => ({ points: r.points, label: r.edge.label })), nodes);
+  labels.forEach((label, i) => {
+    if (label?.collides) warnings.push(`${where}: no clear spot for the label "${routed[i].edge.label}" on ${routed[i].name}; shorten it, reroute the edge or leave an empty cell`);
+  });
+}
+
+function checkDiagram(props, problems, warnings) {
   const where = `ArchDiagram "${props.title ?? "untitled"}"`;
   if (!props.title) problems.push(`${where}: missing title`);
   const nodes = props.nodes ?? [];
@@ -107,6 +151,7 @@ function checkDiagram(props, problems) {
       if (from.col === to.col && other.col === from.col && between(from.row, to.row, other.row)) problems.push(`${where}: edge ${edge.from} to ${edge.to} runs through "${other.id}"`);
     }
   }
+  if (warnings) checkLayout(props, where, warnings);
   const linked = (a, b) => edges.some((e) => (e.from === a && e.to === b) || (e.from === b && e.to === a));
   for (const step of props.steps ?? []) {
     if (!step.title || !step.text) problems.push(`${where}: a step is missing its title or text`);
@@ -161,7 +206,7 @@ async function checkFile(file) {
   const text = (node) => (node == null || node === false ? "" : typeof node === "string" || typeof node === "number" ? String(node) : Array.isArray(node) ? node.map(text).join("") : node.props ? text(node.props.children) : "");
   const pass = (tag) => (props) => createElement(tag, null, props.children);
   const components = {
-    ArchDiagram: (props) => (seen.ArchDiagram++, checkDiagram(props, problems), null),
+    ArchDiagram: (props) => (seen.ArchDiagram++, checkDiagram(props, problems, warnings), null),
     SequenceDiagram: (props) => (seen.SequenceDiagram++, checkSequence(props, problems), null),
     Quiz: (props) => (seen.Quiz++, checkQuiz(props, problems), null),
     Callout: (props) => {

@@ -1,0 +1,448 @@
+export const reviewed = "2026-12";
+
+The order service now runs in three environments: dev, staging and production. Each has a directory of YAML that started as a copy of the others and has drifted: production has four replicas and a memory fix that staging never got, and last Tuesday a release with a broken configuration went out by `kubectl apply` and took production down for twenty minutes, because nobody knew the rollout could have stopped itself.
+
+By the end of this lesson you will be able to predict exactly how many pods exist at each moment of a rolling update, watch a broken release stall while the old version keeps serving, roll it back, and manage two environments from one base with Kustomize, with Helm as the alternative and a reasoned choice between them. Written against Kubernetes 1.37, Kustomize 5.8 (built into `kubectl` as `kubectl kustomize` and `kubectl apply -k`) and Helm 4.3. The hands-on part needs a free local cluster (`kind` or `minikube`) and the `orders:1.0.0` image of the order service with Actuator, as used in [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
+
+## How a rolling update actually proceeds
+
+A Deployment does not replace pods itself. Each change to its pod template creates a new ReplicaSet, and the Deployment controller scales the new one up and the old one down in steps, within two bounds:
+
+- `maxSurge`: how many pods may exist above the desired count. A percentage is rounded **up**. Default 25%.
+- `maxUnavailable`: how many of the desired pods may be unavailable. A percentage is rounded **down**. Default 25%. Both cannot be 0.
+
+"Available" means Ready for at least `minReadySeconds` (default 0). Readiness is therefore what gates the rollout: the controller only removes an old pod once a new one has passed its readiness probe, so a release that never becomes ready cannot remove the version that works.
+
+Worked arithmetic for the bounds, illustrative only:
+
+| Replicas | Settings | Most pods at once | Fewest available |
+| --- | --- | --- | --- |
+| 4 | defaults (25%, 25%) | 4 + ceil(1.0) = 5 | 4 − floor(1.0) = 3 |
+| 10 | defaults (25%, 25%) | 10 + ceil(2.5) = 13 | 10 − floor(2.5) = 8 |
+| 4 | `maxSurge: 1`, `maxUnavailable: 0` | 5 | 4 |
+| 2 | defaults (25%, 25%) | 2 + ceil(0.5) = 3 | 2 − floor(0.5) = 2 |
+
+With 4 replicas and the defaults, the controller can start one new pod and stop one old pod immediately, so 3 old and 1 new run while the new one starts. As each new pod becomes available, another old pod goes. Two consequences: during the rollout your capacity can drop to 3 of 4 pods, so size for that or use `maxUnavailable: 0`; and at small replica counts the rounding quietly turns the defaults into "surge one, never go below desired", which is slow but safe.
+
+`progressDeadlineSeconds` (default 600) is how long the Deployment may go without progress before it reports the condition `Progressing=False` with reason `ProgressDeadlineExceeded`. Kubernetes takes no action on a stalled rollout other than reporting it. `kubectl rollout status` exits non-zero when that happens, which is what makes it useful in a pipeline.
+
+<ArchDiagram
+  title="A rolling update, succeeding and stalling"
+  nodes={[
+    { id: "deploy", label: "Deployment orders", kind: "service", col: 1, row: 2 },
+    { id: "rsOld", label: "ReplicaSet (1.0.0)", kind: "service", col: 2, row: 1 },
+    { id: "rsNew", label: "ReplicaSet (1.0.1)", kind: "service", col: 2, row: 3 },
+    { id: "podsOld", label: "Pods 1.0.0", kind: "worker", col: 3, row: 1 },
+    { id: "podsNew", label: "Pods 1.0.1", kind: "worker", col: 3, row: 3, note: "readiness probe" },
+    { id: "svc", label: "Service orders", kind: "balancer", col: 4, row: 2 },
+    { id: "client", label: "Clients", kind: "client", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "deploy", to: "rsOld", label: "scale down", via: "v" },
+    { from: "deploy", to: "rsNew", label: "scale up", via: "v" },
+    { from: "rsOld", to: "podsOld", label: "owns" },
+    { from: "rsNew", to: "podsNew", label: "owns" },
+    { from: "podsOld", to: "svc", label: "Ready" },
+    { from: "podsNew", to: "svc", label: "once Ready" },
+    { from: "svc", to: "client", label: "traffic", both: true },
+  ]}
+  steps={[
+    { title: "Rollout succeeds", text: "The new ReplicaSet starts a pod; when it passes readiness it joins the Service, and only then does the controller remove an old pod. Repeat until the old ReplicaSet is at zero.", path: ["deploy", "rsNew", "podsNew", "svc", "podsOld", "rsOld", "deploy"] },
+    { title: "Rollout stalls", text: "The new pods never pass readiness, so they never join the Service and no further old pods are removed. Clients keep hitting 1.0.0 until progressDeadlineSeconds marks the rollout failed and someone runs rollout undo.", path: ["client", "svc", "podsOld", "rsOld", "deploy", "rsNew", "podsNew"] },
+  ]}
+  caption="Readiness is the gate. Without a readiness probe, every new pod counts as available the moment it starts, and a broken release replaces the working one."
+/>
+
+Old ReplicaSets are kept, scaled to zero, as rollout history (`revisionHistoryLimit`, default 10). `kubectl rollout history deployment/orders` lists the revisions, and `kubectl rollout undo deployment/orders` scales the previous ReplicaSet back up with the same rolling rules. Undo restores the pod template only; a database migration that shipped with the release is not undone.
+
+## Two versions at once is the normal case
+
+During every rolling update, old and new pods serve traffic side by side for minutes, and a client may hit 1.0.1 and then 1.0.0 on its next request. So every release must be compatible in both directions with its predecessor: the API it serves, the messages it produces and consumes, and the database schema. A column rename shipped in one release breaks the old pods still running. [Safe deploys](/learn/reliability/safe-deploys) covers the release discipline and [zero-downtime migrations](/learn/reliability/zero-downtime-migrations) the expand-and-contract schema changes that make this hold.
+
+## Blue-green and canary on Kubernetes
+
+Plain objects get you surprisingly far:
+
+- **Canary by replica ratio.** Run a second Deployment, `orders-canary`, with one replica of the new version and the same `app: orders` label the Service selects. With 9 stable pods, about 10% of connections reach the canary. The split is approximate, per connection rather than per request, and tied to replica counts.
+- **Blue-green by selector.** Run `orders-blue` and `orders-green` side by side with a `version` label, and switch the Service's selector from `version: blue` to `version: green` in one apply. Rollback is switching it back, as long as blue is still running. You pay for double capacity during the switch.
+
+Neither checks metrics or rolls back on its own. That is what progressive delivery controllers add. **Argo Rollouts** replaces the Deployment with a `Rollout` resource whose canary strategy is a list of steps (`setWeight: 10`, `pause` for a duration or for manual promotion) with optional analysis against metrics; per its documentation, a failed analysis aborts the rollout and shifts traffic back to stable, and without a traffic router it approximates weights with replica counts. **Flagger**, part of the Flux family, drives canary, A/B and blue-green releases of an ordinary Deployment, shifting traffic through a service mesh, an ingress controller or the Gateway API, and promoting or rolling back based on metrics from Prometheus and other sources.
+
+Exact percentages need a router that splits requests. With the Gateway API (covered in [Networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress)), an HTTPRoute can weight two Services, in `route.yaml`:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: orders
+spec:
+  parentRefs:
+    - name: public-gateway
+  rules:
+    - backendRefs:
+        - name: orders-stable
+          port: 80
+          weight: 90
+        - name: orders-canary
+          port: 80
+          weight: 10
+```
+
+Changing those two numbers by hand is a canary; a controller changing them while watching error rates is progressive delivery.
+
+## One base, many environments with Kustomize
+
+The drift in the opening comes from copying. Kustomize removes the copies: a **base** holds the manifests every environment shares, and each **overlay** lists the base as a resource and applies only its differences. Kustomize is template-free: every file is valid Kubernetes YAML, and the output is the base with transformations applied.
+
+The base, in `base/kustomization.yaml`, next to the Deployment and Service from the hands-on:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/name: orders
+resources:
+  - deployment.yaml
+  - service.yaml
+configMapGenerator:
+  - name: orders-config
+    literals:
+      - SPRING_PROFILES_ACTIVE=default
+```
+
+The production overlay, in `overlays/prod/kustomization.yaml`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: orders-prod
+resources:
+  - ../../base
+patches:
+  - path: replicas.yaml
+configMapGenerator:
+  - name: orders-config
+    behavior: merge
+    literals:
+      - SPRING_PROFILES_ACTIVE=prod
+images:
+  - name: orders
+    newTag: 1.0.1
+```
+
+And its patch, in `overlays/prod/replicas.yaml`. A strategic-merge patch with no `target` is matched by its kind and name:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 4
+```
+
+What each piece does underneath:
+
+- **`labels`** adds `app.kubernetes.io/name: orders` to every object's metadata. The older `commonLabels` field is deprecated because it always rewrote selectors too, and a changed selector on an existing Deployment is rejected by the API server.
+- **`configMapGenerator`** creates a ConfigMap named `orders-config-<hash>`, where the suffix is a hash of the contents, and rewrites every reference to `orders-config` in the Deployment to match. Change one value and the name changes, so the pod template changes, so the Deployment rolls out. Without the suffix, editing a ConfigMap does nothing to running pods until they happen to restart.
+- **`images`** rewrites the tag of every container image named `orders`, without a patch. In CI, `kustomize edit set image` changes this one line per release.
+- **`namespace`** sets the namespace on every object. It does not create the namespace.
+
+Render before you apply: `kubectl kustomize overlays/prod` prints the final YAML, and `kubectl diff -k overlays/prod` compares it with the live cluster.
+
+## Packaging with Helm
+
+Helm takes the other approach: a **chart** is a directory of Go templates plus default **values**, and `helm upgrade --install` renders them with your values and applies the result as a **release**, a named, versioned installation whose history Helm stores in the cluster. The minimum chart for the order service is three files. In `chart/Chart.yaml`:
+
+```yaml
+apiVersion: v2
+name: orders
+description: The order service
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+```
+
+In `chart/values.yaml`, the defaults any environment can override:
+
+```yaml
+replicaCount: 2
+image:
+  repository: orders
+  tag: ""
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 512Mi
+```
+
+In `chart/templates/deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Chart.Name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      containers:
+        - name: orders
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+```
+
+A Service template follows the same pattern. Install or upgrade, wait for readiness, and roll back automatically if it fails:
+
+```bash
+helm upgrade --install orders ./chart --namespace orders-dev --create-namespace --set image.tag=1.0.1 --wait --rollback-on-failure --timeout 5m
+helm history orders --namespace orders-dev
+helm rollback orders --namespace orders-dev
+```
+
+`helm rollback` with no revision returns to the previous one. Helm 4, released in November 2025, changed defaults worth knowing as of 4.3: new installs use server-side apply (upgrades keep the method the release was installed with), `--atomic` is now `--rollback-on-failure` and `--force` is `--force-replace` (the old names still work with a deprecation warning), and bare `--wait` uses a status watcher. Charts with `apiVersion: v2` keep working. Helm 3 received its last security fixes in November 2026.
+
+The caveats come from templating text rather than objects. Indentation is your job (`nindent 12` above must match the nesting exactly). Values are untyped until rendered, so a tag of `1.10` in values.yaml becomes the number 1.1 unless quoted. A chart that exposes every field through values becomes a second, worse Kubernetes API. And a typo produces valid-looking YAML that fails at apply time, so `helm template` and `helm lint` belong in CI.
+
+## Choosing between them
+
+| Consideration | Kustomize | Helm | Both |
+| --- | --- | --- | --- |
+| Source files | Plain Kubernetes YAML | Go templates | Helm chart, Kustomize overlays on its output |
+| Environment differences | Patches and transformers | Values files | Values for the chart, patches for the rest |
+| Installing third-party software | Awkward | The ecosystem's standard | Common |
+| Release history and rollback | None; Git and Deployment history | `helm history`, `helm rollback` | Helm's |
+| Learning curve | Low | Templates, functions, hooks | Highest |
+| Built into `kubectl` | Yes | No, separate CLI | No |
+
+<Callout kind="decision">
+For your own services, start with Kustomize: one base, one small overlay per environment, nothing to learn beyond Kubernetes itself. Use Helm to install software other people package (ingress controllers, operators, metrics stacks), and publish a chart only when other teams must install your service with their own settings. A GitOps controller such as [Argo CD](/learn/cicd/gitops-with-argo-cd) renders either.
+</Callout>
+
+Whichever you choose, render in CI. A pipeline step runs `kubectl kustomize overlays/prod` or `helm template`, validates the output, and posts the diff against the previous render on the pull request. Reviewers then approve the YAML that will actually reach the cluster, not the templates that produce it, and a one-line values change that rewrites forty objects is visible before merge.
+
+## Hands-on
+
+You need Docker, `kind`, `kubectl` and the `orders:1.0.0` image. Nothing here was run on a live cluster while writing: manifests and commands were checked against the Kubernetes 1.37 documentation and API schema, and the Kustomize output was worked out from its documentation rather than rendered.
+
+1. Create a cluster and load the image twice, under two tags, so you have a "new version" to roll out:
+
+```bash
+kind create cluster --name rollout-lab
+docker tag orders:1.0.0 orders:1.0.1
+kind load docker-image orders:1.0.0 orders:1.0.1 --name rollout-lab
+kubectl create namespace orders-dev
+kubectl create namespace orders-prod
+```
+
+2. Create `base/deployment.yaml`. A short `progressDeadlineSeconds` makes a stall visible within two minutes:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 2
+  progressDeadlineSeconds: 120
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          envFrom:
+            - configMapRef:
+                name: orders-config
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+```
+
+3. Create `base/service.yaml`, then `base/kustomization.yaml` from the Kustomize section:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+spec:
+  selector:
+    app: orders
+  ports:
+    - port: 80
+      targetPort: http
+```
+
+4. Create the dev overlay in `overlays/dev/kustomization.yaml`, then the prod overlay and its `replicas.yaml` patch from the Kustomize section:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: orders-dev
+resources:
+  - ../../base
+```
+
+5. Render both and compare. Dev keeps 2 replicas, image `orders:1.0.0` and profile `default`; prod has 4 replicas, `orders:1.0.1`, profile `prod`, and a different ConfigMap hash suffix:
+
+```bash
+kubectl kustomize overlays/dev
+kubectl kustomize overlays/prod
+```
+
+6. Apply dev and watch it come up. The final line is the documented shape:
+
+```bash
+kubectl apply -k overlays/dev
+kubectl -n orders-dev rollout status deployment/orders
+```
+
+```text
+deployment "orders" successfully rolled out
+```
+
+7. Roll out the new version in dev: change dev to 1.0.1 by adding an `images` entry to `overlays/dev/kustomization.yaml` (as in prod), apply again and watch the old and new ReplicaSets trade pods in a second terminal with `kubectl -n orders-dev get rs --watch`:
+
+```bash
+kubectl apply -k overlays/dev
+kubectl -n orders-dev rollout status deployment/orders
+kubectl -n orders-dev rollout history deployment/orders
+```
+
+8. Deploy a broken release: a configuration change that makes the service listen on the wrong port, so readiness never passes:
+
+```bash
+kubectl -n orders-dev set env deployment/orders SERVER_PORT=9090
+kubectl -n orders-dev rollout status deployment/orders
+```
+
+You see `Waiting for rollout to finish: 1 out of 2 new replicas have been updated...`, and after two minutes `error: deployment "orders" exceeded its progress deadline`. Meanwhile `kubectl -n orders-dev get pods` shows two Ready 1.0.1 pods still serving and one new pod at `0/1`.
+
+9. Undo it, then apply prod:
+
+```bash
+kubectl -n orders-dev rollout undo deployment/orders
+kubectl -n orders-dev rollout status deployment/orders
+kubectl apply -k overlays/prod
+kubectl -n orders-prod get deployment orders -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}{"\n"}'
+```
+
+The last command prints `4 orders:1.0.1`. Remove everything with `kind delete cluster --name rollout-lab`.
+
+## Common mistakes
+
+**No readiness probe.** Symptom: a broken release "successfully rolled out" in seconds and every request fails, because unprobed pods count as available as soon as they start. Fix: a readiness probe on every Deployment.
+
+**Changing the selector.** Symptom: `kubectl apply` fails with `field is immutable` on `spec.selector`, often after adding a label with `commonLabels`. Fix: keep selectors minimal and stable; use Kustomize `labels` without `includeSelectors`.
+
+**Editing a ConfigMap and expecting a rollout.** Symptom: the new value never reaches running pods. Fix: generate ConfigMaps with a hash suffix, or change the pod template.
+
+**Ignoring `rollout status` in the pipeline.** Symptom: CI goes green while production sits at `ProgressDeadlineExceeded`. Fix: run `kubectl rollout status` (or `helm upgrade --wait`) as a pipeline step and fail on its exit code.
+
+**Unquoted versions in Helm values.** Symptom: `image: orders:1.1` is pulled when values said `1.10`, and the pod shows `ErrImagePull`. Fix: quote tags in values files.
+
+**Undo with an incompatible migration.** Symptom: after `rollout undo`, the old pods fail with SQL errors on a dropped column. Fix: expand-and-contract migrations so the previous release always runs against the current schema.
+
+## Checklist
+
+- [ ] Every Deployment has a readiness probe, and `maxSurge` and `maxUnavailable` are set deliberately for its replica count.
+- [ ] Capacity during a rollout (the "fewest available" count) still meets peak load.
+- [ ] `progressDeadlineSeconds` is set, and the pipeline fails when `rollout status` does.
+- [ ] Each release is compatible with the previous one for APIs, messages and schema.
+- [ ] Environments share one base; overlays or values hold only real differences.
+- [ ] ConfigMaps and Secrets that pods read are hash-suffixed or otherwise trigger a rollout.
+- [ ] CI renders the manifests for every environment and shows the diff on the pull request.
+- [ ] Rollback has been rehearsed, with `rollout undo` or `helm rollback`, on a non-production environment.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A Deployment has 10 replicas and the default rolling update settings. What is the largest number of pods that can exist during the rollout, and the smallest number that must be available?",
+      options: ["12 and 8", "13 and 8", "13 and 7", "12 and 7"],
+      answer: 1,
+      why: "maxSurge 25% of 10 is 2.5, rounded up to 3, so 13 pods at most. maxUnavailable 25% is rounded down to 2, so at least 8 available. Rounding both the same way is the usual slip.",
+    },
+    {
+      q: "A new release passes its startup but its readiness probe always returns 503. The Deployment has 4 replicas and default settings. What do clients see?",
+      options: [
+        "Errors from about a quarter of requests until someone notices",
+        "Total outage, because the old pods are replaced",
+        "Normal service from 3 old pods while the rollout stalls, until it is reported as failed after progressDeadlineSeconds",
+        "Normal service, and Kubernetes rolls back automatically after the deadline",
+      ],
+      answer: 2,
+      why: "Unready pods never join the Service, so they take no traffic, and the controller cannot remove more old pods. One old pod went at the start (maxUnavailable 1), leaving 3. Kubernetes only reports the stall; it does not roll back.",
+    },
+    {
+      q: "You change one literal in a Kustomize configMapGenerator and run kubectl apply -k. What happens to the running pods?",
+      options: [
+        "Nothing until they restart",
+        "The kubelet reloads the environment variables in place",
+        "The ConfigMap is updated, and Spring picks up the change on its next refresh",
+        "A ConfigMap with a new hash-suffixed name is created, the Deployment's reference changes with it, and a rolling update replaces the pods",
+      ],
+      answer: 3,
+      why: "The hash suffix makes the content part of the name, so the pod template changes and the Deployment rolls out. Environment variables from a ConfigMap are never updated in a running container.",
+    },
+    {
+      q: "A team asks whether to package their internal order service as a Helm chart or Kustomize base. It runs in three environments that differ in replicas, image tag and one profile setting. What do you recommend?",
+      options: [
+        "Kustomize: one base and three small overlays, all plain YAML",
+        "Helm, because Kustomize cannot set image tags",
+        "Three copies of the YAML, because both tools add risk",
+        "Helm with every field exposed through values",
+      ],
+      answer: 0,
+      why: "The differences are small and owned by one team, which is Kustomize's sweet spot. Kustomize's images transformer sets tags directly, and exposing every field through Helm values re-creates the Kubernetes API in templates.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/), Kubernetes documentation. Rolling update parameters, rollout status, history, undo and progress deadlines.
+- [Declarative Management of Kubernetes Objects Using Kustomize](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/), Kubernetes documentation. Generators, cross-cutting fields, patches, bases and overlays.
+- [Kustomize reference: patches](https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/patches/), kubectl documentation. Patch targets and strategic-merge versus JSON patches.
+- [Helm overview](https://helm.sh/docs/overview/), Helm documentation. What changed in Helm 4, including server-side apply and renamed flags.
+- [Argo Rollouts: canary](https://argo-rollouts.readthedocs.io/en/stable/features/canary/), Argo Rollouts documentation. Steps, weights, analysis and traffic routing.

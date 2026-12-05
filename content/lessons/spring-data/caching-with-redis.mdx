@@ -1,0 +1,603 @@
+export const reviewed = "2026-12";
+
+The mobile app polls `GET /orders/{id}` every few seconds while a customer watches an order, and that endpoint is now most of the order service's database traffic. Each call opens a transaction, borrows a pooled connection and joins `orders` to `line_items` for a row that changes a handful of times in its life. The ask: serve repeat reads from Redis, never show a deleted order, and keep the endpoint up when Redis is not.
+
+By the end you will have order lookups cached in Redis as readable JSON with a ten-minute TTL, eviction on delete, cache metrics in Actuator, and an endpoint that keeps answering from Postgres when you stop the Redis container. Written against Spring Boot 4.2 (Spring Framework 7.1, Spring Data Redis 4.2 with the Lettuce 7.8 driver, Jackson 3.1), Redis 8.12, PostgreSQL 19.0 and Java 25.
+
+The lesson starts from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), with the minimal JPA setup shown in the hands-on; [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories) explains that setup. The theory of cache-aside, invalidation races and stampedes is in [caching strategies](/learn/scaling/caching-strategies); this lesson is the Spring side of it.
+
+## The cache abstraction is a proxy around your method
+
+Spring's cache abstraction is cache-aside implemented as an aspect. `@EnableCaching` registers an interceptor, and every bean with a caching annotation is wrapped in a proxy. The annotations say what the proxy does around the call:
+
+| Annotation | What the proxy does | Use it for |
+| --- | --- | --- |
+| `@Cacheable` | Looks up the key; on a hit returns the cached value without calling the method; on a miss calls it and stores the result | Reads |
+| `@CacheEvict` | Calls the method, then deletes the key (or the whole cache with `allEntries = true`) | Writes and deletes |
+| `@CachePut` | Always calls the method, then stores the result under the key | Rarely: two concurrent writers can store values in the opposite order to their commits |
+| `@Caching` | Groups several of the above on one method | A write that touches two caches |
+
+Keys come from the arguments. With no `key`, a single argument is the key and several are combined into a `SimpleKey`. A `key` attribute is a SpEL expression over the parameters: `key = "#id"`, or `key = "#customerId + ':' + #status"`. Parameter names work because Spring Boot compiles with `-parameters`; without it, write `#p0`. In Redis the stored key is the cache name, two colons and the key: `orders::42`.
+
+The cached service, in `OrderService.java`. It replaces the REST lesson's service; the cached method returns the response record, not the entity:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+@Transactional(readOnly = true)
+public class OrderService {
+
+    private final OrderRepository orders;
+
+    public OrderService(OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    @Cacheable(cacheNames = "orders", key = "#id")
+    public OrderResponse get(long id) {
+        return orders.findById(id)
+                .map(OrderResponse::from)
+                .orElseThrow(() -> new OrderNotFoundException(id));
+    }
+
+    @Transactional
+    @CacheEvict(cacheNames = "orders", key = "#id")
+    public boolean delete(long id) {
+        if (!orders.existsById(id)) return false;
+        orders.deleteById(id);
+        return true;
+    }
+```
+
+The rest of the same class:
+
+```java
+    @Transactional
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        return orders.save(new Order(customerId, lineItems));
+    }
+
+    public List<Order> list(int page, int size) {
+        return orders.findAll(PageRequest.of(page, size)).getContent();
+    }
+
+    public long count() {
+        return orders.count();
+    }
+}
+```
+
+A missing order throws instead of returning `null`, so nothing is cached for it and the client still gets a 404. In `OrderNotFoundException.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ResponseStatus;
+
+@ResponseStatus(HttpStatus.NOT_FOUND)
+public class OrderNotFoundException extends RuntimeException {
+
+    public OrderNotFoundException(long id) {
+        super("Order " + id + " not found");
+    }
+}
+```
+
+In `OrderController.java`, replace the `get` method with:
+
+```java
+    @GetMapping("/{id}")
+    public OrderResponse get(@PathVariable long id) {
+        return orders.get(id);
+    }
+```
+
+Because the cache is a proxy, only calls that arrive through the proxy are cached. If another method of `OrderService` calls `this.get(id)`, the call never leaves the object, the interceptor never sees it, and every one reaches the database. The same rule makes `@Transactional` silently disappear on self-calls, covered in [transactions in Spring](/learn/spring-data/transactions-in-spring). Call the cached method from another bean.
+
+Cache the DTO, not the entity. An entity carries lazy associations that fail or fire queries after deserialisation, Hibernate's internal collection types, and every column including the ones you would never publish. `OrderResponse` is exactly what the endpoint returns, so a hit is a byte copy away from the response.
+
+<ArchDiagram
+  title="Hit, miss and evict through the cache proxy"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "proxy", label: "Cache proxy", kind: "gateway", col: 2, row: 2, note: "CacheInterceptor" },
+    { id: "redis", label: "Redis", kind: "cache", col: 2, row: 1, note: "orders::42, TTL 600 s" },
+    { id: "svc", label: "OrderService", kind: "service", col: 3, row: 2, note: "transaction" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 2 },
+  ]}
+  edges={[
+    { from: "client", to: "proxy", label: "GET", both: true },
+    { from: "proxy", to: "redis", label: "GET, SET, DEL", both: true },
+    { from: "proxy", to: "svc", label: "call", both: true },
+    { from: "svc", to: "db", label: "SQL", both: true },
+  ]}
+  steps={[
+    { title: "Hit", text: "The proxy finds orders::42 in Redis and returns it. OrderService never runs, so no transaction opens and no database connection is borrowed.", path: ["client", "proxy", "redis", "proxy", "client"] },
+    { title: "Miss", text: "Redis has no entry. The proxy calls the method, which reads Postgres inside a transaction, then stores the returned record with SET and a 600-second expiry.", path: ["client", "proxy", "redis", "proxy", "svc", "db", "svc", "proxy", "redis", "proxy", "client"] },
+    { title: "Delete and evict", text: "The delete commits in Postgres first. Only when the method has returned does the proxy send DEL, so a reader cannot reload the old row into the cache before the commit.", path: ["client", "proxy", "svc", "db", "svc", "proxy", "redis", "proxy", "client"] },
+  ]}
+  caption="Everything the cache does happens in the proxy. Calls that bypass it bypass the cache."
+/>
+
+## Choosing a provider: Caffeine in the process or Redis on the network
+
+Spring Boot picks the cache provider from the classpath. `spring-boot-starter-data-redis` alongside `spring-boot-starter-cache` gives you a `RedisCacheManager`; Caffeine 3.3 on the classpath instead gives a `CaffeineCacheManager`.
+
+| Concern | Caffeine (in-process) | Redis (shared) |
+| --- | --- | --- |
+| Lookup cost | A hash map read, no serialisation | A network round trip plus JSON decoding |
+| Shared by instances | No: each instance has its own copy | Yes |
+| Invalidation | Only the instance that handled the write evicts | One `DEL` reaches every instance |
+| Survives a deploy | No, every new instance starts cold | Yes |
+| Size limit | Your heap; eviction by size is built in | Redis memory and its eviction policy |
+| When it fails | It cannot, short of the JVM | A dependency that can be slow or down |
+| Fits | Small, slow-changing reference data | Per-entity data read by a fleet |
+
+With three instances and Caffeine, a delete evicts on one instance and the other two keep serving the order until their TTL fires. That is why per-entity data that changes goes to Redis, and why Redis brings the failure handling at the end of this lesson.
+
+## Configuring Redis as the cache manager
+
+With no configuration at all, `RedisCacheManager` stores values with JDK serialisation and no expiry. Run the service that way and the first `GET` fails with `IllegalStateException: Cannot serialize value of type com.example.orders.OrderResponse without a serializer`, because the record is not `Serializable`. Mark it `Serializable` and it works, which is worse: `redis-cli get orders::42` returns `"\xac\xed\x00\x05sr\x00 com.example.orders.OrderResponse..."` and `ttl` returns `-1`, meaning forever. JDK serialisation ties the bytes to the exact class, so renaming a field breaks every cached entry at the next deploy; no other language or tool can read them; and deserialising untrusted bytes with Java serialisation is a known remote-code-execution vector.
+
+Configure it explicitly, in `CacheConfig.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Duration;
+
+import org.springframework.boot.cache.autoconfigure.RedisCacheManagerBuilderCustomizer;
+import org.springframework.cache.annotation.EnableCaching;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.data.redis.cache.RedisCacheConfiguration;
+import org.springframework.data.redis.cache.RedisCacheWriter;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.serializer.JacksonJsonRedisSerializer;
+import org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair;
+
+@Configuration
+@EnableCaching(order = Ordered.LOWEST_PRECEDENCE - 1)
+class CacheConfig {
+
+    @Bean
+    RedisCacheConfiguration cacheDefaults() {
+        return RedisCacheConfiguration.defaultCacheConfig()
+                .entryTtl(Duration.ofMinutes(5))
+                .disableCachingNullValues();
+    }
+
+    @Bean
+    RedisCacheManagerBuilderCustomizer orderCaches(RedisCacheConfiguration defaults,
+                                                   RedisConnectionFactory redis) {
+        return builder -> builder
+                .cacheWriter(RedisCacheWriter.create(redis, writer -> writer
+                        .immediateWrites()
+                        .collectStatistics()))
+                .withCacheConfiguration("orders", defaults
+                        .entryTtl(Duration.ofMinutes(10))
+                        .serializeValuesWith(SerializationPair.fromSerializer(
+                                new JacksonJsonRedisSerializer<>(OrderResponse.class))))
+                .disableCreateOnMissingCache();
+    }
+}
+```
+
+What each line does underneath:
+
+- **A `RedisCacheConfiguration` bean** becomes Boot's default for every cache, replacing the `spring.cache.redis.*` properties. Here: a five-minute TTL and no `null` values.
+- **`withCacheConfiguration("orders", ...)`** overrides per cache: ten minutes, and a JSON serializer typed to `OrderResponse`. `JacksonJsonRedisSerializer` and `GenericJacksonJsonRedisSerializer` are the Jackson 3 classes in Spring Data Redis 4; the `Jackson2...` versions are deprecated. The typed one writes plain JSON with no class names in it, so a cache holds one type and there is no polymorphic deserialisation to secure.
+- **`disableCreateOnMissingCache()`** makes a typo such as `@Cacheable("order")` fail instead of silently creating a cache with the JDK serializer and no TTL.
+- **`immediateWrites()`**: since Spring Data Redis 4.0 the cache writer may perform puts and evictions asynchronously, and does with Lettuce. The `DEL` then leaves after your method returns and its failures never reach your error handler. Immediate writes make the evict finish before the response is sent.
+- **`collectStatistics()`** feeds the hit and miss counters Actuator exposes. Replacing the writer replaces the one `spring.cache.redis.enable-statistics` would have configured, so it is set here.
+- **`order = LOWEST_PRECEDENCE - 1`** makes the cache interceptor wrap the transaction interceptor, which defaults to `LOWEST_PRECEDENCE`. A hit then never opens a transaction, and `@CacheEvict` runs after the commit. Left at equal order, the nesting is not something you chose.
+
+Evicting after the commit closes one race and leaves another. If the evict ran before the commit, a reader could miss, load the still-committed old row and cache it until the TTL. After the commit, a reader that loaded the old row just before the commit can still store it just after the `DEL`: the stale-set race described in [caching strategies](/learn/scaling/caching-strategies). The TTL is what bounds it, which is why every cache here has one.
+
+<Callout kind="decision">
+Cache what is read far more often than written, costs real work to produce, and may be a few minutes stale without anyone being harmed. Order details fit. Inventory counts, balances and anything checked before taking money do not: read them from the database.
+</Callout>
+
+## Stampedes and what sync = true really buys
+
+`@Cacheable(sync = true)` asks the provider to let one caller compute a missing value while the others wait. Whether that happens is the provider's business. Caffeine does it per key. `RedisCache` does it only with a locking cache writer: measured here with 20 concurrent requests for one uncached order, the default writer ran the query 20 times with `sync = true`; with `writer.enableLocking()` it ran once. The Spring Data Redis reference is explicit that the lock is per cache, not per entry, so every miss in the `orders` cache across the fleet then waits on one lock key in Redis.
+
+<Callout kind="rule">
+For a primary-key lookup that takes a millisecond, accept the duplicate loads and leave `sync` off. Reach for a locking writer, or a per-key lock of your own, only for an entry that is expensive to build and hot enough that a burst of identical loads hurts the database.
+</Callout>
+
+`sync = true` also refuses an `unless` attribute and works with only one cache per method; Spring rejects other combinations at startup.
+
+## When Redis is down
+
+Stopping the Redis container under the configuration so far shows the failure mode every team meets once. Lettuce, Boot's default client, notices the lost connection, starts reconnecting, and by default queues commands until they time out. Its default command timeout is 60 seconds. Every `GET /orders/{id}` hangs for a minute and then fails with a 500 and `QueryTimeoutException: Redis command timed out`, while request threads pile up behind it.
+
+Two settings and one class turn that into a degraded but working endpoint. First, a timeout measured in milliseconds, in `application.properties`:
+
+```properties
+spring.data.redis.timeout=500ms
+spring.data.redis.connect-timeout=500ms
+```
+
+Now each request fails in half a second, still with a 500. Next, tell Spring what a cache failure means. A `CacheErrorHandler` receives every exception from a cache get, put, evict or clear; if it does not rethrow, the interceptor treats a failed get as a miss and calls your method. In `DegradingCacheErrorHandler.java`:
+
+```java
+package com.example.orders;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.cache.Cache;
+import org.springframework.cache.interceptor.CacheErrorHandler;
+
+class DegradingCacheErrorHandler implements CacheErrorHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(DegradingCacheErrorHandler.class);
+
+    @Override
+    public void handleCacheGetError(RuntimeException e, Cache cache, Object key) {
+        log.warn("Cache get failed for {}::{}, reading from the database: {}",
+                cache.getName(), key, e.getMessage());
+    }
+
+    @Override
+    public void handleCachePutError(RuntimeException e, Cache cache, Object key, Object value) {
+        log.warn("Cache put failed for {}::{}: {}", cache.getName(), key, e.getMessage());
+    }
+
+    @Override
+    public void handleCacheEvictError(RuntimeException e, Cache cache, Object key) {
+        log.error("Cache evict failed for {}::{}, stale until the TTL expires: {}",
+                cache.getName(), key, e.getMessage());
+    }
+
+    @Override
+    public void handleCacheClearError(RuntimeException e, Cache cache) {
+        log.error("Cache clear failed for {}: {}", cache.getName(), e.getMessage());
+    }
+}
+```
+
+Register it, and make Lettuce reject commands at once while it is disconnected instead of queueing them. In `CacheResilienceConfig.java`:
+
+```java
+package com.example.orders;
+
+import io.lettuce.core.ClientOptions.DisconnectedBehavior;
+
+import org.springframework.boot.data.redis.autoconfigure.LettuceClientOptionsBuilderCustomizer;
+import org.springframework.cache.annotation.CachingConfigurer;
+import org.springframework.cache.interceptor.CacheErrorHandler;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+class CacheResilienceConfig implements CachingConfigurer {
+
+    @Override
+    public CacheErrorHandler errorHandler() {
+        return new DegradingCacheErrorHandler();
+    }
+
+    @Bean
+    LettuceClientOptionsBuilderCustomizer failFastWhenDisconnected() {
+        return options -> options.disconnectedBehavior(DisconnectedBehavior.REJECT_COMMANDS);
+    }
+}
+```
+
+With both, the endpoint answered 200 in 25 to 45 ms with Redis stopped, logging a get and a put failure per request. The evict failure is the dangerous one: the database changed and the cache did not, so that entry is stale until its TTL. The error level is deliberate.
+
+<Callout kind="failure">
+A degraded cache moves its whole read load onto the database at once. At a 0.95 hit ratio, Postgres suddenly receives 20 times its usual reads. Degrading gracefully only works if the database and the [connection pool](/learn/spring-data/connection-pools-and-performance) can take that load, so test it before an outage does.
+</Callout>
+
+Boot's Redis health indicator also turns `/actuator/health` to `DOWN` with status 503 while Redis is unreachable. If a load balancer probes that URL, it takes every instance out of service over a dependency you just made optional. Probe `/actuator/health/readiness`, which stayed 200 here, or set `management.health.redis.enabled=false`.
+
+## Watching the cache in Actuator
+
+With statistics enabled, Boot binds every cache known at startup to Micrometer. Declare the names with `spring.cache.cache-names=orders` so the binding happens before the first request. The meters are `cache.gets` tagged `result=hit` or `result=miss`, plus `cache.puts` and `cache.evictions`, each tagged with the cache name. Hit ratio is hits divided by all gets; alert when it drops, because a falling hit ratio is a rising database load. `/actuator/caches` lists the cache managers and caches, and `DELETE /actuator/caches/orders` clears one, which is handy and dangerous in equal measure. [Actuator and observability](/learn/spring-production/actuator-and-observability) covers exporting these meters.
+
+## Hands-on
+
+You need JDK 25, Docker and the order service from the [REST controllers lesson](/learn/spring-core/rest-controllers). Allow 30 minutes.
+
+1. Start Postgres and Redis, and give them a few seconds to initialise:
+
+```bash
+docker run -d --name orders-db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders -p 5432:5432 postgres:19
+docker run -d --name orders-redis -p 6379:6379 redis:8
+```
+
+2. Starting point. Add these inside `<dependencies>` in `pom.xml`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-jpa</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-cache</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-redis</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.postgresql</groupId>
+    <artifactId>postgresql</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
+
+Replace `src/main/resources/application.properties` with this. `schema.sql` creates the tables and Hibernate checks the mapping against them; [database migrations](/learn/spring-data/database-migrations) replaces it with Flyway:
+
+```properties
+spring.application.name=orders
+spring.datasource.url=jdbc:postgresql://localhost:5432/orders
+spring.datasource.username=orders
+spring.datasource.password=orders
+spring.sql.init.mode=always
+spring.jpa.hibernate.ddl-auto=validate
+spring.jpa.open-in-view=false
+spring.data.redis.host=localhost
+spring.data.redis.port=6379
+spring.cache.cache-names=orders
+management.endpoints.web.exposure.include=health,metrics,caches
+```
+
+Create `src/main/resources/schema.sql`:
+
+```sql
+create sequence if not exists orders_seq increment by 50;
+
+create table if not exists orders (
+    id          bigint primary key,
+    customer_id varchar(64)   not null,
+    status      varchar(16)   not null,
+    total       numeric(12,2) not null,
+    created_at  timestamptz   not null
+);
+
+create table if not exists line_items (
+    order_id   bigint        not null references orders (id),
+    sku        varchar(64)   not null,
+    quantity   int           not null,
+    unit_price numeric(12,2) not null
+);
+
+create index if not exists line_items_order_id on line_items (order_id);
+```
+
+3. Replace the `Order` record with an entity in `Order.java`. The accessors keep the record's names, so `OrderResponse` and `CreateOrderRequest` compile unchanged. Line items load eagerly only so the existing controller works with open-in-view off; [relationships and fetching](/learn/spring-data/relationships-and-fetching) shows better fetch plans:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+import jakarta.persistence.*;
+
+@Entity
+@Table(name = "orders")
+public class Order {
+
+    public enum Status { NEW, PAID, SHIPPED, CANCELLED }
+
+    @Embeddable
+    public record LineItem(String sku, int quantity, BigDecimal unitPrice) {}
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "orders_seq")
+    @SequenceGenerator(name = "orders_seq", allocationSize = 50)
+    private Long id;
+    private String customerId;
+    @Enumerated(EnumType.STRING)
+    private Status status;
+    private BigDecimal total;
+    private Instant createdAt;
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "line_items", joinColumns = @JoinColumn(name = "order_id"))
+    private List<LineItem> lineItems = new ArrayList<>();
+```
+
+The rest of the same class:
+
+```java
+    protected Order() {}
+
+    public Order(String customerId, List<LineItem> lineItems) {
+        this.customerId = customerId;
+        this.status = Status.NEW;
+        this.createdAt = Instant.now();
+        this.lineItems.addAll(lineItems);
+        this.total = lineItems.stream()
+                .map(li -> li.unitPrice().multiply(BigDecimal.valueOf(li.quantity())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    public Long id() { return id; }
+    public String customerId() { return customerId; }
+    public Status status() { return status; }
+    public BigDecimal total() { return total; }
+    public Instant createdAt() { return createdAt; }
+    public List<LineItem> lineItems() { return lineItems; }
+}
+```
+
+Delete `InMemoryOrderRepository.java` and replace `OrderRepository.java` with a Spring Data repository:
+
+```java
+package com.example.orders;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface OrderRepository extends JpaRepository<Order, Long> {
+}
+```
+
+4. Add the files from the sections: `OrderService.java` (two blocks), `OrderNotFoundException.java`, the new `get` in `OrderController.java`, and `CacheConfig.java`. Leave the Redis-down section's files for step 8. Start the service with `./mvnw spring-boot:run`.
+
+5. Load 1,000 orders, then read one twice and look inside Redis:
+
+```bash
+docker exec orders-db psql -U orders -d orders -c "insert into orders select g, 'c-' || (g % 10), 'NEW', 10.00, now() from generate_series(1, 1000) g; select setval('orders_seq', 1001);"
+curl localhost:8080/orders/42
+curl localhost:8080/orders/42
+docker exec orders-redis redis-cli keys '*'
+docker exec orders-redis redis-cli get orders::42
+docker exec orders-redis redis-cli ttl orders::42
+```
+
+PLACEHOLDER_5
+
+6. Measure misses against hits. This writes a `curl` config that requests orders 1 to 1,000 over one kept-alive connection, then runs it twice (the first pass misses, the second hits):
+
+```bash
+docker exec orders-redis redis-cli flushall
+for id in $(seq 1 1000); do printf 'url = "localhost:8080/orders/%s"\noutput = "/dev/null"\n' $id; done > urls.txt
+curl -s -K urls.txt -w '%{time_total}\n' | sort -n | awk '{t[NR]=$1} END {print "median", t[int(NR/2)]*1000, "ms"}'
+curl -s -K urls.txt -w '%{time_total}\n' | sort -n | awk '{t[NR]=$1} END {print "median", t[int(NR/2)]*1000, "ms"}'
+curl 'localhost:8080/actuator/metrics/cache.gets?tag=result:hit'
+```
+
+PLACEHOLDER_6
+
+7. Delete order 42 and read it again. The evict removed the key, so the read goes to Postgres and returns 404 instead of the cached copy:
+
+```bash
+curl -i -X DELETE localhost:8080/orders/42
+docker exec orders-redis redis-cli exists orders::42
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/orders/42
+```
+
+PLACEHOLDER_7
+
+8. Stop Redis and read a cached order:
+
+```bash
+docker stop orders-redis
+curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' localhost:8080/orders/7
+```
+
+PLACEHOLDER_8
+
+Now add the two timeout properties, `DegradingCacheErrorHandler.java` and `CacheResilienceConfig.java` from the Redis-down section, restart the service (Redis still stopped) and repeat the `curl`:
+
+PLACEHOLDER_9
+
+Start Redis again with `docker start orders-redis`; the next read misses, refills the key and the warnings stop. When you are done, remove both containers with `docker rm -f orders-db orders-redis`.
+
+## Common mistakes
+
+**Calling the cached method from the same class.** Symptom: hit ratio stays at zero for one code path, and the SQL log shows a query on every call although `@Cacheable` is right there. Fix: call it through another bean.
+
+**Leaving the default serializer.** Symptom: `IllegalStateException: Cannot serialize value of type ... without a serializer`, or, after adding `Serializable`, `SerializationException` on every hit after a deploy that changed the class. Fix: a JSON serializer per cache and a TTL on every cache.
+
+**Caching entities.** Symptom: `LazyInitializationException` when a cached order's line items are read, or JSON that contains Hibernate's `PersistentBag`. Fix: cache the response record.
+
+**No Redis timeout.** Symptom: during a Redis failover every endpoint that touches the cache takes 60 seconds and fails with `QueryTimeoutException: Redis command timed out`; Tomcat's threads run out. Fix: `spring.data.redis.timeout` in milliseconds, a `CacheErrorHandler`, and `REJECT_COMMANDS`.
+
+**Health check tied to Redis.** Symptom: Redis restarts and the load balancer marks every instance unhealthy at once, because `/actuator/health` returns 503. Fix: probe the readiness group, or exclude the Redis indicator.
+
+**Expecting `sync = true` to stop a stampede on Redis.** Symptom: a hot key expires and the SQL log shows the same query once per waiting request. Fix: a locking cache writer if a cache-wide lock is acceptable, or protect that one key yourself.
+
+## Checklist
+
+- [ ] Every cache has a TTL chosen from how stale its data may be.
+- [ ] Every cache uses a JSON serializer; nothing falls back to JDK serialisation.
+- [ ] Cached values are DTO records, never entities.
+- [ ] Every write path that changes cached data evicts, after the commit.
+- [ ] `spring.data.redis.timeout` is set in milliseconds and tested by stopping Redis.
+- [ ] A `CacheErrorHandler` degrades to the database, and evict failures are logged at error level.
+- [ ] The database has been load tested at the read rate it sees with the cache empty.
+- [ ] Hit ratio per cache is on a dashboard, with an alert when it drops.
+- [ ] Load balancer probes do not depend on Redis.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "OrderService has a public method summary(id) that calls this.get(id), and get is @Cacheable. The controller calls summary. What does the SQL log show for ten calls with the same id?",
+      options: [
+        "One query, then nine cache hits",
+        "Ten queries, because the self-call bypasses the cache proxy",
+        "Ten queries, because the cache key includes the calling method",
+        "An exception at startup, because caching cannot be nested",
+      ],
+      answer: 1,
+      why: "The interceptor lives in the proxy. this.get(id) is a plain Java call inside the target object, so caching never runs. Calling get from another bean, or caching summary itself, fixes it.",
+    },
+    {
+      q: "With no timeout configured, the Redis primary fails and takes 40 seconds to fail over. What do clients of GET /orders/{id} see?",
+      options: [
+        "Normal responses, because Spring falls back to the database automatically",
+        "Fast 500 errors for 40 seconds",
+        "Requests that hang until Redis returns or Lettuce's 60-second command timeout fires, while request threads pile up",
+        "404 for every order",
+      ],
+      answer: 2,
+      why: "Lettuce queues commands while reconnecting, and its default command timeout is 60 seconds. Without a CacheErrorHandler nothing falls back. A short timeout, REJECT_COMMANDS and an error handler turn this into database reads.",
+    },
+    {
+      q: "A teammate replaces @CacheEvict on update with @CachePut that stores the new OrderResponse. Two updates to the same order run concurrently. What can go wrong?",
+      options: [
+        "Nothing, CachePut is atomic",
+        "The second update fails with a lock error",
+        "Redis rejects the second SET",
+        "The cache can end up holding the older value if the puts arrive in the opposite order to the commits",
+      ],
+      answer: 3,
+      why: "Each writer stores its own result after its commit, and nothing orders the two SETs. Deletes commute: whichever DEL lands last, the next read reloads the committed row.",
+    },
+    {
+      q: "You add @Cacheable(sync = true) to a hot lookup backed by RedisCacheManager with the default cache writer. A hot key expires under 300 requests a second. How many database loads start?",
+      options: [
+        "Roughly as many as requests arrive during the load, because the default Redis writer does not lock",
+        "Exactly one across the fleet",
+        "Exactly one per instance",
+        "None, because sync serves the stale value",
+      ],
+      answer: 0,
+      why: "sync delegates to the provider, and RedisCache only coalesces with a locking writer, whose lock covers the whole cache. Measured in this lesson: 20 concurrent misses, 20 queries.",
+    },
+    {
+      q: "Redis is stopped. The error handler is in place and GET /orders/7 returns 200. A DELETE /orders/7 then succeeds. Redis comes back with its data intact. What does GET /orders/7 return?",
+      options: [
+        "404, because the delete evicted the key",
+        "The deleted order, from the cache, until its TTL expires",
+        "500, because the cache entry is corrupt",
+        "404, because Redis drops keys while it is down",
+      ],
+      answer: 1,
+      why: "The evict failed and the handler logged it. Redis restarted with the old entry, so hits return the deleted order until the 10-minute TTL fires. That is why evict failures are logged as errors and every cache has a TTL.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Cache abstraction](https://docs.spring.io/spring-framework/reference/integration/cache.html), Spring Framework reference. The annotations, key generation, SpEL, `sync` and the proxy mode.
+- [Caching](https://docs.spring.io/spring-boot/reference/io/caching.html), Spring Boot reference. Provider detection, the Redis and Caffeine settings, and `RedisCacheManagerBuilderCustomizer`.
+- [Redis Cache](https://docs.spring.io/spring-data/redis/reference/redis/redis-cache.html), Spring Data Redis reference. Cache writers, locking, TTL functions and key prefixes.
+- [Cache metrics](https://docs.spring.io/spring-boot/reference/actuator/metrics.html#actuator.metrics.supported.cache), Spring Boot reference. Which caches are instrumented and the meters they publish.
+- [Lettuce reference guide](https://redis.github.io/lettuce/), Lettuce documentation. Timeouts, reconnection and the disconnected-behaviour options.

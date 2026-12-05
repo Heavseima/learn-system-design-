@@ -1,0 +1,272 @@
+## The brief
+
+The mobile team has been building against a mock of the order API for a month. You are handed the real thing to build, from an empty folder, by the end of the sprint. The ticket:
+
+> **Ship v1 of the order service.**
+>
+> - `POST /orders` creates an order from a customer id and one to 50 line items (`sku` like `BOOK-1`, `quantity` 1 to 1,000, `unitPrice` above zero). It answers 201 with a `Location` header and the order, whose status is `NEW`.
+> - `GET /orders/{id}` answers 200 with the order, or 404.
+> - `GET /orders?page=0&size=20` answers 200 with `items`, `page`, `size` and `totalItems`. `size` defaults to 20 and may not exceed 100; `size=500` is a 400, not a silent clamp.
+> - `POST /orders/{id}/cancel` cancels an order. Only a `NEW` order may be cancelled; anything else is 409.
+> - Every error (400, 404, 409) is an RFC 9457 problem body served as `application/problem+json`. A 400 for an invalid body lists every offending field at once.
+> - Orders live in Postgres through JPA. The schema comes from Flyway migrations; Hibernate never creates or alters a table.
+> - `./mvnw test` runs, with only Docker available: at least one plain unit test, one slice test and one Testcontainers integration test against a real Postgres.
+> - `GET /actuator/health` reports the database, and liveness and readiness are exposed for the platform team's probes.
+> - A container image that runs as a non-root user. The database password is supplied at run time, never built in.
+
+Expect a few hundred requests a minute at launch; nothing here needs tuning for load, but the list endpoint must not be able to return the whole table.
+
+You need a JDK 25, Docker, `curl` and an internet connection for Spring Initializr and Maven Central, all free. Generate the project with the Maven wrapper so nothing else needs installing:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,validation,data-jpa,flyway,postgresql,actuator,testcontainers -o orders.zip
+unzip orders.zip -d orders
+```
+
+The lessons behind each part: [REST controllers](/learn/spring-core/rest-controllers), [validation and error handling](/learn/spring-core/validation-and-error-handling), [JPA and repositories](/learn/spring-data/jpa-and-repositories), [Flyway migrations](/learn/spring-data/database-migrations), [testing](/learn/spring-core/testing-spring-applications), [Actuator](/learn/spring-production/actuator-and-observability) and [packaging for containers](/learn/spring-production/packaging-and-containers).
+
+A finished answer is the project, a `Dockerfile`, and the commands that show each rubric item passing.
+
+## Your design
+
+Record your decisions as you go (entity shape, where the cancel rule lives, error format, test split, base image) before you open the model answer.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "create-201", text: "POST /orders with a valid body returns 201, a Location header ending in /orders/{id}, and a body with status NEW and the computed total" },
+    { id: "invalid-400", text: "POST /orders with customerId \"\" and quantity 0 returns 400, Content-Type application/problem+json, and an errors array naming both customerId and items[0].quantity" },
+    { id: "missing-404", text: "GET /orders/999 returns 404 with a problem body, not an empty body or a 500" },
+    { id: "paging", text: "GET /orders?page=0&size=1 returns one item plus page, size and totalItems; GET /orders?size=500 returns 400" },
+    { id: "cancel-409", text: "The first POST /orders/{id}/cancel returns 200 with status CANCELLED; the second returns 409 with a problem body" },
+    { id: "rule-in-domain", text: "The only-NEW rule is enforced in the domain or service code, so any caller of the service gets the same 409, not only the controller" },
+    { id: "flyway-owns-schema", text: "select * from flyway_schema_history shows V1 with success true, and spring.jpa.hibernate.ddl-auto is validate" },
+    { id: "tests-one-command", text: "./mvnw test passes with Docker running and no local Postgres, and the output lists a unit test, a slice test and a Testcontainers test" },
+    { id: "health", text: "GET /actuator/health returns 200 UP and /actuator/health/readiness exists; with Postgres stopped, /actuator/health returns 503 DOWN" },
+    { id: "non-root-image", text: "docker exec on the running container with id prints a uid other than 0, and docker history --no-trunc on the image contains no database password" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+Written against Spring Boot 4.2.0 (Spring Framework 7.1, Hibernate ORM 7, Flyway 11, Testcontainers 2) on Java 25, with `postgres:18-alpine` and `eclipse-temurin:25-jre-alpine`, and built and run as shown in December 2026.
+
+<ArchDiagram
+  title="The order service and what proves it works"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "controller", label: "OrderController", kind: "service", col: 2, row: 2, note: "HTTP only" },
+    { id: "advice", label: "ApiExceptionHandler", kind: "gateway", col: 2, row: 3, note: "ProblemDetail" },
+    { id: "service", label: "OrderService", kind: "service", col: 3, row: 2, note: "@Transactional" },
+    { id: "entity", label: "Order entity", kind: "worker", col: 3, row: 1, note: "cancel rule" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 2, note: "Flyway V1" },
+    { id: "actuator", label: "Actuator health", kind: "service", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "controller", label: "JSON", both: true },
+    { from: "controller", to: "advice", label: "throws", both: true },
+    { from: "controller", to: "service", label: "call", both: true },
+    { from: "service", to: "entity", label: "cancel()", both: true },
+    { from: "service", to: "db", label: "JPA", both: true },
+    { from: "actuator", to: "db", label: "SELECT 1", via: "v" },
+  ]}
+  steps={[
+    { title: "Create", text: "Bean Validation passes, the service saves a new Order in one transaction, and the controller answers 201 with a Location built from the generated id.", path: ["client", "controller", "service", "db", "service", "controller", "client"] },
+    { title: "Cancel twice", text: "The second cancel loads a CANCELLED order; the entity refuses, the exception unwinds and rolls back the transaction, and the advice turns it into a 409 problem.", path: ["client", "controller", "service", "entity", "service", "controller", "advice", "client"] },
+    { title: "Database down", text: "Actuator's database indicator fails its query, so /actuator/health answers 503 DOWN and a load balancer stops sending traffic.", path: ["actuator", "db"] },
+  ]}
+  caption="The controller translates HTTP, the entity owns the rule, the advice owns the error format, and Flyway owns the schema."
+/>
+
+### The schema belongs to Flyway
+
+In `src/main/resources/db/migration/V1__create_orders.sql`:
+
+```sql
+create sequence orders_seq increment by 50;
+create sequence order_line_items_seq increment by 50;
+
+create table orders (
+    id          bigint primary key,
+    version     bigint      not null,
+    customer_id varchar(64) not null,
+    status      varchar(16) not null check (status in ('NEW', 'PAID', 'SHIPPED', 'CANCELLED')),
+    created_at  timestamptz not null
+);
+
+create table order_line_items (
+    id         bigint primary key,
+    order_id   bigint        not null references orders (id),
+    sku        varchar(32)   not null,
+    quantity   integer       not null check (quantity > 0),
+    unit_price numeric(12,2) not null check (unit_price > 0)
+);
+
+create index order_line_items_order_id_idx on order_line_items (order_id);
+```
+
+The sequences step by 50 to match `allocationSize = 50` on the entities, so Hibernate fetches one `nextval` per 50 ids and can batch inserts. Postgres does not index a foreign key for you, hence the explicit index. In `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+spring.datasource.url=jdbc:postgresql://localhost:5432/orders
+spring.datasource.username=orders
+spring.datasource.password=${DB_PASSWORD:orders}
+spring.jpa.hibernate.ddl-auto=validate
+spring.jpa.open-in-view=false
+spring.jpa.properties.hibernate.default_batch_fetch_size=50
+management.endpoint.health.probes.enabled=true
+```
+
+`validate` makes startup fail if an entity and the migrated schema disagree, which is the cheapest place to find out. `open-in-view=false` forces mapping to response records inside the transaction. `default_batch_fetch_size` makes a page of 20 orders load its line items in one extra query instead of 20, without the in-memory paging Hibernate falls back to when you join-fetch a collection under a page limit. Probes are switched on explicitly because Boot enables them by default only when it detects Kubernetes.
+
+### The rule lives on the entity
+
+The entity is mapped as in [the JPA lesson](/learn/spring-data/jpa-and-repositories) (sequence ids, `@Version`, `EnumType.STRING`, a lazy `@OneToMany` of line items). The one method that matters for the 409, in `Order.java`:
+
+```java
+    public void cancel() {
+        if (status != Status.NEW) {
+            throw new IllegalOrderStateException(id, status, Status.CANCELLED);
+        }
+        status = Status.CANCELLED;
+    }
+```
+
+Putting it on the entity rather than in the controller means a message listener or batch job that cancels through the service gets the same refusal. The service method, in `OrderService.java`, has no `save` call: dirty checking writes the `UPDATE` at commit, and `@Version` adds `and version=?`, so two concurrent cancels cannot both succeed.
+
+```java
+    @Transactional
+    public OrderResponse cancel(long id) {
+        Order order = orders.findById(id).orElseThrow(() -> new OrderNotFoundException(id));
+        order.cancel();
+        return OrderResponse.from(order);
+    }
+```
+
+The controller endpoints are four one-liners that call the service. The list method validates its parameters instead of clamping them, in `OrderController.java`:
+
+```java
+    @GetMapping
+    public OrderPage list(@RequestParam(defaultValue = "0") @PositiveOrZero int page,
+                          @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        return orders.list(page, size);
+    }
+```
+
+The service turns that into `PageRequest.of(page, size, Sort.by("id"))`; without the sort, Postgres may return rows in a different order on each page.
+
+### One error format
+
+`ApiExceptionHandler` extends `ResponseEntityExceptionHandler`, maps `OrderNotFoundException` to 404 and `IllegalOrderStateException` to 409, and overrides `handleMethodArgumentNotValid` and `handleHandlerMethodValidationException` to add an `errors` array, exactly as built in [validation and error handling](/learn/spring-core/validation-and-error-handling). The run below shows both kinds of 400.
+
+### Three kinds of test
+
+`OrderTest` is plain JUnit: construct an `Order`, cancel it twice, expect the exception. It runs in milliseconds and needs no Spring. `OrderControllerTest` is a `@WebMvcTest` with `@MockitoBean OrderService`, using `MockMvcTester` to check the problem bodies and the `size=500` rejection. The integration test runs everything against Postgres, in `src/test/java/com/example/orders/TestcontainersConfiguration.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.annotation.Bean;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfiguration {
+
+    @Bean
+    @ServiceConnection
+    PostgreSQLContainer postgres() {
+        return new PostgreSQLContainer("postgres:18-alpine");
+    }
+}
+```
+
+And the test body, in `OrderApiIntegrationTest.java` (annotated `@SpringBootTest(webEnvironment = RANDOM_PORT)`, `@AutoConfigureRestTestClient` and `@Import(TestcontainersConfiguration.class)`, with `RestTestClient client` and `JdbcTemplate jdbc` injected):
+
+```java
+    @Test
+    void createFetchAndCancelAgainstPostgres() {
+        URI location = client.post().uri("/orders").contentType(MediaType.APPLICATION_JSON)
+                .body("{\"customerId\":\"c-42\",\"items\":[{\"sku\":\"BOOK-1\",\"quantity\":2,\"unitPrice\":12.50}]}")
+                .exchange()
+                .expectStatus().isCreated()
+                .returnResult(String.class).getResponseHeaders().getLocation();
+
+        client.get().uri(location).exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.status").isEqualTo("NEW").jsonPath("$.total").isEqualTo(25.00);
+
+        client.post().uri(location + "/cancel").exchange().expectStatus().isOk();
+        client.post().uri(location + "/cancel").exchange().expectStatus().isEqualTo(409);
+
+        Integer migrations = jdbc.queryForObject(
+                "select count(*) from flyway_schema_history where success", Integer.class);
+        assertThat(migrations).isEqualTo(1);
+    }
+```
+
+Because Flyway runs at startup against the container, this test also proves the migration applies and that `validate` accepts the entities. `./mvnw test` ends with:
+
+```text
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- in com.example.orders.OrderTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0 -- in com.example.orders.OrderControllerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.example.orders.OrderApiIntegrationTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+Pin the Postgres major version you run in production. With `postgres:19` the same suite passes, but Flyway 11 logs that PostgreSQL 19 is newer than the latest version it has been verified with (18).
+
+### The image
+
+In `Dockerfile`:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM eclipse-temurin:25-jdk-alpine AS build
+WORKDIR /src
+COPY .mvn .mvn
+COPY mvnw pom.xml ./
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q dependency:go-offline
+COPY src src
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
+ && java -Djarmode=tools -jar target/orders-0.0.1-SNAPSHOT.jar extract --layers --launcher --destination /extracted
+
+FROM eclipse-temurin:25-jre-alpine
+RUN addgroup -S app && adduser -S -G app -u 10001 app
+WORKDIR /app
+COPY --from=build /extracted/dependencies/ ./
+COPY --from=build /extracted/spring-boot-loader/ ./
+COPY --from=build /extracted/snapshot-dependencies/ ./
+COPY --from=build /extracted/application/ ./
+USER 10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "org.springframework.boot.loader.launch.JarLauncher"]
+```
+
+Add a `.dockerignore` containing `target` and `.git`. The build skips tests because Testcontainers needs a Docker daemon the builder does not have; the tests run as their own pipeline step before the image is built. The layer extraction puts dependencies, which change rarely, in layers below your classes, so a code change pushes a few hundred kilobytes rather than the whole jar. A numeric `USER` lets Kubernetes verify `runAsNonRoot` without reading `/etc/passwd`.
+
+### Run it and check the rubric
+
+```bash
+docker network create orders-net
+docker run -d --name orders-db --network orders-net -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders postgres:18-alpine
+docker build -t orders:1 .
+docker run -d --name orders --network orders-net -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://orders-db:5432/orders -e DB_PASSWORD=orders orders:1
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"","items":[{"sku":"BOOK-1","quantity":0,"unitPrice":12.50}]}'
+```
+
+RUNOUTPUT
+
+### Where reasonable engineers differ
+
+Some teams model cancel as `PATCH /orders/{id}` with a status field; a dedicated action resource makes the state machine explicit and keeps 409 meaningful. Some return 404 for a cancelled order rather than 409. Buildpacks (`./mvnw spring-boot:build-image`) produce a non-root, layered image with no Dockerfile at all, at the cost of less control over the base. And a `@DataJpaTest` slice against the same container is a reasonable fourth test once queries get more interesting than `findAll`.
+
+</ModelAnswer>
