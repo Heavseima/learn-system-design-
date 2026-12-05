@@ -1,0 +1,223 @@
+export const reviewed = "2026-12";
+
+Six product teams call two model providers. Each team has its own API key in its own environment variables, its own retry loop and its own idea of a timeout. Then three things happen in one month. Finance asks which feature spent most of the bill, and nobody can say. A provider has a bad hour, and each team discovers it separately, two of them by retrying so hard that they exhaust the organisation's shared rate limit for everyone. And a debug log line ships a full prompt, customer email included, to a logging vendor nobody approved for that data.
+
+Each fix on its own is small. Done six times in six codebases, none of them gets done well. A model gateway is the one service every model call passes through, so these decisions are made once and enforced everywhere. This lesson covers what belongs in it, how it routes and falls back, how it enforces limits measured in tokens, and how to decide between building one and running an existing one.
+
+## What the gateway owns
+
+The gateway is a reverse proxy with opinions about model traffic. Callers send a request naming a route or a logical model ("ticket-summary", "default-chat"), authenticated with a key the gateway issued to them. The gateway decides which provider and model serve it, under whose quota, and what gets logged.
+
+| Concern | Without a gateway | With a gateway |
+| --- | --- | --- |
+| Provider keys | Copied into every service that calls a model | Held only by the gateway; callers get internal keys that can be revoked one at a time |
+| Limits | The provider's limit is shared by whoever retries hardest | Per-tenant and per-feature quotas in tokens, enforced before the provider sees the call |
+| Routing and fallback | Hard-coded model names, a different fallback in each service | One routing table, changed by configuration and tested against evals |
+| Logging and cost | Partial, inconsistent, and content leaks into general logs | One record per call with tokens, cost, latency and route; content stored under a separate policy |
+| Caching | Each team builds its own, or none does | Exact-match response caching and provider prompt caching configured in one place |
+| Redaction | Up to each caller | Applied before any request leaves your network |
+
+<ArchDiagram
+  title="A model gateway in front of two providers"
+  nodes={[
+    { id: "chat", label: "Support chat API", kind: "service", col: 1, row: 2 },
+    { id: "batch", label: "Nightly batch", kind: "worker", col: 1, row: 4 },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 3, row: 3, note: "holds provider keys" },
+    { id: "quota", label: "Quota counters", kind: "cache", col: 3, row: 1, note: "tokens per tenant" },
+    { id: "log", label: "Usage and audit log", kind: "storage", col: 3, row: 5 },
+    { id: "provA", label: "Provider A model", kind: "model", col: 5, row: 2 },
+    { id: "provB", label: "Provider B model", kind: "model", col: 5, row: 4 },
+  ]}
+  edges={[
+    { from: "chat", to: "gw", label: "internal key", via: "v", both: true },
+    { from: "batch", to: "gw", label: "internal key", via: "v", both: true },
+    { from: "gw", to: "quota", label: "reserve", both: true },
+    { from: "gw", to: "log", label: "record", style: "async" },
+    { from: "gw", to: "provA", label: "primary", both: true },
+    { from: "gw", to: "provB", label: "fallback", both: true },
+  ]}
+  steps={[
+    { title: "Normal call", text: "The gateway authenticates the caller, reserves estimated tokens against its tenant's quota, calls the primary model and writes one usage record with tokens, cost and latency.", path: ["chat", "gw", "quota", "gw", "provA", "gw", "log"] },
+    { title: "Provider fails over", text: "Provider A returns overload errors and its circuit opens. Before any token has reached the caller, the gateway sends the request to the fallback route on provider B.", path: ["chat", "gw", "provA", "gw", "provB", "gw", "chat"] },
+    { title: "Over quota", text: "The nightly batch has used its token budget for the minute. The gateway rejects or defers it without calling any provider, so the support chat keeps its share of the shared provider limit.", path: ["batch", "gw", "quota", "gw", "batch"] },
+  ]}
+  caption="Callers never hold a provider key and never pick a provider; the quota check happens before any provider sees the request."
+/>
+
+The gateway is now on the path of every model call, so it is a tier-one service. Run several stateless instances behind a load balancer, keep its own added latency to a few milliseconds by keeping quota checks in an in-memory store, and decide in advance whether it fails open or closed when the quota store is unreachable.
+
+## Routing strategies and what each needs from evals
+
+Routing decides which model serves a request. Every strategy other than the first makes a quality claim ("the cheaper model is good enough for these"), and only an eval set can back that claim. The [evals lesson](/learn/ai-systems/evals-and-llm-observability) covers building one.
+
+| Strategy | How it works | What it needs from evals | Where it bites |
+| --- | --- | --- | --- |
+| Static by task | Each route maps to one model chosen for that task | A per-task eval set to pick the model and re-check it on every model version change | Leaves money on the table when most requests are easy |
+| Cheap-first cascade | Try a small model; escalate to a large one when a check fails (low confidence, failed validation) | Evidence that the escalation check catches the bad answers, not just that average quality holds | The small model's confident wrong answers pass the check and are never escalated |
+| Classifier routing | A cheap classifier labels the request as simple or hard and picks the model | The classifier's accuracy measured on labelled traffic | Misrouted hard requests get a weak answer with no second chance |
+| Latency-based | Send to whichever eligible deployment or provider is currently fastest | That every model in the pool passes the same task evals | Quality varies with load; a fast model that fails evals should never be in the pool |
+| Weighted split | Send a percentage to a new model or prompt version | Online metrics and evals sliced by route, to compare | Small slices take days to show a difference |
+
+<Callout kind="decision">
+Start with static routing per task. Add a cascade only when you can show, on labelled data, how often the escalation check misses a bad small-model answer. A cascade that saves 60% of cost and silently degrades 5% of answers is a decision someone should make knowingly, not a side effect of a config change.
+</Callout>
+
+## Fallbacks, and why the prompt does not travel
+
+When the primary model fails, the gateway sends the request somewhere else: another region or deployment of the same model, a different model from the same provider, or a different provider. The further the fallback is from the primary, the less likely the request works unchanged.
+
+**Prompts are tuned to a model.** Instructions, examples and output formats that work well on one model can degrade on another. Tool-call formats, structured-output features and the way system instructions are passed differ between provider APIs. A fallback route therefore needs its own prompt variant, and that variant needs to pass the same eval set as the primary. A fallback that has never been evaluated is a guess you will make during an incident.
+
+**The request may not fit.** Context windows and output limits differ by model, and tokenizers differ, so the same text is a different number of tokens. A long request that fits the primary can fail on the fallback. Check the size per route, and decide whether to trim context or refuse.
+
+**Fallback changes where data goes.** Sending a request to a second provider sends the user's data to a second processor. Your data-processing agreements and any regional commitments must cover every route, not only the primary.
+
+**Not every error deserves a fallback.** Fall back on timeouts, overload and 5xx responses. Do not fall back on a 400 (the request is wrong everywhere) or on your own tenant quota being exhausted (falling back would let a tenant bypass its budget by spilling onto another provider). Put a circuit breaker on each route, so that when a provider is failing, requests go straight to the fallback instead of each one waiting out a timeout first.
+
+## Limits, quotas and budgets in tokens
+
+Providers limit you per organisation and per model, in requests per minute and tokens per minute, and as of late 2026 some, such as Anthropic, split the token limit into input and output. Your gateway needs the same dimensions one level down: per tenant, per feature and per caller key, so that one noisy caller cannot spend everyone's provider limit. The general mechanics of token buckets, load shedding and queues are in [Rate limiting, load shedding and backpressure](/learn/distributed/rate-limiting-and-backpressure). What is specific to models is that you do not know a request's cost until it finishes.
+
+The workable approach is reserve, then reconcile:
+
+```text
+on admission:  reserve = counted_input_tokens + expected_output_tokens
+               reject or defer if reserve > tenant bucket
+on completion: refund or charge (actual_input + actual_output - reserve)
+```
+
+Choosing `expected_output_tokens` is a trade-off you can put numbers on. Assume a tenant's bucket is 400,000 tokens a minute, requests carry 1,500 input tokens and actually produce 300 output tokens on average, with `max_tokens` set to 4,000.
+
+```text
+reserve using max_tokens:   1,500 + 4,000 = 5,500  ->  400,000 / 5,500 = about 72 requests/min admitted
+reserve using p95 output:   1,500 +   600 = 2,100  ->  400,000 / 2,100 = about 190 requests/min admitted
+actual use per request:     1,500 +   300 = 1,800  ->  400,000 / 1,800 = about 222 requests/min possible
+```
+
+Reserving the maximum is safe but admits a third of what the tenant paid for. Reserving a measured percentile and reconciling afterwards gets close to real capacity, at the cost of occasionally overshooting for a minute.
+
+Above per-minute limits sit **budgets** in money per day or month, per tenant and per feature. Convert tokens to cost at the gateway using a price table you keep in configuration, alert at 50% and 80%, and decide in advance what happens at 100%: block, degrade to a cheaper route, or alert and allow.
+
+**Queue or reject.** Interactive traffic should be rejected fast with `429` and a `Retry-After` header, because a user will not wait in a queue for a minute and a queued request may time out anyway. Batch and background traffic should be queued and drained at a rate the quota allows, at lower priority, so it soaks up spare capacity at night without crowding out the day.
+
+## Retries and timeouts when responses stream
+
+The usual rules from [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers) apply, with three adjustments for streaming.
+
+1. **Use three deadlines, not one.** A deadline for the first token (is the model responding at all), an idle deadline between tokens (has the stream stalled), and a total deadline. A single 60-second timeout cannot tell a stuck request from a long answer.
+2. **Retry only before the first token is forwarded.** Before that point the gateway can retry or fall back invisibly. After it, the caller has partial output, and the gateway must report the error in-band and let the caller decide.
+3. **Retry in one layer.** Provider SDKs retry by default. OpenAI's rate-limit guide, as of late 2026, advises disabling SDK retries when your own loop wraps the call. If the SDK makes up to 3 attempts inside a gateway that makes up to 3 inside a service that makes up to 2, one user click can become 3 * 3 * 2 = 18 provider calls. Make the gateway the only layer that retries, honour the provider's `retry-after`, and cap retries with a budget such as 10% of requests.
+
+<Callout kind="failure">
+An overloaded provider plus aggressive retries is a self-inflicted outage. Every retry spends rate limit, failed requests still count against your limits on some providers (OpenAI's guide says so), and you queue behind your own retries. Retry with jitter and a budget; when the budget is spent, fall back or fail fast.
+</Callout>
+
+## Keys, audit logs and privacy
+
+**Key isolation.** Provider keys live in a secret store and are loaded only by the gateway. Each calling service gets its own internal key, mapped to a tenant, a feature, the routes it may use and its quotas. Revoking one service's key does not touch any other, and a leaked internal key is useless outside your network. Rotate provider keys on a schedule; with one holder, rotation is a config change, not a six-team project.
+
+**Audit logging.** Write one structured record per call: caller key, tenant, feature, route, provider, model version, prompt template version, input and output token counts, cached tokens, cost, latency to first token and total, status and fallback taken. That record answers the finance question and most incident questions, and it contains no user content.
+
+**Content logging is a separate decision.** Prompts and responses are what you need to debug quality, and they contain whatever your users typed. Store them separately from the metadata, with redaction of known patterns (emails, card numbers, tokens) applied before storage, a short retention period, access limited and itself logged, and deletion that follows your [privacy and retention rules](/learn/security/privacy-and-data-lifecycle). Sample if you do not need everything. Redaction is pattern matching and will miss things, so treat the content store as sensitive even after it.
+
+## Build or run one
+
+Gateways come in a handful of categories. As of late 2026 the feature lists move quickly, so check current documentation before choosing.
+
+| Category | What you get | What you pay |
+| --- | --- | --- |
+| Client library that wraps providers | One API in-process; no new service | Keys, limits and logs still live in every service; no central enforcement |
+| Self-hosted open-source proxy | Central keys, budgets, fallbacks and logging you run yourself | You operate a tier-one service and its quota store |
+| AI extension of a general API gateway | Token-aware limits and routing on infrastructure you may already run | Configuration depth; model-specific features may lag |
+| Managed gateway service | No operations; dashboards on day one | Your prompts and responses pass through another vendor; another processor to approve |
+| Cloud provider's model platform | Several models behind one cloud's identity and billing | Limited to the models that platform offers |
+
+Two documented examples show the shape. LiteLLM's proxy documents per-caller virtual keys with budgets, spend tracking per key and team, and load balancing, fallbacks and retries. Envoy AI Gateway documents token-based rate limiting keyed on user and model, and provider fallback by backend priority. Neither is a recommendation; both show that the core features are commodity.
+
+Build your own only when the policy is the product: unusual tenant hierarchies, routing tied to your own eval results, or data-residency rules no product supports. Even then, start from an existing proxy and extend it. For a full design of a multi-tenant gateway, see the [LLM gateway case study](/case-studies/llm-gateway).
+
+## Failure modes
+
+**Gateway as single point of failure.** Every model feature goes down with it. Run it stateless with several instances across zones, and keep the hot path free of slow dependencies.
+
+**Quota store outage.** The counters are unreachable. Decide fail-open (allow, with local per-instance limits as a backstop) or fail-closed (reject) per route before it happens, and alert on it.
+
+**Untested fallback.** The fallback route runs for the first time during an outage and produces malformed output. Run fallback routes against the eval set on every prompt change, and send a small share of live traffic through them.
+
+**Retry amplification.** Nested retries multiply calls against an already overloaded provider. One retrying layer, retry budgets, circuit breakers.
+
+**Budget bypass through fallback.** A tenant over its quota spills onto a second provider. Check quotas before routing, and never treat your own 429 as a fallback trigger.
+
+**Prompt content in general logs.** Full requests land in application logs, traces or error trackers. Strip bodies from generic logging at the gateway, and keep content only in the controlled store.
+
+## Checklist
+
+- [ ] No service outside the gateway holds a provider key.
+- [ ] Every caller has its own internal key mapped to a tenant, feature, allowed routes and quotas.
+- [ ] Quotas are enforced in input and output tokens per minute, with reserve-then-reconcile accounting.
+- [ ] Each tenant and feature has a cost budget with alerts and a defined action at 100%.
+- [ ] Every fallback route has its own prompt variant and passes the same eval set as the primary.
+- [ ] Fallback triggers on timeouts, overload and 5xx only, never on 400s or your own quota rejections.
+- [ ] Streaming routes have first-token, idle and total deadlines, and retries happen only before the first token.
+- [ ] Exactly one layer retries, with a retry budget and the provider's `retry-after` honoured.
+- [ ] One usage record per call carries tokens, cost, route, model version and latency, without user content.
+- [ ] Content logging has redaction, short retention, restricted access and its own approval.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A tenant hits its per-minute token quota at your gateway. A colleague suggests routing its overflow to the second provider, which has spare capacity. What is wrong with this?",
+      options: [
+        "Nothing; spare capacity should be used",
+        "The quota exists to cap the tenant, so spilling over lets it bypass its budget and sends its data to another processor",
+        "The second provider will reject the requests",
+        "It would make the gateway slower for other tenants",
+      ],
+      answer: 1,
+      why: "Fallback is for provider failures, not for your own policy decisions. Spilling over defeats the quota and silently adds a data processor the tenant's traffic was not approved for.",
+    },
+    {
+      q: "Requests average 1,000 input and 200 output tokens, and max_tokens is 8,000. Your gateway reserves input plus max_tokens. Tenants complain they are throttled well below their quota. What is the fix?",
+      options: [
+        "Raise every tenant's quota by eight times",
+        "Remove the quota check for small requests",
+        "Reserve input plus a measured output percentile, then reconcile with actual usage after the call",
+        "Lower max_tokens to 200",
+      ],
+      answer: 2,
+      why: "Reserving 9,000 tokens for a request that uses 1,200 admits about an eighth of the real capacity. Reserving a percentile and reconciling gets close to actual use; cutting max_tokens to the average would truncate a large share of answers.",
+    },
+    {
+      q: "A streamed answer has sent 400 tokens to the user when the provider connection drops. What should the gateway do?",
+      options: [
+        "Report the error in-band to the caller and let it decide whether to continue or retry",
+        "Retry the whole request on the fallback provider and stream the new answer after the old text",
+        "Retry the same provider silently three times",
+        "Close the connection without an error so the client sees a complete answer",
+      ],
+      answer: 0,
+      why: "After tokens have been forwarded, a silent retry would join two different answers. The caller knows what the user has seen and can request a continuation or show an interrupted state.",
+    },
+    {
+      q: "You want to send easy questions to a small model and hard ones to a large model. Which evidence matters most before turning this on?",
+      options: [
+        "The small model's average score on a public benchmark",
+        "How often, on your labelled data, the routing check sends a request to the small model that it then answers wrongly",
+        "The latency difference between the two models",
+        "The price difference between the two models",
+      ],
+      answer: 1,
+      why: "The savings are easy to compute; the risk is the misrouted hard request that gets a confident wrong answer with no escalation. Only labelled data from your own task measures that.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Rate limits](https://developers.openai.com/api/docs/guides/rate-limits), OpenAI API documentation. Request and token limit dimensions, how requests are counted, and retry guidance including disabling nested SDK retries.
+- [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), Claude API documentation. Separate input and output token limits, workspace-level limits and the response headers a gateway can read.
+- [Usage-based rate limiting](https://aigateway.envoyproxy.io/docs/capabilities/traffic/usage-based-ratelimiting), Envoy AI Gateway documentation. Token-based limits keyed on user and model, configured on a general-purpose proxy.
+- [LiteLLM proxy](https://docs.litellm.ai/docs/simple_proxy), LiteLLM documentation. An open-source gateway's take on virtual keys, budgets, spend tracking and fallbacks.
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), Amazon Builders' Library. Why retries amplify load and how retry budgets and jitter contain it.

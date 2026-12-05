@@ -1,0 +1,229 @@
+export const reviewed = "2026-12";
+
+Your team is about to ship a new web dashboard. The prototype signs users in with a JSON Web Token that lives for 24 hours and sits in `localStorage`, and every API reads the user's roles straight out of it. Then someone asks the review question: a customer's admin fires an employee at 09:00, so when does that person lose access? The honest answer is "tomorrow morning, unless they log out", and any script injected into the page can read the token and use it from anywhere until then.
+
+Authentication is where a small default decides how bad your worst day is. This lesson gives you a default for first-party web apps, the cookie settings that make it hold, how to store and replace passwords, and how to wire OAuth 2 and OpenID Connect without the mistakes that still turn up in reviews.
+
+## Proving who someone is, and nothing more
+
+Authentication answers "who is making this request", and produces a principal: a user id, a service identity, plus how and when it was proved. Authorization answers "may that principal do this action to this resource", and runs on every request using facts that can change at any moment. Keep them apart in code and in tokens: the login system proves identity once, and [authorization](/learn/security/authorization) checks permissions every time. Most of the trouble in this lesson comes from tokens that try to carry the second answer while pretending to be the first.
+
+## Sessions or tokens: the honest default
+
+There are two ways to remember that a browser has signed in.
+
+A **server-side session** gives the browser a random, meaningless id in a cookie. The server looks the id up in a session store (Redis, Postgres) to find the user. A **self-contained token**, usually a signed JWT, carries the user id and claims inside it, and any service holding the verification key can check it without a lookup.
+
+| Property | Server session, opaque cookie | Self-contained token (JWT) |
+| --- | --- | --- |
+| Revocation | Delete the row; the next request fails | Valid until `exp` unless every verifier checks a deny list |
+| Size on every request | A 32-byte random id, about 43 characters encoded | Often 500 bytes to over 1 KB with claims and signature |
+| Statefulness | Needs a shared session store | Verifiers need only the public key |
+| Cross-service use | Only services that can reach the store | Any service that trusts the issuer |
+| Stale claims | Read fresh on each lookup | Frozen at issue time until expiry |
+
+The two size figures are illustrative: 32 random bytes in base64url is 43 characters, and a JWT grows with every claim you add.
+
+<Callout kind="decision">
+For a first-party web app (your own frontend talking to your own backend), use a server-side session with an opaque cookie. Revocation is one delete, and the store lookup is a fraction of a millisecond in the same zone. Reach for self-contained tokens when a third party or many independent services must verify identity without a shared store, and then keep them short-lived.
+</Callout>
+
+The revocation row is the one that bites. A JWT with a 15-minute lifetime and no deny list works for up to 15 minutes after you disable the account; at 24 hours the window is 96 times longer. If the answer must be "immediately", you need a lookup per request, which is a session with extra steps.
+
+## Cookies, CSRF and where browser tokens belong
+
+A session cookie is only as good as its attributes. Set all of these:
+
+| Attribute | What it does | What breaks without it |
+| --- | --- | --- |
+| `HttpOnly` | Scripts cannot read the cookie | Any XSS reads the session id and replays it elsewhere |
+| `Secure` | Sent only over HTTPS | The id leaks on any plain HTTP request |
+| `SameSite=Lax` or `Strict` | Not sent on most cross-site requests | Other sites can make the browser send it (CSRF) |
+| `__Host-` name prefix | Requires `Secure`, `Path=/` and no `Domain` | A sibling subdomain can set or shadow the cookie |
+
+```text
+Set-Cookie: __Host-sid=Rk3...q9w; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800
+```
+
+**Cross-site request forgery** happens because the browser attaches cookies automatically. If `evil.example` submits a form to `app.example.com/transfer`, the browser may include your session cookie. `SameSite=Lax` stops cookies on cross-site POSTs but still sends them on top-level GET navigations, so never change state on a GET. Browsers differ in what they assume when `SameSite` is missing, so set it explicitly. The OWASP CSRF Prevention Cheat Sheet treats `SameSite` as defence in depth and still recommends a primary defence: a synchronizer token tied to the session, or checking the `Sec-Fetch-Site` and `Origin` headers on state-changing requests.
+
+**Where tokens should live in a browser.** Anything in `localStorage` or `sessionStorage` is readable by every script on the origin, including a compromised analytics tag. An `HttpOnly` cookie is not, so an attacker with XSS can act through the victim's open tab but cannot take the credential away and keep using it.
+
+RFC 10017, *OAuth 2.0 for Browser-Based Applications* (published August 2026), sets out the options in decreasing order of security and strongly recommends a **backend for frontend** (BFF) for business apps and apps that handle personal data. The BFF is a small server-side component that acts as a confidential OAuth client, keeps the tokens, and gives the browser only a `Secure`, `HttpOnly` session cookie. The diagram in the OAuth section below uses that shape.
+
+## Passwords, stuffing, MFA and passkeys
+
+If you store passwords, store them with a slow, memory-hard hash. The OWASP Password Storage Cheat Sheet (checked December 2026) says to use **Argon2id with at least 19 MiB of memory, two iterations and a parallelism of one**, with equivalent alternatives that trade memory for iterations (for example 46 MiB with one iteration). Its fallbacks, in order: scrypt (N of 2^17, r of 8, p of 1), bcrypt for legacy systems only with a work factor of at least 10 and a 72-byte input limit, and PBKDF2-HMAC-SHA256 at 600,000 iterations where FIPS-140 compliance is required. Use your platform's maintained library, store the parameters with each hash, and rehash on the next successful login when you raise them.
+
+The memory cost is the point: each guess costs 19 MiB of RAM as well as time, which blunts the GPUs that make fast hashes such as SHA-256 cheap to brute-force.
+
+NIST SP 800-63B-4 (2025) changed the password rules many teams still copy from old policies. Verifiers must compare new passwords against a blocklist of common and compromised passwords, must not impose composition rules such as "one symbol", and must not force periodic changes, only changes on evidence of compromise. Single-factor passwords need at least 15 characters; passwords used only as part of MFA need at least 8.
+
+**Credential stuffing** is an attacker replaying username and password pairs leaked from other sites. Hashing does nothing against it, because the attacker has the right password. The defences, per the OWASP Credential Stuffing Prevention Cheat Sheet, stack: MFA first, a breached-password check at signup and login, rate limits per account and per source, step-up challenges when a login looks unusual, and alerting on the ratio of failed to successful logins. The [threat modelling lesson](/learn/security/threat-modeling-and-abuse) covers the bot side.
+
+**MFA** adds a second factor, but not all factors are equal. A one-time code from SMS or an authenticator app is typed by the user, so a convincing fake login page can ask for it and relay it to the real site within its validity window. NIST 800-63B-4 says outright that OTP and out-of-band authenticators are not phishing-resistant, and requires verifiers at AAL2 to offer at least one phishing-resistant option.
+
+**Passkeys** are that option for most products. A passkey is a WebAuthn credential: a key pair created on the user's device, where the server stores only the public key. At sign-in the server sends a random challenge, the authenticator signs it with the private key after a local unlock (fingerprint, face, device PIN), and the server verifies the signature. Web Authentication Level 3 became a W3C Recommendation in August 2026.
+
+Passkeys resist phishing because each credential is scoped to a relying party id, your domain, and the browser enforces it. A look-alike domain cannot get an assertion from your credential, and the signed data includes the origin the browser actually saw, so a relayed signature fails verification. There is nothing typed to relay and no shared secret on your server to steal. Synced passkeys are not allowed at NIST's AAL3, which requires non-exportable keys; for apps at AAL2 they are the practical choice.
+
+## OAuth 2 and OpenID Connect without the classic mistakes
+
+OAuth 2 is delegated authorization: it lets a **client** application obtain an access token to call a **resource server** (an API) on behalf of a **resource owner** (the user), with the token issued by an **authorization server**. OAuth alone says nothing about who the user is. OpenID Connect adds that layer: an ID token that tells the client who signed in, when and how.
+
+The flow to use for anything with a user is the authorization code flow with PKCE (RFC 7636). The client invents a random `code_verifier`, sends only its SHA-256 hash as the `code_challenge`, and must present the original verifier to redeem the code. An attacker who intercepts the code cannot use it.
+
+<SequenceDiagram
+  title="Authorization code flow with PKCE through a BFF"
+  actors={["Browser", "App backend", "Auth server", "API"]}
+  messages={[
+    { from: "Browser", to: "App backend", label: "GET /login" },
+    { from: "App backend", to: "App backend", label: "new verifier, state, nonce" },
+    { from: "App backend", to: "Browser", label: "redirect: challenge, state, nonce", kind: "reply" },
+    { from: "Browser", to: "Auth server", label: "GET /authorize with those params" },
+    { note: "The user signs in at the auth server, ideally with a passkey, and consents." },
+    { from: "Auth server", to: "Browser", label: "redirect to callback: code, state", kind: "reply" },
+    { from: "Browser", to: "App backend", label: "GET /callback?code&state" },
+    { from: "App backend", to: "App backend", label: "state matches this session?" },
+    { from: "App backend", to: "Auth server", label: "POST /token: code + verifier" },
+    { from: "Auth server", to: "Auth server", label: "hash(verifier) equals challenge?" },
+    { from: "Auth server", to: "App backend", label: "access, ID and refresh tokens", kind: "reply" },
+    { from: "App backend", to: "App backend", label: "check ID token iss, aud, nonce" },
+    { from: "App backend", to: "Browser", label: "Set-Cookie: HttpOnly session", kind: "reply" },
+    { from: "Browser", to: "App backend", label: "GET /orders with cookie" },
+    { from: "App backend", to: "API", label: "Authorization: Bearer access" },
+    { note: "Tokens never reach the browser. A stolen code is useless without the verifier." },
+  ]}
+  caption="The state parameter binds the callback to the session that started it; the verifier binds the code to the client that asked for it."
+/>
+
+Three tokens come back, and each has one job.
+
+| Token | Audience | What it is for | Typical lifetime |
+| --- | --- | --- | --- |
+| Access token | The resource server (API) | Calling that API with the granted scopes | Minutes |
+| ID token | The client (`aud` is the client id) | Telling the client who signed in, when and how | Minutes; used once at login |
+| Refresh token | The authorization server only | Getting new access tokens without a new login | Hours to weeks, rotated |
+
+The lifetimes are common shapes, not standards: the specifications leave them to you.
+
+The mistakes reviewers keep finding:
+
+- **Sending the ID token to APIs.** Its audience is the client, not your API. An API that accepts ID tokens will accept one issued to any other client of the same provider. APIs accept access tokens whose `aud` names them.
+- **The implicit flow.** It returned tokens in the redirect URL, where they leak through history, logs and referrers. RFC 9700, the OAuth 2.0 Security Best Current Practice (January 2025), says clients should not use it, and that the resource owner password grant must not be used. Use the code flow with PKCE, which RFC 9700 requires for public clients and recommends for confidential ones.
+- **Not validating issuer, audience and algorithm.** A resource server must check the signature against keys from the expected issuer, `iss`, `aud`, `exp` and, for JWT access tokens under RFC 9068, the `at+jwt` type. Pin the allowed algorithms rather than trusting the token's header.
+- **Long-lived tokens with no rotation.** RFC 9700 requires refresh tokens for public clients to be either sender-constrained (bound to a key with DPoP or mutual TLS) or rotated, so each use returns a new refresh token and reuse of an old one revokes the family.
+
+<Callout kind="note">
+OAuth 2.1 consolidates these practices: the implicit and password grants are gone, PKCE is built in and redirect URIs must match exactly. As of December 2026 it is still an Internet-Draft (draft-ietf-oauth-v2-1-17, October 2026), not an RFC. Cite RFC 9700 in design reviews; it is published and says the same things.
+</Callout>
+
+The [JWT and OAuth 2 resource servers lesson](/learn/spring-production/jwt-and-oauth2) shows the validation configured in Spring.
+
+## Service-to-service authentication in brief
+
+Services need identities too, and a shared static API key in an environment variable is the weakest option: it never expires and nobody knows who else has it.
+
+| Option | How it proves identity | Fits when |
+| --- | --- | --- |
+| OAuth client credentials | Service exchanges its own credential for a short-lived access token | Calling APIs that already validate OAuth tokens |
+| Workload identity | The platform issues the workload a short-lived, automatically rotated identity document (SPIFFE SVIDs, Kubernetes service account tokens federated to cloud IAM) | You want no long-lived secret in the deployment at all |
+| Mutual TLS | Both ends present certificates; the peer's identity comes from the certificate | Service mesh or internal traffic where every hop is authenticated |
+
+They combine: mutual TLS proves which workload is calling, and a forwarded token says which user the call is for. The [service-to-service security lesson](/learn/spring-microservices/securing-microservices) builds this in Spring, and [secrets and encryption](/learn/security/secrets-and-encryption) covers the keys underneath.
+
+## Failure modes
+
+**Unrevocable sessions.** Long-lived JWTs with no lookup keep working after logout, password change or account disablement. Use server sessions for first-party apps, or short access tokens with a refresh step that checks the account.
+
+**Session fixation.** The session id from before login survives into the signed-in session, so an attacker who planted it is now signed in. Issue a new session id at login and at every privilege change.
+
+**ID token used as an API key.** An API accepts any validly signed token from the provider. Validate `aud` against the API's own identifier and accept only access tokens.
+
+**Fast password hashes.** SHA-256 or MD5 with a salt falls to GPU cracking after a database leak. Migrate to Argon2id by rehashing on next login, and wrap legacy hashes in the new one meanwhile.
+
+**MFA that can be relayed.** SMS and app codes stop password reuse but not a real-time phishing proxy. Offer passkeys, and require them for administrators.
+
+## Checklist
+
+- [ ] First-party web sessions use an opaque, random id with at least 128 bits of entropy, stored server-side.
+- [ ] Session cookies set `HttpOnly`, `Secure`, an explicit `SameSite` and the `__Host-` prefix.
+- [ ] State-changing requests have a CSRF defence beyond `SameSite`, and no GET changes state.
+- [ ] No access or refresh token is stored in `localStorage` or `sessionStorage`.
+- [ ] Passwords are hashed with Argon2id at or above current OWASP parameters, with a rehash-on-login path.
+- [ ] Login checks new passwords against a breached-password list and rate-limits per account and per source.
+- [ ] Passkeys are offered, and required for administrative accounts.
+- [ ] OAuth clients use the code flow with PKCE, exact redirect URIs and a checked `state`.
+- [ ] Every API validates issuer, audience, expiry and an allowed algorithm list, and rejects ID tokens.
+- [ ] Refresh tokens are rotated with reuse detection or sender-constrained.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Your first-party web app uses JWT access tokens valid for 12 hours, stored in localStorage. Support needs to cut off a compromised account immediately. What is the smallest change that achieves that?",
+      options: [
+        "Shorten the JWT lifetime to 1 hour",
+        "Move to a server-side session with an HttpOnly cookie, so disabling the account deletes the session",
+        "Sign the JWT with a stronger algorithm",
+        "Move the JWT from localStorage to sessionStorage",
+      ],
+      answer: 1,
+      why: "Only a per-request lookup gives immediate revocation; a server session delete does it in one step and also takes the credential out of script reach. A 1-hour token still works for up to an hour after the account is disabled, and sessionStorage is as readable by XSS as localStorage.",
+    },
+    {
+      q: "An internal API accepts any token signed by the company's identity provider and checks only signature and expiry. What can go wrong?",
+      options: [
+        "Nothing, because the signature proves the token came from the provider",
+        "Tokens expire too quickly for long requests",
+        "A token issued for a different client or API, including an ID token, is accepted here",
+        "The API cannot read the user's email address",
+      ],
+      answer: 2,
+      why: "The provider signs tokens for every client and API it serves. Without checking aud (and iss), this API accepts tokens meant for something else, which is the classic ID-token-as-API-key bug.",
+    },
+    {
+      q: "A login page sees a spike of failed logins from thousands of IP addresses, each trying a different username once with a plausible password. What is this, and which defence matters most?",
+      options: [
+        "Credential stuffing; MFA and breached-password checks, because the attacker often has the correct password",
+        "Brute force; raise the Argon2id memory cost",
+        "Credential stuffing; lock each account after three failures",
+        "Password spraying; force all users to change passwords monthly",
+      ],
+      answer: 0,
+      why: "Leaked pairs replayed one per account are credential stuffing. A slower hash does not help when the guess is right, and per-account lockout never triggers on a single attempt while letting attackers lock out real users. NIST 800-63B-4 forbids forced periodic changes.",
+    },
+    {
+      q: "A user enters an authenticator-app code on a pixel-perfect copy of your login page. Why would a passkey have stopped the attack when the code did not?",
+      options: [
+        "Passkeys expire faster than six-digit codes",
+        "The browser only lets the passkey sign for your domain, and the signed data includes the real origin",
+        "Passkeys are encrypted with TLS",
+        "The fake site cannot display the passkey prompt",
+      ],
+      answer: 1,
+      why: "WebAuthn credentials are scoped to the relying party id and the browser enforces it, so the phishing domain cannot get a signature your server will accept. A typed code is just a string that a proxy can relay within its validity window.",
+    },
+    {
+      q: "A single-page app talks only to its own backend and calls two internal APIs. The team proposes the implicit flow because it needs no backend changes. What do you recommend?",
+      options: [
+        "Implicit flow with tokens kept in memory only",
+        "The resource owner password grant, since it is first-party",
+        "Authorization code flow with PKCE, run by a backend for frontend that keeps tokens server-side",
+        "Implicit flow, but with a 5-minute token lifetime",
+      ],
+      answer: 2,
+      why: "RFC 9700 says clients should not use the implicit flow and must not use the password grant. RFC 10017 strongly recommends a BFF for business apps, which also keeps tokens out of reach of page scripts.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700). The current rules for PKCE, refresh token rotation, audience restriction and deprecated grants.
+- [RFC 10017: OAuth 2.0 for Browser-Based Applications](https://www.rfc-editor.org/rfc/rfc10017). The BFF, token-mediating backend and browser-only patterns, ranked, with token storage analysis.
+- [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). Current Argon2id, scrypt, bcrypt and PBKDF2 parameters and how to migrate old hashes.
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html). Password rules, authenticator assurance levels and what counts as phishing-resistant.
+- [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/), W3C. The passkey protocol, including relying party scoping and the signed client data.
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html). The ID token, its required claims and how a client must validate it.

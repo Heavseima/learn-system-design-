@@ -1,0 +1,395 @@
+export const reviewed = "2026-12";
+
+The order service is going to production next sprint, and the security review came back with two lines: anyone can read any order, and anyone can delete one. The ask is that reads need a signed-in user, deletes need an administrator, and the mobile team gets status codes it can act on: 401 means "send credentials", 403 means "you may not".
+
+By the end you will have that running: one `SecurityFilterChain` bean, two in-memory users with hashed passwords, a method-level guard on delete, a CORS policy, and `curl` showing 401, 403 and 200 from your own machine. More useful than the config itself, you will know which filter produced each status, so the next surprise takes minutes rather than an afternoon. Written against Spring Boot 4.2 and Spring Security 7.2 on Java 25, starting from the order service built in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
+
+## What the starter does before you write a line
+
+Add `spring-boot-starter-security` and restart. With no configuration of your own, Spring Boot applies a default that locks everything:
+
+- **Every request needs authentication**, including `GET /orders/1` and Boot's own `/error` page.
+- **One user exists**, named `user`, with a random password printed at startup. It is regenerated on every start.
+- **Form login and HTTP Basic are both on.** A browser asking for HTML is redirected (302) to a generated `/login` page; `curl` gets a 401 with a `WWW-Authenticate: Basic` header.
+- **CSRF protection is on**, so every POST, PUT, PATCH and DELETE needs a CSRF token, even with a valid password.
+- **Response headers are added**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-cache, no-store`.
+
+The startup log says so:
+
+```text
+WARN  .s.a.UserDetailsServiceAutoConfiguration :
+Using generated security password: 3a5ee77f-607f-4d08-99e7-d0d9f8022837
+This generated password is for development use only. Your security configuration must be updated before running your application in production.
+```
+
+That default is a safe floor, not a design. It backs off as soon as you define your own `SecurityFilterChain` or `UserDetailsService` bean, which is what the rest of this lesson does.
+
+## Following a request through the filter chain
+
+Spring Security is a set of servlet filters that run before `DispatcherServlet`. None of it touches your controller; by the time `OrderController.get` runs, the decision has been made.
+
+<ArchDiagram
+  title="Spring Security on the servlet request path"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "proxy", label: "DelegatingFilterProxy", kind: "gateway", col: 2, row: 2, note: "a Tomcat filter" },
+    { id: "chain", label: "FilterChainProxy", kind: "gateway", col: 3, row: 2, note: "first match wins" },
+    { id: "context", label: "SecurityContextHolder", kind: "cache", col: 2, row: 1, note: "ThreadLocal" },
+    { id: "authn", label: "BasicAuthentication Filter", kind: "service", col: 3, row: 1 },
+    { id: "manager", label: "ProviderManager", kind: "service", col: 4, row: 1 },
+    { id: "provider", label: "DaoAuthentication Provider", kind: "service", col: 5, row: 1, note: "users + encoder" },
+    { id: "etf", label: "ExceptionTranslation Filter", kind: "service", col: 4, row: 2, note: "401 or 403" },
+    { id: "authz", label: "AuthorizationFilter", kind: "service", col: 5, row: 2, note: "URL rules" },
+    { id: "app", label: "OrderController", kind: "service", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "proxy", label: "HTTP", both: true },
+    { from: "proxy", to: "chain", label: "delegate", both: true },
+    { from: "chain", to: "authn", label: "filter", both: true },
+    { from: "authn", to: "context", label: "store" },
+    { from: "authn", to: "manager", label: "verify", both: true },
+    { from: "manager", to: "provider", label: "check", both: true },
+    { from: "chain", to: "etf", label: "next", both: true },
+    { from: "etf", to: "authz", label: "next", both: true },
+    { from: "authz", to: "app", label: "allowed", both: true },
+  ]}
+  steps={[
+    { title: "Authenticated read", text: "BasicAuthenticationFilter decodes the header and asks the ProviderManager, whose DaoAuthenticationProvider loads alice and checks the password hash. The result goes into the SecurityContextHolder, AuthorizationFilter finds ROLE_USER, and the controller runs.", path: ["client", "proxy", "chain", "authn", "manager", "provider", "manager", "authn", "context", "authn", "chain", "etf", "authz", "app", "authz", "etf", "chain", "proxy", "client"] },
+    { title: "No credentials: 401", text: "With no Authorization header the authentication filter does nothing and the request continues as anonymous. AuthorizationFilter denies it, and ExceptionTranslationFilter sees an unauthenticated caller, so it calls the entry point: 401 with WWW-Authenticate.", path: ["client", "proxy", "chain", "authn", "chain", "etf", "authz", "etf", "chain", "proxy", "client"] },
+    { title: "Wrong role: 403", text: "alice authenticates, but DELETE needs ROLE_ADMIN. AuthorizationFilter throws AccessDeniedException; this time the caller is authenticated, so ExceptionTranslationFilter calls the AccessDeniedHandler: 403.", path: ["client", "proxy", "chain", "authn", "manager", "provider", "manager", "authn", "chain", "etf", "authz", "etf", "chain", "proxy", "client"] },
+  ]}
+  caption="Authentication and authorization are separate filters. The 401 or 403 is decided by ExceptionTranslationFilter, from whether the caller was authenticated when access was denied."
+/>
+
+The pieces, in the order a request meets them:
+
+**`DelegatingFilterProxy`** is the one filter Tomcat knows about. The servlet container registers filters before Spring's beans exist, so this proxy looks up the real filter bean (`springSecurityFilterChain`) lazily and delegates to it.
+
+**`FilterChainProxy`** holds a list of `SecurityFilterChain` beans and runs the first one whose request matcher fits. An application can have one chain for `/actuator/**` and another for everything else; the order of the beans matters because only the first match runs. It also clears the security context at the end of the request, so a pooled thread never carries one user's identity into the next request.
+
+**The authentication filters** (`BasicAuthenticationFilter`, `UsernamePasswordAuthenticationFilter`, and in [the next lesson](/learn/spring-production/jwt-and-oauth2) `BearerTokenAuthenticationFilter`) extract credentials and hand them to the **`AuthenticationManager`**. The usual implementation, `ProviderManager`, asks each `AuthenticationProvider` in turn. `DaoAuthenticationProvider` loads the user from a `UserDetailsService` and compares the password through a `PasswordEncoder`. Success produces an `Authentication` holding the principal and its granted authorities.
+
+**`SecurityContextHolder`** is where that `Authentication` lives for the rest of the request. By default it is a `ThreadLocal`, which is why the identity is visible anywhere on the request thread and invisible on any other: work handed to an [`@Async` executor](/learn/spring-production/async-scheduling-and-messaging) runs with no user unless you propagate it. Form login also saves the context in the HTTP session so the next request finds it; HTTP Basic and bearer tokens authenticate again on every request.
+
+**`ExceptionTranslationFilter`** wraps everything after it. When an `AccessDeniedException` or `AuthenticationException` comes back up, it asks one question: was the caller authenticated? If not, it calls the `AuthenticationEntryPoint` (401 plus a challenge, or a redirect to a login page). If so, it calls the `AccessDeniedHandler` (403). **`AuthorizationFilter`** is last, and evaluates your URL rules against the authorities in the context.
+
+To see the chain your configuration produced, run once with `logging.level.org.springframework.security=DEBUG`. The default chain logs sixteen filters, from `DisableEncodeUrlFilter` to `AuthorizationFilter`.
+
+## One SecurityFilterChain bean, in the lambda DSL
+
+Spring Security 7 accepts only the lambda DSL. `WebSecurityConfigurerAdapter` was removed in 6.0; the chained `.and()` style and `authorizeRequests` are gone in 7.0; `AntPathRequestMatcher` and `MvcRequestMatcher` were replaced by `PathPatternRequestMatcher`, which `requestMatchers("/orders/**")` now uses for you. If a tutorial shows any of those, it predates the version you are running.
+
+Create `SecurityConfig.java`. The first block holds the filter chain:
+
+```java
+package com.example.orders;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.crypto.factory.PasswordEncoderFactories;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.provisioning.InMemoryUserDetailsManager;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+@EnableMethodSecurity
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/error").permitAll()
+                .requestMatchers(HttpMethod.DELETE, "/orders/**").hasRole("ADMIN")
+                .requestMatchers("/orders/**").hasRole("USER")
+                .anyRequest().denyAll())
+            .httpBasic(Customizer.withDefaults())
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .csrf(csrf -> csrf.disable())
+            .cors(Customizer.withDefaults());
+        return http.build();
+    }
+```
+
+Each call adds or configures filters. Because `formLogin` is not called, there is no login page and no redirect: an API should answer 401, not 302 to HTML. `STATELESS` stops Spring Security creating a session, so no `JSESSIONID` cookie appears. `cors` inserts a `CorsFilter` that uses the bean in the CORS section below.
+
+**Rules are checked top to bottom and the first match decides.** That is why the `DELETE` rule sits above the general `/orders/**` rule. Swap them and `DELETE /orders/1` matches `hasRole("USER")` first, so any user may delete. The final `anyRequest().denyAll()` makes a forgotten path a 403 rather than an open door.
+
+`/error` is permitted because Boot forwards every error to it, and that forward passes through the authorization rules again. Without the permit, a `NullPointerException` in the controller reached `curl` as a 403 from `denyAll()` instead of a 500 when this lesson was tested. Permitting it gives clients the real status and Boot's JSON error body.
+
+## Users and passwords
+
+The second block of `SecurityConfig.java` closes the class:
+
+```java
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return PasswordEncoderFactories.createDelegatingPasswordEncoder();
+    }
+
+    @Bean
+    UserDetailsService users(PasswordEncoder encoder) {
+        var alice = User.withUsername("alice")
+                .password(encoder.encode("alice-pw"))
+                .roles("USER")
+                .build();
+        var bob = User.withUsername("bob")
+                .password(encoder.encode("bob-pw"))
+                .roles("USER", "ADMIN")
+                .build();
+        return new InMemoryUserDetailsManager(alice, bob);
+    }
+}
+```
+
+Defining a `UserDetailsService` bean switches off the generated `user`. `roles("USER")` stores the authority `ROLE_USER`, and `hasRole("USER")` checks for exactly that string, so the prefix is added on both sides. In-memory users are for this lesson; real users come from an identity provider ([JWT and OAuth 2](/learn/spring-production/jwt-and-oauth2)) or a JDBC-backed `UserDetailsService`.
+
+The delegating encoder writes the algorithm in front of the hash, so stored passwords say how to check them:
+
+```text
+{bcrypt}$2a$10$sgu4hl8W5tsDNVtRRiZ4ueKjkZnoC.9N5RFCNLl8Eq3eldVyoDo2q
+```
+
+`$2a$10$` is bcrypt at cost 10: 2 to the power 10 rounds, slow on purpose so a stolen table is expensive to crack. When the default algorithm changes in a future release, new hashes use the new one and old `{bcrypt}` hashes keep verifying, and `upgradeEncoding` tells you which ones to re-hash at the next successful login. A stored password with no `{id}` prefix fails at login time, not startup, with a 500 and this in the log:
+
+```text
+java.lang.IllegalArgumentException: Given that there is no default password encoder configured, each password must have a password encoding prefix. Please either prefix this password with '{noop}' or set a default password encoder in `DelegatingPasswordEncoder`.
+```
+
+## Method security: the rule that travels with the code
+
+URL rules protect HTTP entry points. The delete operation can also be reached from a message listener, a scheduled job or another controller someone adds next quarter. `@EnableMethodSecurity` on `SecurityConfig` turns on `@PreAuthorize`, which wraps the bean in a proxy that checks an expression before the method runs.
+
+In `OrderService.java`, add the import and annotate `delete`:
+
+```java
+import org.springframework.security.access.prepost.PreAuthorize;
+
+    @PreAuthorize("hasRole('ADMIN')")
+    public boolean delete(long id) {
+        return orders.deleteById(id);
+    }
+```
+
+A denied call throws `AuthorizationDeniedException`, a subclass of `AccessDeniedException`, so on an HTTP request it travels back to `ExceptionTranslationFilter` and becomes a 403. In testing, swapping the two URL rules let alice through the filter chain, and the `@PreAuthorize` check still returned 403 with `Failed to authorize ReflectiveMethodInvocation: public boolean com.example.orders.OrderService.delete(long)` in the debug log. That is the argument for both layers: URL rules for the broad shape, method rules on the operations that matter. The usual proxy caveat applies: a call from inside `OrderService` to its own `delete` skips the check. [Authorization](/learn/security/authorization) covers when roles stop being enough and you need attributes or relationships.
+
+## CSRF, CORS, and the difference between 401 and 403
+
+**CSRF** is an attack on browsers. A page on another site submits a form to your API, and the browser attaches whatever it attaches automatically: session cookies, and also HTTP Basic credentials it has cached. The CSRF token defeats it because the attacker's page cannot read the token. Spring Security's guidance is to keep CSRF on for anything a browser user can reach, and to disable it only for services used by non-browser clients. "Stateless" is not the test: a self-contained auth cookie is still sent automatically. The test is whether the credential travels by itself. A bearer token that your JavaScript puts in the `Authorization` header does not, so a pure token API can disable CSRF. This lesson disables it because HTTP Basic here stands in for the bearer tokens of the next lesson and only `curl` calls it.
+
+**CORS** is not a security control for your server; it tells browsers which other origins may read your responses. A single-page app on `https://shop.example.com` calling `https://api.example.com` needs it, and the preflight `OPTIONS` request carries no credentials, so CORS must run before authentication. `http.cors(...)` puts `CorsFilter` early in the chain. Create `CorsConfig.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Duration;
+import java.util.List;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+
+@Configuration
+class CorsConfig {
+
+    @Bean
+    CorsConfigurationSource corsConfigurationSource() {
+        var config = new CorsConfiguration();
+        config.setAllowedOrigins(List.of("https://shop.example.com"));
+        config.setAllowedMethods(List.of("GET", "POST", "DELETE"));
+        config.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+        config.setMaxAge(Duration.ofHours(1));
+        var source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/orders/**", config);
+        return source;
+    }
+}
+```
+
+A preflight from that origin gets 200 with `Access-Control-Allow-Origin: https://shop.example.com`; from any other origin it gets 403 and the body `Invalid CORS request`.
+
+**401 and 403** mean different things to a client. 401 Unauthorized means "I do not know who you are": RFC 9110 requires a `WWW-Authenticate` header saying how to authenticate, and the right client response is to get credentials or refresh a token. 403 Forbidden means "I know who you are and the answer is no": retrying with the same credentials will not help. A client that refreshes its token on every 403 is a client in a loop.
+
+| Choice | Consequence |
+| --- | --- |
+| No `SecurityFilterChain` bean | Boot's default: everything authenticated, form login, generated password |
+| `formLogin` on an API | Unauthenticated JSON clients may get a 302 to an HTML page instead of 401 |
+| `STATELESS` session policy | No session, no `JSESSIONID`; credentials on every request |
+| `csrf.disable()` | Safe only when no browser sends credentials automatically |
+| `/error` not permitted | Errors reach the client with the wrong status (a 500 as 403, a CSRF 403 as 401) |
+| `anyRequest().denyAll()` last | New endpoints are closed until someone writes a rule |
+| `@EnableMethodSecurity` | `@PreAuthorize` works; without it the annotation is silently ignored |
+
+<Callout kind="production">
+Teams that pass security review keep the rules in one `SecurityConfig` class and add a test per rule that asserts the 401, the 403 and the 200. The rules are short; the regressions come from a new endpoint that nobody wrote a rule for, which is what `denyAll()` at the end catches.
+</Callout>
+
+## Hands-on
+
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25 and `curl`.
+
+1. Add the starter and its test support to `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security-test</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+2. Start the service with no configuration and find the generated password in the log. Try a read: you get `401` with `WWW-Authenticate: Basic realm="Realm"`. Stop the service.
+
+```bash
+./mvnw spring-boot:run
+```
+
+3. Add `SecurityConfig.java` (its two blocks in order), `CorsConfig.java`, and the `@PreAuthorize` change to `OrderService.java`, all from the sections above. Start the service again; there is no generated password this time.
+
+4. Call without credentials, then with a wrong password:
+
+```bash
+curl -i localhost:8080/orders/1
+curl -s -u alice:wrong localhost:8080/orders/1
+```
+
+```text
+HTTP/1.1 401
+Vary: Origin
+Vary: Access-Control-Request-Method
+Vary: Access-Control-Request-Headers
+WWW-Authenticate: Basic realm="Realm", charset="UTF-8"
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 0
+Cache-Control: no-cache, no-store, max-age=0, must-revalidate
+Pragma: no-cache
+Expires: 0
+X-Frame-Options: DENY
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Sat, 05 Dec 2026 17:44:30 GMT
+
+{"timestamp":"2026-12-05T17:44:30.159Z","status":401,"error":"Unauthorized","path":"/orders/1"}
+{"timestamp":"2026-12-05T17:44:30.377Z","status":401,"error":"Unauthorized","path":"/orders/1"}
+```
+
+5. Create an order and read it as alice, then try to delete it as alice and as bob. `-w` prints the status after the body:
+
+```bash
+curl -s -u alice:alice-pw -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl -s -u alice:alice-pw localhost:8080/orders/1 -w ' %{http_code}\n'
+curl -s -u alice:alice-pw -X DELETE localhost:8080/orders/1 -w ' %{http_code}\n'
+curl -s -u bob:bob-pw -X DELETE localhost:8080/orders/1 -w ' %{http_code}\n'
+```
+
+```text
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:44:30.525194907Z"}
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:44:30.525194907Z"} 200
+{"timestamp":"2026-12-05T17:44:30.702Z","status":403,"error":"Forbidden","path":"/orders/1"} 403
+ 204
+```
+
+6. Send a CORS preflight from the allowed origin and look for `Access-Control-Allow-Origin` in the response; repeat with `Origin: https://evil.example.net` and get `403`:
+
+```bash
+curl -i -X OPTIONS localhost:8080/orders/1 -H 'Origin: https://shop.example.com' -H 'Access-Control-Request-Method: DELETE'
+```
+
+7. Swap the two `/orders/**` rules in `SecurityConfig`, restart, create an order, and delete it as alice. You still get 403, this time from `@PreAuthorize`. Put the rules back.
+
+## Common mistakes
+
+**A POST with valid credentials returns 401.** Symptom: `curl -u user:... -X POST` gets 401 with an empty body, and the debug log shows `Invalid CSRF token found` then `Securing GET /error`. `CsrfFilter` runs before `BasicAuthenticationFilter`, so it rejected the request with 403 before the password was ever checked; Boot forwarded to `/error`, which required authentication from a caller who was still anonymous. Fix: permit `/error`, then decide about CSRF on purpose.
+
+**Rules in the wrong order.** Symptom: a user without `ADMIN` deletes orders, because a broad `/orders/**` rule above the specific `DELETE` rule matched first. Fix: most specific rules first, and a test per rule.
+
+**`hasRole("ROLE_ADMIN")`.** Symptom: startup fails with `ROLE_ADMIN should not start with ROLE_ since ROLE_ is automatically prepended when using hasAnyRole`, or, with `hasAuthority("ADMIN")` against a user built with `roles("ADMIN")`, a 403 for a real admin. Fix: `hasRole("ADMIN")` with `roles("ADMIN")`, or `hasAuthority("ROLE_ADMIN")`.
+
+**Passwords without an encoding prefix.** Symptom: the first login returns 500 with `each password must have a password encoding prefix`. Fix: store `encoder.encode(...)` output; for a legacy table, prefix the existing hashes with their `{id}`.
+
+**`@PreAuthorize` that does nothing.** Symptom: everyone can call the method. Either `@EnableMethodSecurity` is missing, or the call comes from inside the same class and never passes through the proxy. Fix: enable it, and call secured methods through the bean.
+
+**A login page in an API.** Symptom: the mobile client receives `302` and a `Location: /login` instead of 401. Fix: no `formLogin` on the API chain, or a separate chain for browser pages.
+
+## Checklist
+
+- [ ] A `SecurityFilterChain` bean exists; nothing relies on Boot's generated user.
+- [ ] Rules run from most to least specific and end with `anyRequest().denyAll()` or `authenticated()`.
+- [ ] `/error` is permitted, and clients see real 403 and 500 statuses.
+- [ ] Passwords are stored through the delegating encoder; no `{noop}` outside tests.
+- [ ] CSRF is enabled for anything a browser can reach with automatic credentials, and the reason for any `csrf.disable()` is written next to it.
+- [ ] CORS allows named origins only, never `*` together with credentials.
+- [ ] Destructive service methods carry `@PreAuthorize`, and `@EnableMethodSecurity` is on.
+- [ ] Tests assert 401, 403 and 200 for every rule.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A client calls DELETE /orders/7 as bob, who has ROLE_USER only. The rules are: requestMatchers(\"/orders/**\").hasRole(\"USER\"), then requestMatchers(HttpMethod.DELETE, \"/orders/**\").hasRole(\"ADMIN\"). No method security. What happens?",
+      options: [
+        "403, because the DELETE rule is more specific",
+        "The order is deleted, because the first matching rule allows ROLE_USER",
+        "Startup fails with an error about overlapping rules",
+        "401, because bob lacks the role",
+      ],
+      answer: 1,
+      why: "authorizeHttpRequests evaluates rules in order and stops at the first match. Specificity does not reorder them. A 401 would mean bob was not authenticated, which he was.",
+    },
+    {
+      q: "With the starter added and no other configuration, curl -u user:<generated password> -X POST /orders returns 401 with an empty body. GET works. Why?",
+      options: [
+        "The generated user has read-only rights",
+        "HTTP Basic only works for GET",
+        "CSRF rejected the POST with 403, and the forward to /error was itself unauthenticated, so the client saw 401",
+        "The password expired after the first request",
+      ],
+      answer: 2,
+      why: "CSRF is on by default, curl sent no token, and CsrfFilter runs before the Basic filter, so the caller is still anonymous. The 403 is forwarded to /error, which also needs authentication, and the anonymous caller gets 401. Permitting /error reveals the real 403.",
+    },
+    {
+      q: "A single-page app stores a JWT in memory and sends it in the Authorization header. The team wants to disable CSRF on the API. Another team uses HTTP Basic from a browser page. Who can safely disable CSRF?",
+      options: [
+        "Both, since both APIs are stateless",
+        "Neither; CSRF must always stay on",
+        "Only the HTTP Basic team, since Basic is not a cookie",
+        "Only the bearer token team, since browsers never attach that header on their own",
+      ],
+      answer: 3,
+      why: "CSRF works by riding credentials the browser sends automatically. Browsers cache and resend Basic credentials, so that API stays vulnerable even though it is stateless. A header that your code sets explicitly cannot be forged by another site.",
+    },
+    {
+      q: "Your mobile client refreshes its access token whenever it gets 401 or 403. After a role change, a user hammers the token endpoint. What is wrong?",
+      options: [
+        "The client should treat 403 as final for those credentials; refreshing the token does not add a role",
+        "The server should return 401 for missing roles",
+        "The token endpoint needs rate limiting and nothing else",
+      ],
+      answer: 0,
+      why: "403 means the caller is known and not permitted. A new token for the same user carries the same authorities. Changing the server to send 401 would break the meaning of both codes.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Servlet architecture](https://docs.spring.io/spring-security/reference/servlet/architecture.html), Spring Security reference. `DelegatingFilterProxy`, `FilterChainProxy`, multiple chains and `ExceptionTranslationFilter`, as drawn above.
+- [Authorize HTTP requests](https://docs.spring.io/spring-security/reference/servlet/authorization/authorize-http-requests.html), Spring Security reference. Rule ordering, request matchers and the authorization managers behind `hasRole`.
+- [Cross Site Request Forgery](https://docs.spring.io/spring-security/reference/features/exploits/csrf.html), Spring Security reference. When to use CSRF protection, and why stateless and Basic-authenticated apps are not automatically safe.
+- [Password storage](https://docs.spring.io/spring-security/reference/features/authentication/password-storage.html), Spring Security reference. `DelegatingPasswordEncoder`, the `{id}` format and choosing a work factor.
+- [Spring Boot security](https://docs.spring.io/spring-boot/reference/web/spring-security.html), Spring Boot reference. What the auto-configuration sets up and when it backs off.
+- [Authentication](/learn/security/authentication), the design lesson on sessions, tokens and OAuth, for choosing what replaces HTTP Basic.

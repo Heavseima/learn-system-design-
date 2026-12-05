@@ -27,41 +27,41 @@ export default function MarketingLayout({ children }: { children: ReactNode }) {
       </a>
       <header className={styles.navWrap}>
         <div className="container">
-        <nav className={styles.nav} aria-label="Main">
-          <Link href="/" className={styles.wordmark} aria-label={`${site.name} home`}>
-            {site.name}
-          </Link>
-          <ul className={styles.navLinks}>
-            {sections.map((section) => (
-              <li key={section.href}>
-                <Link href={section.href}>{section.label}</Link>
-              </li>
-            ))}
-          </ul>
-          <div className={styles.navTools}>
-            <SheetToggle />
-            <Link href="/sign-in" className={styles.navAction}>
-              Sign in
+          <nav className={styles.nav} aria-label="Main">
+            <Link href="/" className={styles.wordmark} aria-label={`${site.name} home`}>
+              {site.name}
             </Link>
-          </div>
-          {/* Under 60rem the links fold into a disclosure that works without script. */}
-          <details className={styles.menu}>
-            <summary>Menu</summary>
-            <ul>
+            <ul className={styles.navLinks}>
               {sections.map((section) => (
                 <li key={section.href}>
                   <Link href={section.href}>{section.label}</Link>
                 </li>
               ))}
-              <li>
-                <Link href="/sign-in">Sign in</Link>
-              </li>
-              <li className={styles.menuSheet}>
-                <SheetToggle />
-              </li>
             </ul>
-          </details>
-        </nav>
+            <div className={styles.navTools}>
+              <SheetToggle />
+              <Link href="/sign-in" className={styles.navAction}>
+                Sign in
+              </Link>
+            </div>
+            {/* Under 60rem the links fold into a disclosure that works without script. */}
+            <details className={styles.menu}>
+              <summary>Menu</summary>
+              <ul>
+                {sections.map((section) => (
+                  <li key={section.href}>
+                    <Link href={section.href}>{section.label}</Link>
+                  </li>
+                ))}
+                <li>
+                  <Link href="/sign-in">Sign in</Link>
+                </li>
+                <li className={styles.menuSheet}>
+                  <SheetToggle />
+                </li>
+              </ul>
+            </details>
+          </nav>
         </div>
       </header>
 

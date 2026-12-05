@@ -103,9 +103,9 @@ function NodeMark({ node, dim }: { node: DiagramNode; dim: boolean }) {
  * A declarative architecture drawing with optional step-through paths.
  * Rendered on the server as plain SVG; the steps are progressive enhancement.
  */
-export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], caption }: ArchDiagramProps) {
+export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], caption, initialStep }: ArchDiagramProps) {
   const uid = useId();
-  const [active, setActive] = useState<number | null>(null);
+  const [active, setActive] = useState<number | null>(initialStep ?? null);
 
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const cols = Math.max(...nodes.map((n) => n.col), ...groups.map((g) => g.col + g.cols - 1));

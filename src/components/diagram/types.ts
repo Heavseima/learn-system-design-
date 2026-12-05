@@ -74,6 +74,8 @@ export interface ArchDiagramProps {
   steps?: DiagramStep[];
   /** One sentence under the drawing saying what to notice. */
   caption?: string;
+  /** Index of a step to open on. Leave unset in lessons: the reader picks. */
+  initialStep?: number;
 }
 
 export interface SequenceMessage {

@@ -148,27 +148,36 @@ export interface TailConfig {
   seed: number;
 }
 
-/** The calls one request makes. Each request has its own generator, so any one can be redrawn on its own. */
-export function callsFor(config: TailConfig, index: number): Call[] {
-  const dist = fit(config.p50, config.p99);
-  const d = config.hedge ? quantileOf(dist, HEDGE_QUANTILE[config.hedge]) : Infinity;
-  const next = rng((config.seed * 2654435761 + index * 40503) >>> 0);
-  const calls: Call[] = [];
-  for (let i = 0; i < config.n; i++) {
+/** Fill one request's original and spare-duplicate latencies. Each request has its own generator, so any one can be redrawn alone. */
+function draw(dist: Lognormal, seed: number, index: number, n: number, first: Float64Array, second: Float64Array) {
+  const next = rng((seed * 2654435761 + index * 40503) >>> 0);
+  for (let i = 0; i < n; i++) {
     // Box-Muller: two independent normals, one for the original and one for a possible duplicate.
     const r = Math.sqrt(-2 * Math.log(1 - next()));
     const theta = 2 * Math.PI * next();
-    const first = round(Math.exp(dist.mu + dist.sigma * r * Math.cos(theta)));
-    const second = round(Math.exp(dist.mu + dist.sigma * r * Math.sin(theta)));
-    const duplicate = first > d ? second : null;
-    calls.push({ first, duplicate, done: duplicate === null ? first : Math.min(first, d + duplicate) });
+    first[i] = round(Math.exp(dist.mu + dist.sigma * r * Math.cos(theta)));
+    second[i] = round(Math.exp(dist.mu + dist.sigma * r * Math.sin(theta)));
   }
-  return calls;
+}
+
+const hedgeDelay = (dist: Lognormal, hedge: HedgeAt | null) => (hedge ? quantileOf(dist, HEDGE_QUANTILE[hedge]) : Infinity);
+
+/** The calls one request makes, for drawing. */
+export function callsFor(config: TailConfig, index: number): Call[] {
+  const dist = fit(config.p50, config.p99);
+  const d = hedgeDelay(dist, config.hedge);
+  const first = new Float64Array(config.n);
+  const second = new Float64Array(config.n);
+  draw(dist, config.seed, index, config.n, first, second);
+  return Array.from(first, (f, i) => {
+    const duplicate = f > d ? second[i] : null;
+    return { first: f, duplicate, done: duplicate === null ? f : Math.min(f, d + duplicate) };
+  });
 }
 
 export interface TailRun {
   requests: number;
-  /** Sorted latencies of single backend calls (each request's first call). */
+  /** Sorted latencies of single backend calls (the first few calls of every request). */
   single: Float64Array;
   /** Sorted request latencies waiting for all N, without hedging. */
   all: Float64Array;
@@ -185,34 +194,42 @@ export interface TailRun {
 }
 
 /** Enough requests for a stable p99.9 while keeping the total calls bounded for smooth slider drags. */
-export const requestsFor = (n: number) => Math.max(2000, Math.min(20000, Math.floor(300000 / n)));
+export const requestsFor = (n: number) => Math.max(2000, Math.min(20000, Math.floor(200000 / n)));
 
 export function simulate(config: TailConfig): TailRun {
   const { n, k } = config;
   const requests = requestsFor(n);
-  const threshold = quantileOf(fit(config.p50, config.p99), 0.99);
-  const single = new Float64Array(requests);
+  // Several calls per request for the single-backend sample, so its p99.9 rests on at least 20,000 draws.
+  const perRequest = Math.min(n, Math.ceil(20000 / requests));
+  const single = new Float64Array(requests * perRequest);
   const all = new Float64Array(requests);
   const hedged = config.hedge ? new Float64Array(requests) : null;
   const kOfN = new Float64Array(requests);
   const drawn = new Float64Array(requests);
   const firsts = new Float64Array(n);
+  const threshold = quantileOf(fit(config.p50, config.p99), 0.99);
   let slow = 0;
   let duplicates = 0;
+  const dist = fit(config.p50, config.p99);
+  const d = hedgeDelay(dist, config.hedge);
+  const second = new Float64Array(n);
   for (let i = 0; i < requests; i++) {
-    const calls = callsFor(config, i);
+    draw(dist, config.seed, i, n, firsts, second);
     let max = 0;
     let maxDone = 0;
     let anySlow = false;
     for (let j = 0; j < n; j++) {
-      const c = calls[j];
-      firsts[j] = c.first;
-      if (c.first > max) max = c.first;
-      if (c.done > maxDone) maxDone = c.done;
-      if (c.first > threshold) anySlow = true;
-      if (c.duplicate !== null) duplicates++;
+      const f = firsts[j];
+      if (f > max) max = f;
+      if (f > threshold) anySlow = true;
+      let done = f;
+      if (f > d) {
+        duplicates++;
+        done = Math.min(f, d + second[j]);
+      }
+      if (done > maxDone) maxDone = done;
     }
-    single[i] = calls[0].first;
+    for (let j = 0; j < perRequest; j++) single[i * perRequest + j] = firsts[j];
     all[i] = max;
     if (hedged) hedged[i] = maxDone;
     kOfN[i] = k >= n ? max : firsts.sort()[k - 1];

@@ -1,0 +1,271 @@
+export const reviewed = "2026-12";
+
+Your team ships a "summarise this support ticket" button. In staging it answers in about 3 seconds and costs nothing worth mentioning. In the first week of production the p99 is 40 seconds, the provider starts returning 429 every morning at 9:00 when the support floor logs in, one response in a few hundred is not valid JSON and breaks the ticket view, and finance asks why the bill is ten times the estimate.
+
+None of those is a model problem. Each is a familiar distributed-systems problem in an unfamiliar shape: a dependency that is slow, priced per unit of work, rate limited in units you did not plan for, and not guaranteed to give the same answer twice. LLM applications are distributed systems with a slow, costly, non-deterministic dependency. Design them like one.
+
+This lesson lays out the request path of a production LLM feature, names what differs from a normal downstream service and what each difference forces you to build, and gives you the arithmetic to size it in tokens.
+
+## The request path, box by box
+
+A production LLM feature is more than one HTTP call to a model. Seven pieces sit on the path, and each exists because of a failure you would otherwise meet.
+
+- **Client.** Renders a stream of text and must cope with the stream stopping halfway.
+- **Your API.** Authenticates the user, applies product rules and owns the connection to the client.
+- **Orchestration.** The code that decides what calls to make: one model call, a retrieval step then a call, or a loop with tools.
+- **Context assembly.** Builds the prompt from instructions, conversation history, retrieved documents and the user's input, within a token budget.
+- **Model gateway.** The one place that holds provider keys, enforces limits, routes, retries and falls back. It has [its own lesson](/learn/ai-systems/model-gateway).
+- **Model.** A hosted API or your own inference fleet.
+- **Validation.** Checks the output against a schema and against policy before anyone acts on it or sees it.
+
+<ArchDiagram
+  title="Request path of a production LLM feature"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Your API", kind: "service", col: 2, row: 2 },
+    { id: "orch", label: "Orchestration", kind: "service", col: 3, row: 2 },
+    { id: "ctx", label: "Context assembly", kind: "service", col: 3, row: 1 },
+    { id: "store", label: "History and docs", kind: "database", col: 4, row: 1 },
+    { id: "check", label: "Output validation", kind: "service", col: 3, row: 3 },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 4, row: 2 },
+    { id: "primary", label: "Primary model", kind: "model", col: 5, row: 2, note: "TTFT deadline 2 s" },
+    { id: "fallback", label: "Fallback model", kind: "model", col: 5, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "SSE", both: true },
+    { from: "api", to: "orch", label: "call", both: true },
+    { from: "orch", to: "ctx", label: "build", both: true },
+    { from: "ctx", to: "store", label: "read", both: true },
+    { from: "orch", to: "check", label: "check", both: true },
+    { from: "orch", to: "gw", label: "prompt", both: true },
+    { from: "gw", to: "primary", label: "stream", both: true },
+    { from: "gw", to: "fallback", label: "on timeout", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Normal request", text: "Context assembly reads the conversation and documents, the gateway sends the prompt to the primary model, and tokens stream back. Validation checks the output before the API passes it on.", path: ["client", "api", "orch", "ctx", "store", "ctx", "orch", "gw", "primary", "gw", "orch", "check", "orch", "api", "client"] },
+    { title: "Timeout, then fallback", text: "The primary model sends no first token within the 2 s deadline. The gateway abandons it and sends the same request to the fallback model; nothing has reached the user yet, so the retry is invisible apart from the delay.", path: ["client", "api", "orch", "gw", "primary", "gw", "fallback", "gw", "orch", "check", "orch", "api", "client"] },
+    { title: "Blocked output", text: "The model answers, but validation rejects it: the JSON does not match the schema after one repair attempt, or the text quotes another customer's data. The API returns a fixed, safe message and logs the case for review.", path: ["client", "api", "orch", "gw", "primary", "gw", "orch", "check", "orch", "api", "client"] },
+  ]}
+  caption="Everything left of the gateway is ordinary service code you own; the model is one box, and it is the only one you cannot make deterministic."
+/>
+
+Notice where validation sits: between the model and everything that consumes its output. That includes your own code. If the orchestrator executes a tool call or writes to a database because the model said so, validate first.
+
+## What is different about a model dependency
+
+Treat the model like any remote dependency, then adjust for seven properties that a database or a payment API does not have.
+
+| Property | What it looks like | Design consequence |
+| --- | --- | --- |
+| Latency in seconds | Time to first token, then roughly constant time per output token, so total time grows with answer length | Stream to the user; cap output with a max-token limit; set separate deadlines for first token and total time |
+| Cost per token | Input and output tokens are billed separately, output usually at a higher rate | Count tokens per request and per tenant; budget the prompt like memory; attribute cost to features |
+| Non-determinism | The same prompt can give different answers, and a model version change shifts behaviour | Validate every output; test with an eval set, not one example; pin model versions |
+| Rate limits in tokens | Providers limit requests and tokens per minute, per model, per organisation | Plan capacity in tokens; enforce your own per-tenant quotas before the provider does it for you |
+| Finite context window | Prompt plus output must fit a fixed token limit that differs by model | Assemble context to a budget; summarise or retrieve history instead of resending all of it |
+| Untrusted input and output | User text and retrieved documents can carry instructions; output can carry anything | Never let output act without checks; filter what the model can see by the user's permissions |
+| Provider outages and overload | Elevated errors, overload responses and slow streams, outside your control | Timeouts, a fallback model or provider, a circuit breaker, and a degraded mode for the feature |
+
+Two of these deserve a closer look because teams discover them late.
+
+**Latency is proportional to output.** A model generates one token at a time, so a 600-token answer takes roughly twice as long as a 300-token answer from the same model. Your p99 is set by your longest answers, not your slowest network hop. Asking for shorter output is often the cheapest latency fix you have.
+
+**Rate limits count tokens, and providers count them differently.** As of late 2026, OpenAI's rate-limit guide says a request is counted against its token limit using the larger of `max_tokens` and an estimate from the request size, so an oversized `max_tokens` consumes quota you never use. Anthropic's rate-limit documentation says output tokens count as they are produced and `max_tokens` does not factor in, and that tokens read from the prompt cache do not count toward its input limit. Read the current documentation for each provider you call, and set `max_tokens` close to the longest answer you actually want.
+
+<Callout kind="ai">
+A normal service fails loudly: a timeout, a 500, a constraint violation. A model fails quietly as often as loudly: it returns 200 with an answer that is well formed and wrong. Plan for both. The loud failures need timeouts and fallbacks; the quiet ones need validation in the request path and [evals](/learn/ai-systems/evals-and-llm-observability) before release.
+</Callout>
+
+## Tokens are the unit of capacity
+
+Size an LLM feature the way you would size any service, but in tokens per minute and concurrent streams rather than requests per second alone. The figures below are labelled assumptions for illustrative arithmetic, not any provider's prices or speeds.
+
+```text
+Assumptions (illustrative)
+  peak traffic            20 requests/s
+  input per request       3,000 tokens (instructions 800, documents 1,800, user and history 400)
+  output per request      300 tokens
+  time to first token     0.8 s
+  generation speed        60 output tokens/s
+  price                   $3 per million input, $15 per million output tokens
+
+Token rate at peak
+  input   20 * 60 * 3,000 = 3,600,000 tokens/min
+  output  20 * 60 *   300 =   360,000 tokens/min
+
+Latency per request
+  0.8 + 300 / 60 = 5.8 s
+
+Concurrent streams held open (Little's law: rate * time)
+  20 * 5.8 = 116 streams
+
+Cost per request
+  3,000 * 3 / 1,000,000 + 300 * 15 / 1,000,000 = 0.009 + 0.0045 = $0.0135
+```
+
+Three conclusions fall out. If your provider limit for this model were 2 million input tokens a minute, you would be rate limited at peak by input, not output, and the fix is a shorter prompt or prompt caching rather than a shorter answer. Your API must hold over a hundred open streaming connections, which matters for thread pools, load balancer idle timeouts and deploys. And the 1,800 tokens of documents are 60% of the input cost, so retrieval precision is a cost lever as well as a quality one.
+
+<Lab id="llm-cost">Model this workload, then add prompt caching and a cheaper route for short requests and watch token spend and latency move.</Lab>
+
+## Structured output: constrain, then validate anyway
+
+When code consumes the output, ask for JSON against a schema. As of late 2026 the major providers document a way to constrain output to a JSON Schema: OpenAI's Structured Outputs with `strict` enabled, and Anthropic's structured outputs through `output_config.format`. These remove most malformed JSON. They do not remove validation, for three reasons that OpenAI's documentation itself lists: the model can refuse, the response can stop early at the token limit, and the schema cannot express your business rules (an order id that must exist, a refund that must not exceed the order total).
+
+So the pattern is: constrain at the provider when you can, parse and validate in your code always, retry once with the validation error in the prompt, then fall back.
+
+```ts
+const Summary = z.object({
+  category: z.enum(["billing", "bug", "how-to", "other"]),
+  summary: z.string().max(600),
+  orderId: z.string().regex(/^ord_[a-z0-9]{12}$/).nullable(),
+});
+
+async function summarise(ticket: Ticket): Promise<Result> {
+  let messages = buildPrompt(ticket);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const res = await gateway.complete({ route: "ticket-summary", messages, maxTokens: 400 });
+    if (res.stopReason === "max_tokens") return { kind: "fallback", reason: "truncated" };
+    const parsed = Summary.safeParse(tryJson(res.text));
+    if (parsed.success && (await orderExists(parsed.data.orderId))) {
+      return { kind: "ok", value: parsed.data };
+    }
+    // Feed the error back once; a second failure is a signal, not bad luck.
+    messages = [...messages, assistant(res.text), user(`Invalid: ${describe(parsed)}. Return corrected JSON only.`)];
+  }
+  return { kind: "fallback", reason: "invalid_output" };
+}
+```
+
+Count the retries. A retry costs a full second request, so a 5% invalid rate adds about 5% to cost and roughly doubles latency for those requests. If the rate climbs after a model or prompt change, that is a regression your eval set should have caught.
+
+## Streaming back over SSE
+
+At 60 tokens a second, a 300-token answer takes 5 seconds to finish but can start appearing in under one. Streaming does not make the model faster; it moves the user's wait from total time to time to first token. Hosted model APIs commonly stream over Server-Sent Events, and relaying that to the browser as SSE is the natural fit. The trade-offs of SSE against WebSockets are in [Polling, SSE and WebSockets](/learn/foundations/realtime-transports).
+
+Streaming changes four things in your design.
+
+1. **Errors arrive after the 200.** Once the stream starts, the HTTP status is already sent. Anthropic's streaming documentation, for example, notes that an `overloaded_error` can arrive as an `error` event in the middle of a stream. Your own stream to the client needs an in-band error event, and the client must render "the answer stopped" rather than a half sentence that looks complete.
+2. **Retries are only free before the first token.** Before anything reaches the user, the gateway can retry or fall back silently. After that, a retry either restarts the answer in front of the user or needs a continuation request; Anthropic documents capturing the partial response and asking the model to continue.
+3. **Validation and streaming pull against each other.** You cannot validate JSON you have not finished receiving. Buffer structured output and stream only prose. For prose, run cheap checks on each chunk or sentence before forwarding it, and accept that a late block means retracting text the user has already seen.
+4. **Disconnects must cancel upstream.** If the user closes the tab, abort the model call. Otherwise you hold a stream and rate-limit capacity for a reader who has gone.
+
+<Callout kind="production">
+Proxies buffer. A load balancer or reverse proxy that buffers responses turns your stream back into one slow response. Disable response buffering on the streaming route, send a comment line every 15 seconds or so to keep idle timeouts from closing quiet streams, and test the whole path, not just the service.
+</Callout>
+
+## The model is stateless, so you own the conversation
+
+A model call has no memory. Every turn of a chat resends the instructions and as much history as you choose to include. Where that history lives is your decision, and it is a database decision like any other.
+
+The cost grows with the conversation. Assume each turn adds 500 tokens of question and answer:
+
+```text
+history sent on turn n = 500 * (n - 1) tokens
+total history tokens over 10 turns = 500 * (0 + 1 + ... + 9) = 500 * 45 = 22,500
+```
+
+Turn 10 alone resends 4,500 tokens of history. Long conversations get expensive and eventually exceed the context window, so you need a policy: keep the last N turns, summarise older turns into a short running summary, or store turns and retrieve only the relevant ones.
+
+Keep conversation state in your own store, keyed by conversation id and owned by your API: the turns, the model and prompt version that produced each answer, and token counts. Some providers now offer server-side state; as of late 2026 OpenAI documents chaining responses with `previous_response_id` and a Conversations API. Its documentation also notes that the earlier turns in a chain are still billed as input tokens. Provider-held state is a convenience, not a system of record: your fallback model at another provider cannot read it, and your retention and deletion obligations still apply to it.
+
+## Failure modes
+
+Each of these appears in production within weeks of launch. The table names what the user sees, because that is what decides how urgent the fix is.
+
+| Failure | What the user sees | Mitigation |
+| --- | --- | --- |
+| **Provider slow or overloaded** | A spinner that never produces text | Deadline on first token, retry or fall back before streaming starts, circuit breaker |
+| **Rate limited at peak** | Errors at the same time every day | Token-based capacity plan, per-tenant quotas, queue background work, raise limits ahead of launches |
+| **Stream dies midway** | Half an answer that looks finished | In-band error event, client shows "interrupted" with a retry button |
+| **Invalid structured output** | A broken screen or a 500 | Provider schema constraint, validation, one repair retry, then a fallback message |
+| **Truncated output** | A cut-off answer or unparseable JSON | Check the stop reason, set the max-token limit from measured output lengths |
+| **Context overflow** | Errors deep into long conversations | Token budget in context assembly, history summarisation |
+| **Unsafe or leaked content** | Another user's data, or instructions from a document followed | Permission-filtered context, output checks before display, no actions without validation |
+| **Cost runaway** | Nothing, until the invoice | Per-feature and per-tenant budgets with alerts, max-token caps, loop limits in orchestration |
+
+<Callout kind="failure">
+A retry loop around a model call with no attempt limit, no budget and no deadline can spend a month's budget in an afternoon, because each retry is a full-priced request. Bound every retry by attempts and by total time, and make the gateway, not each caller, own the retry policy.
+</Callout>
+
+## Checklist
+
+- [ ] Every model call goes through one gateway, never directly from product code to a provider.
+- [ ] There is a deadline for the first token and a separate one for total time, on every route.
+- [ ] Capacity is planned in input and output tokens per minute at peak, with the arithmetic written down.
+- [ ] `max_tokens` is set per route from measured output lengths.
+- [ ] Every structured output is parsed and validated in code, with one bounded repair retry and a fallback.
+- [ ] The streaming protocol to the client has an in-band error event, and the client renders an interrupted answer as interrupted.
+- [ ] Client disconnects cancel the upstream model call.
+- [ ] Conversation history lives in your own store with a written policy for trimming or summarising it.
+- [ ] Each response is logged with model, prompt version, token counts, latency and cost.
+- [ ] The feature has a degraded mode for when every model route is down.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A ticket summariser's p99 latency doubled after a prompt change. Network and provider status are normal, and time to first token is unchanged. What is the most likely cause?",
+      options: [
+        "The provider moved the model to slower hardware",
+        "The new prompt produces longer answers, and generation time grows with output tokens",
+        "The input prompt got longer, which delays every token equally",
+        "SSE adds overhead per event as answers stream",
+      ],
+      answer: 1,
+      why: "With time to first token unchanged, the extra time is in generation, which scales with output length. A longer input would mostly show up in time to first token, not after it.",
+    },
+    {
+      q: "Your service streams answers over SSE. Two seconds into a stream the provider sends an overload error event. What should happen?",
+      options: [
+        "The gateway silently retries on another model and splices the new answer onto the stream",
+        "Your API returns HTTP 503 to the client",
+        "Your API sends an in-band error event and the client shows the answer as interrupted with a retry option",
+        "The client keeps the partial text as the final answer",
+      ],
+      answer: 2,
+      why: "The 200 status is already sent, so an HTTP error is no longer possible. A silent retry would splice a different answer onto text the user has read; retries are only invisible before the first token.",
+    },
+    {
+      q: "At peak you send 30 requests a second with 4,000 input and 200 output tokens each. Your provider limit is 5 million input and 1 million output tokens a minute. What happens?",
+      options: [
+        "You exceed the output limit first",
+        "You exceed the input limit: 7.2 million input tokens a minute",
+        "Neither limit is reached",
+        "You exceed both limits",
+      ],
+      answer: 1,
+      why: "Input is 30 * 60 * 4,000 = 7.2 million a minute, over the 5 million limit. Output is 30 * 60 * 200 = 360,000, well within its limit. Shrinking or caching the prompt is the fix, not shorter answers.",
+    },
+    {
+      q: "A team proposes storing all chat history only in the provider's server-side conversation object to save engineering time. What is the strongest objection?",
+      options: [
+        "Server-side state makes each call slower",
+        "A fallback model at another provider cannot read it, and your retention and deletion duties still apply",
+        "Server-side state means history is no longer billed",
+        "Providers do not offer server-side state",
+      ],
+      answer: 1,
+      why: "Provider-held state ties every conversation to one provider, which defeats fallback, and you remain responsible for retention and deletion. It also does not make history free: earlier turns are still billed as input.",
+    },
+    {
+      q: "You enable the provider's strict JSON Schema mode. Which check can you now drop from your code?",
+      options: [
+        "None: you still need to handle refusals, truncation at the token limit and business rules",
+        "The check that the order id exists",
+        "The check for the stop reason",
+        "All validation, because the schema is guaranteed",
+      ],
+      answer: 0,
+      why: "Schema constraints apply to completed, non-refused output and cannot express rules like an id existing. A response cut off at the token limit or a refusal still reaches your parser.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Rate limits](https://developers.openai.com/api/docs/guides/rate-limits), OpenAI API documentation. Request and token limits, how a request's tokens are estimated at admission, and retry guidance.
+- [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), Claude API documentation. Input and output token limits, cache-aware counting and the token bucket behind them.
+- [Streaming messages](https://platform.claude.com/docs/en/build-with-claude/streaming), Claude API documentation. The SSE event types, errors inside a stream and recovering a partial response.
+- [Structured model outputs](https://developers.openai.com/api/docs/guides/structured-outputs), OpenAI API documentation. Schema-constrained output and the cases it does not cover: refusals and incomplete responses.
+- [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), WHATWG HTML Standard. The `text/event-stream` format and reconnection rules your relay implements.
+- [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/). The catalogue of risks from treating model input and output as trusted.

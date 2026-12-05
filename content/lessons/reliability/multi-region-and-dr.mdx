@@ -1,0 +1,239 @@
+export const reviewed = "2026-12";
+
+Your order service runs in one cloud region, across three availability zones, with a Postgres primary, two replicas and nightly snapshots. Then the whole region has a bad afternoon. The questions from leadership arrive in this order: how long until customers can order again, and how many orders did we lose? If the honest answers are "we have never restored a snapshot in another region" and "everything since midnight", you have a disaster recovery plan only on paper.
+
+Multiple zones protect you from losing a building. Losing a region, or losing your data to a bad migration or a deleted bucket, needs a different plan, and every step up in protection costs real money and real complexity. This lesson shows you how to get two numbers from the business, pick the cheapest topology that meets them, and find the parts of the plan that will fail on the day.
+
+## Recovery point and recovery time are business numbers
+
+Two targets drive every decision here.
+
+- **Recovery point objective (RPO):** the most data, measured in time, you may lose. An RPO of 5 minutes means that after recovery, writes older than 5 minutes before the failure must be intact.
+- **Recovery time objective (RTO):** the longest the service may be unavailable, from the start of the outage until users are served again.
+
+Engineering does not choose these. The business does, because they are statements about money, contracts and regulators. Your job is to put prices next to the options so the choice is informed. Different data in the same company gets different answers:
+
+| Data | Plausible RPO | Plausible RTO | Why |
+| --- | --- | --- | --- |
+| Payments ledger | Zero acknowledged payments lost | 1 hour | Lost money movements are a legal and accounting problem |
+| Orders | 1 minute | 30 minutes | Lost orders can be reconciled with the payment provider, slowly |
+| Product catalogue | 24 hours | 4 hours | Can be reloaded from supplier feeds |
+| Analytics events | 24 hours | 3 days | Nobody is paged when a dashboard is late |
+
+Then price the options. This is illustrative arithmetic with assumed figures, not a benchmark:
+
+```text
+Assume: lost revenue while down       = $20,000 per hour
+        backup and restore, measured  = 8 h to restore in another region
+        warm standby, measured        = 0.5 h
+        warm standby running cost     = $8,000 per month
+        a region-scale event          = once every 2 years
+
+Avoided loss per event   = (8 - 0.5) h x $20,000   = $150,000
+Expected per year        = $150,000 / 2            = $75,000
+Standby cost per year    = $8,000 x 12             = $96,000
+```
+
+On these assumptions warm standby costs more than the outage it shortens, and a cheaper rung (pilot light) or a better-rehearsed restore is the rational buy. Change the revenue to $50,000 an hour and the answer flips. The value of the exercise is that the decision now rests on numbers someone can challenge.
+
+<Callout kind="rule">
+Measure RTO, do not estimate it. The time to restore a 2 TB database in a region you have never deployed to is unknown until you have done it once, and it always includes steps nobody wrote down.
+</Callout>
+
+## The strategy ladder
+
+AWS's published disaster recovery guidance (the whitepaper *Disaster Recovery of Workloads on AWS* and the Well-Architected reliability best practice REL13-BP02) describes four strategies in increasing order of cost and decreasing RPO and RTO. Its distinction between pilot light and warm standby is readiness: a pilot light cannot serve requests until you start compute, a warm standby already serves at reduced capacity. A warm standby scaled to full production size is a hot standby, which is what most teams mean by active-passive. The ladder is not AWS-specific; the same rungs apply on any cloud or in your own data centres.
+
+| Strategy | What runs in the recovery region | RPO and RTO (AWS's characterisation) | Standing cost | What failover involves |
+| --- | --- | --- | --- | --- |
+| Backup and restore | Copies of backups, infrastructure as code | RPO hours, RTO up to a day | Storage only | Rebuild everything, restore data |
+| Pilot light | Live replicated data, compute switched off | RPO minutes, RTO tens of minutes | Data tier | Start and scale compute, promote database |
+| Warm standby | Full stack, scaled down, serving nothing or test traffic | RPO seconds, RTO minutes | Data tier plus a small fleet | Scale up, promote, shift traffic |
+| Hot standby (active-passive) | Full stack at production size, idle | As warm standby, without the scale-up | Close to double | Promote, shift traffic |
+| Active-active | Full stack serving real users in every region | Toward zero for a region loss | Double or more, plus engineering | Stop sending traffic to the failed region |
+
+Two lessons from the same guidance are worth taking even if you are not on AWS. First, replication protects you from losing a region but not from losing data: a bad `DELETE` replicates as faithfully as a good `INSERT`. Every rung still needs point-in-time backups. Second, failover should depend only on data plane operations (routing changes, promoting a replica), not on control plane operations such as creating resources, which have lower availability and may be the thing that is broken.
+
+## What a second region does to your data
+
+Compute is easy to duplicate. Data decides your RPO, your latency and your complexity. The background is in [replication](/learn/data/replication) and [consistency models](/learn/data/consistency-models); here is what changes when the replicas are a region apart.
+
+**Asynchronous replication** commits on the primary and ships the change afterwards. Writes stay fast, and your RPO is the replication lag at the moment of failure. If lag is 2 seconds and you take an assumed 400 writes a second, failing over loses about 2 × 400 = 800 acknowledged writes. Lag is not constant: it grows exactly when the primary is struggling, which is often just before it fails. Monitor it, alert on it, and treat its p99 as your real RPO.
+
+**Synchronous replication** waits for the remote region to confirm before acknowledging. RPO becomes zero for a single-region loss, and every commit pays at least one inter-region round trip. Assume 70 ms between your two regions: a checkout that performs three sequential commits gains 3 × 70 = 210 ms, and if the remote region becomes slow or unreachable, the primary's writes stall with it unless you allow it to fall back to asynchronous, which quietly gives the zero RPO back. Most teams use synchronous replication between zones in one region and asynchronous between regions.
+
+**Multiple writers** (active-active writes) remove the single primary and introduce conflicts: two regions update the same row during the replication delay. The options are all trade-offs.
+
+- **Last writer wins** by timestamp. Simple, and silently drops one update. AWS documents this as the reconciliation for DynamoDB global tables. See [time and ordering](/learn/distributed/time-and-ordering) for why timestamps make poor judges.
+- **Partition writes by home region.** Each user, tenant or account has one home region that accepts its writes, and other regions forward. No conflicts, at the price of a routing table and a migration process for moving a user's home.
+- **Merge** with data types designed to converge (counters, sets, CRDTs). Works for a narrow class of data.
+
+<Callout kind="decision">
+Start with one writing region and asynchronous replicas elsewhere. Move to partitioned writes only when users far from the writer need write latency you cannot otherwise give them. Reach for multi-writer merges last, and only for data whose merge rule the product team has signed off.
+</Callout>
+
+## Routing users to a healthy region
+
+Something has to move users from the failed region to the surviving one.
+
+**DNS failover.** A health-checked DNS record returns the primary region's address until its checks fail, then the standby's. It is simple and works with anything. The TTL bounds how quickly well-behaved resolvers notice: a 60-second TTL means most clients move within a minute or two of the record changing. Not every client behaves; connection pools and long-lived connections never re-resolve until they reconnect, so failover also needs the old region to close connections or fail fast.
+
+**Anycast.** One IP address is announced from many locations, and the network delivers each packet to the nearest healthy one. Failover is withdrawing the route, and no client caches anything. AWS Global Accelerator and many CDNs work this way.
+
+**Health-based steering at a global load balancer or CDN.** A layer 7 proxy at the edge picks the origin per request from health checks and weights. It moves traffic quickly and can shift percentages gradually.
+
+Whichever you use, decide who pulls the trigger. Automatic failover on a health check sounds safer, but a false alarm costs you data (the lag at that moment) and a failback. AWS's guidance recommends manually initiated failover with every step automated, so a human decides and a script acts.
+
+<ArchDiagram
+  title="Warm standby across two regions"
+  nodes={[
+    { id: "users", label: "Users", kind: "client", col: 1, row: 3 },
+    { id: "router", label: "Global routing", kind: "balancer", col: 2, row: 3, note: "health-checked" },
+    { id: "appA", label: "Orders API", kind: "service", col: 3, row: 1 },
+    { id: "dbA", label: "Postgres primary", kind: "database", col: 4, row: 1 },
+    { id: "idp", label: "Auth service", kind: "service", col: 3, row: 2, note: "Region A only" },
+    { id: "appB", label: "Orders API", kind: "service", col: 3, row: 4, note: "scaled down" },
+    { id: "dbB", label: "Postgres replica", kind: "database", col: 4, row: 4 },
+    { id: "backup", label: "Snapshots and WAL", kind: "storage", col: 5, row: 4 },
+  ]}
+  edges={[
+    { from: "users", to: "router", label: "requests" },
+    { from: "router", to: "appA", label: "normal", via: "v" },
+    { from: "router", to: "appB", label: "failover", via: "v" },
+    { from: "appA", to: "dbA", label: "SQL" },
+    { from: "appA", to: "idp", label: "auth" },
+    { from: "appB", to: "dbB", label: "SQL" },
+    { from: "appB", to: "idp", label: "auth" },
+    { from: "dbA", to: "dbB", label: "async WAL", style: "async" },
+    { from: "dbA", to: "backup", label: "archive", style: "async" },
+  ]}
+  groups={[
+    { label: "Region A", col: 3, row: 1, cols: 3, rows: 2 },
+    { label: "Region B", col: 3, row: 4, cols: 3, rows: 2 },
+  ]}
+  steps={[
+    { title: "Normal traffic", text: "Routing sends every user to Region A. The primary streams changes to the replica in Region B, and the replica trails by the replication lag.", path: ["users", "router", "appA", "dbA", "dbB"] },
+    { title: "Regional failover", text: "Region A fails its health checks. An operator promotes the replica and routing shifts to Region B, which scales up. Writes still in the replication lag are lost: that lag is the RPO.", path: ["users", "router", "appB", "dbB"] },
+    { title: "Hidden dependency", text: "The failover looks complete, but Region B's API still calls an auth service that only runs in Region A. Every login fails, and the dashboards for the orders API show green.", path: ["users", "router", "appB", "idp"] },
+    { title: "Bad delete", text: "A faulty migration deletes rows. Replication copies the delete to Region B within seconds. Only the archived snapshots and WAL in Region B can restore the data to a point before the mistake.", path: ["appA", "dbA", "backup"] },
+  ]}
+  caption="The replica protects against losing a region; the archive protects against losing data. A plan needs both."
+/>
+
+## The parts that fail on the day
+
+**Failing back.** After failover, Region B holds the newest data and Region A holds a stale primary that may contain writes that never replicated. You cannot simply switch back. Rebuild Region A as a replica of Region B, let it catch up, then do a planned switch in the other direction, with a decision recorded about the orphaned writes. Some teams avoid failback entirely by treating the surviving region as the new primary.
+
+**Split brain.** If Region A is unreachable rather than dead, it may keep accepting writes from users who can still reach it while Region B is promoted. Two primaries diverge, and merging them by hand takes days. Prevent it with fencing: the failover runbook removes Region A from routing and blocks its database from accepting writes (or stops it) before promoting B, and a promoted replica gets a new identity that old clients cannot write to.
+
+**Secretly single-region dependencies.** The identity provider, the secrets store, the container registry, the CI pipeline you need to ship a fix, the feature flag service, a third-party API with one regional endpoint, or the cloud's own control plane in the failed region. Each one turns a successful failover into an outage. Find them by drawing every runtime and deploy-time call and asking "where does this run?", then by failing over for real.
+
+**Capacity in the surviving region.** Active-active across two regions each running at 70% cannot absorb a region loss: the survivor would need 140%. Either run each region at or below 50% of its capacity, or keep reserved capacity, and check quotas in the recovery region before you need them. Scaling up from a warm standby depends on the cloud having capacity for you at the moment every other customer of the failed region is trying to do the same. The Amazon Builders' Library calls the alternative, pre-provisioning so failover needs no new resources, static stability.
+
+<Callout kind="failure">
+A standby that has never served production traffic is a hypothesis. Configuration drift (a missing environment variable, an expired certificate, a firewall rule added only in the primary) accumulates silently until the day you need it.
+</Callout>
+
+## Testing recovery and keeping data where it must stay
+
+**Restore drills.** On a schedule, restore the latest backup into an isolated environment in the recovery region, run checks against it (row counts, the newest timestamp, a sample of business queries) and record how long each step took. The measured time is your RTO for backup and restore; the newest timestamp shows your RPO.
+
+**Game days.** Planned exercises where you fail a component or a whole region on purpose, during working hours, with the team watching. Start in staging, then move a small share of production traffic, then do a full failover and failback. Each game day produces a list of things that did not work, which is its point.
+
+**Data residency.** Laws and contracts can restrict where personal data may be stored or processed; the EU's GDPR, for example, restricts transfers of personal data outside the European Economic Area. A recovery region in another jurisdiction may not be allowed, and the restriction covers backups, replicas and logs, not just the primary. Choose region pairs inside the permitted area, and record the residency rules per dataset alongside its RPO and RTO.
+
+## Failure modes
+
+**Replication mistaken for backup.** A bad migration or a compromised credential deletes data, and the deletion replicates everywhere. Fix: point-in-time backups in a separate account or with deletion protection, tested by restore drills.
+
+**RTO that was never measured.** The plan says one hour; the first real restore takes nine. Fix: time a full restore at least once a quarter and update the plan with the measured figure.
+
+**Failover blocked by a control plane.** The runbook creates instances or changes configuration through an API that is degraded by the same event. Fix: pre-provision, and fail over with data plane actions only.
+
+**Split brain after a partial outage.** Both regions accept writes. Fix: fence the old primary before promoting the new one, and require a human to initiate.
+
+**Surviving region overloaded.** Traffic moves and the survivor falls over too. Fix: capacity headroom or reservations sized for the full load, and quotas raised in advance.
+
+**DNS that does not move.** Clients keep connecting to the dead region. Fix: short TTLs on the failover records, client connection lifetimes with a maximum age, and anycast or edge steering for latency-sensitive paths.
+
+## Checklist
+
+- [ ] Each dataset has an RPO, an RTO and a residency rule agreed with the business and written down.
+- [ ] The chosen strategy is the cheapest rung whose measured RPO and RTO meet those targets.
+- [ ] Replication lag is monitored and alerted on, and its p99 is compared against the RPO.
+- [ ] Point-in-time backups exist outside the replication stream and are protected from deletion.
+- [ ] A restore drill has run this quarter, and its measured duration is recorded.
+- [ ] Every runtime and deploy-time dependency has been checked for which region it runs in.
+- [ ] The surviving region has the capacity and quotas to take full load.
+- [ ] The failover runbook fences the old primary, is human-initiated and fully scripted.
+- [ ] Failback has a written procedure and has been rehearsed.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A team replicates its database asynchronously to a second region with typical lag under one second, and calls its RPO 'one second'. A bad deploy runs a DELETE without a WHERE clause on a key table. What is their real RPO for this event?",
+      options: [
+        "One second, because the replica is that far behind",
+        "Zero, because they can fail over to the replica",
+        "The age of their most recent point-in-time backup, or worse if they have none",
+        "Undefined, because DELETE statements do not replicate",
+      ],
+      answer: 2,
+      why: "The DELETE replicates within a second, so the replica is as broken as the primary. Recovery has to come from a point-in-time backup taken before the mistake. Replication covers losing a region, not losing data.",
+    },
+    {
+      q: "Two regions run active-active, each at 65% CPU at peak. Region A fails. What happens next, most likely?",
+      options: [
+        "Region B absorbs the traffic at about 130% of its capacity and degrades or fails",
+        "Region B handles it, since active-active needs no failover",
+        "Traffic is split evenly so each user sees half the latency",
+        "Autoscaling in Region B makes up the difference before users notice",
+      ],
+      answer: 0,
+      why: "Two regions at 65% means the combined load is 130% of one region. Without headroom or reserved capacity the survivor overloads. Autoscaling is tempting but takes minutes and depends on capacity being available while everyone else is also scaling.",
+    },
+    {
+      q: "The business asks for zero data loss if a region fails. Your regions are about 70 ms apart, and a checkout makes four sequential commits. What do you tell them?",
+      options: [
+        "Asynchronous replication with low lag achieves this at no cost",
+        "Synchronous cross-region replication achieves it, and adds at least about 280 ms to each checkout",
+        "Active-active writes achieve it without added latency",
+        "It is impossible on any architecture",
+      ],
+      answer: 1,
+      why: "Zero RPO for a region loss means waiting for the remote region before acknowledging: at least one round trip per commit, 4 x 70 ms. Asynchronous replication always loses its lag. Multi-writer setups replicate asynchronously too.",
+    },
+    {
+      q: "During a game day, failover to Region B completes and health checks are green, but users cannot sign in. What is the most likely cause?",
+      options: [
+        "The DNS TTL was too long",
+        "Replication lag lost the user table",
+        "Region B still depends on a service that only runs in Region A",
+        "The database replica was not promoted",
+      ],
+      answer: 2,
+      why: "Green health checks on the API with a failing feature points to a dependency outside what the checks cover, typically identity, secrets or a third party pinned to one region. A long TTL would keep users on Region A, not break sign-in on B.",
+    },
+    {
+      q: "Your measured restore takes 6 hours, the RTO is 4 hours, and the budget cannot cover a warm standby. What is the cheapest change that could meet the target?",
+      options: [
+        "Move to active-active",
+        "Pilot light: keep data replicated live in the recovery region and start compute from infrastructure as code",
+        "Take backups more often",
+        "Raise the DNS TTL",
+      ],
+      answer: 1,
+      why: "Most of a restore is moving and loading data. Pilot light keeps the data tier live, so recovery is starting compute and promoting a replica, which AWS characterises as tens of minutes. More frequent backups improve RPO, not RTO.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Disaster Recovery of Workloads on AWS: Recovery in the Cloud](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-workloads-on-aws.html), AWS whitepaper. The strategy ladder, traffic routing options and the data plane versus control plane argument, in detail.
+- [REL13-BP02 Use defined recovery strategies to meet the recovery objectives](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel13-bp02.html), AWS Well-Architected Framework. The four strategies with RPO and RTO ranges, and guidance on failback.
+- [Static stability using Availability Zones](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/), Amazon Builders' Library. Why pre-provisioned capacity beats scaling up during a failure.
+- [Testing for Reliability](https://sre.google/sre-book/testing-reliability/), Google SRE book, chapter 17. Includes testing disaster recovery tooling and testing at scale.
+- [Designing Data-Intensive Applications](https://dataintensive.net/) (Martin Kleppmann). Chapter 5 on replication covers leader failover, replication lag and multi-leader conflict handling.

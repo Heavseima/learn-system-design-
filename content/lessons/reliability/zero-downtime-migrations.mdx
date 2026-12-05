@@ -1,0 +1,287 @@
+export const reviewed = "2026-12";
+
+The ticket says "rename `users.email` to `users.contact_email`". The table has 40 million rows and serves 3,000 queries a second. The obvious migration is one line, `ALTER TABLE users RENAME COLUMN email TO contact_email`, and it runs in milliseconds. It also takes the site down: for the ten minutes the rolling deploy takes, half your instances still run code that selects `email`, and every one of their queries now fails.
+
+Nothing about the SQL was slow. The outage came from changing the schema in one step while two versions of the code were running against it. This lesson gives you the sequence that avoids that (expand and contract), the Postgres locks each common change takes and for how long, and the backfill and cut-over techniques that keep every step reversible.
+
+## Why a schema change is a distributed-systems problem
+
+During any rolling deploy, canary or blue-green switch, old and new code run at the same time against one database. A rollback puts the old code back after the new code has already written rows. Add replicas, background workers that deploy on their own schedule and an ORM that caches column lists at start-up, and "the schema" is really a contract between the database and every version of every client that might be alive this hour.
+
+So the rule is the same one you apply to a public API: **every schema state must work with the code version before it and the code version after it.** You never change the contract and its callers in one step. You add the new shape, move callers over one deploy at a time, and remove the old shape only when nothing alive uses it. That is expand and contract, also called parallel change.
+
+Two consequences follow. First, a migration becomes several deploys spread over days, not one pull request. Second, the migration and the code ship separately: schema changes run before the deploy that needs them (expand) or after the deploy that stopped using the old shape (contract), never bundled into the same release. See [safe deploys](/learn/reliability/safe-deploys) for separating deploy from release, which this relies on.
+
+## Expand and contract, step by step
+
+Here is the rename, done safely. Each row is one deploy or one migration, and the next row starts only when the previous one is complete everywhere.
+
+| Step | Schema | Code running | Safe rollback |
+| --- | --- | --- | --- |
+| 1. Expand | Add `contact_email`, nullable | v1: reads and writes `email` only | Drop the new column |
+| 2. Dual write | Both columns | v2: writes both, reads `email` | Back to v1; new column goes stale but unused |
+| 3. Backfill | Both, old rows copied | v2 | Stop the job; it is idempotent |
+| 4. Verify, constrain | Both, `contact_email` not null | v2 | Drop the constraint |
+| 5. Switch reads | Both | v3: writes both, reads `contact_email` | Back to v2; both columns are current |
+| 6. Stop old writes | Both; drop `NOT NULL` on `email` if it has one | v4: reads and writes `contact_email` only | Back to v3 only after re-syncing `email` |
+| 7. Contract | Drop `email` | v4 | None: restore from backup |
+
+Notice where the risk sits. Steps 1 to 5 are all trivially reversible because the old column stays complete. Step 6 is the first one where going back costs work, and step 7 is the only one that cannot be undone, which is why it waits until v4 has run in production long enough that nobody would roll back past it. Many teams wait a full release cycle.
+
+<ArchDiagram
+  title="Renaming a column across four code versions"
+  nodes={[
+    { id: "v1", label: "App v1", kind: "service", col: 1, row: 1, note: "uses email" },
+    { id: "v2", label: "App v2", kind: "service", col: 2, row: 1, note: "writes both" },
+    { id: "v3", label: "App v3", kind: "service", col: 3, row: 1, note: "reads new" },
+    { id: "v4", label: "App v4", kind: "service", col: 4, row: 1, note: "new only" },
+    { id: "s1", label: "Schema A", kind: "database", col: 1, row: 3, note: "email" },
+    { id: "s2", label: "Schema B", kind: "database", col: 2, row: 3, note: "both, new is sparse" },
+    { id: "s3", label: "Schema B, backfilled", kind: "database", col: 3, row: 3, note: "both, complete" },
+    { id: "s4", label: "Schema C", kind: "database", col: 4, row: 3, note: "contact_email" },
+  ]}
+  edges={[
+    { from: "v1", to: "v2", label: "deploy" },
+    { from: "v2", to: "v3", label: "deploy" },
+    { from: "v3", to: "v4", label: "deploy" },
+    { from: "s1", to: "s2", label: "expand" },
+    { from: "s2", to: "s3", label: "backfill" },
+    { from: "s3", to: "s4", label: "contract" },
+    { from: "v1", to: "s1", label: "runs on" },
+    { from: "v2", to: "s2", label: "runs on" },
+    { from: "v3", to: "s3", label: "runs on" },
+    { from: "v4", to: "s4", label: "runs on" },
+  ]}
+  steps={[
+    { title: "Expand under v1", text: "The new nullable column is added while v1 is serving. v1 never names it, so nothing changes for v1.", path: ["v1", "s1", "s2"] },
+    { title: "Dual write, backfill", text: "v2 writes both columns on every insert and update, then the backfill copies the rows written before v2. Only now is the new column complete.", path: ["v1", "v2", "s2", "s3"] },
+    { title: "Roll back v3", text: "v3 reads the new column and breaks something. Rolling back to v2 is safe because v3 kept writing both columns, so the old one is still current.", path: ["v3", "v2", "s2"] },
+    { title: "Contract", text: "Only after v4 has stopped touching the old column everywhere, workers and cron jobs included, is it dropped. This is the one step with no undo.", path: ["v3", "v4", "s4"] },
+  ]}
+  caption="Each schema state is used by two code versions at once: the one being replaced and the one replacing it."
+/>
+
+### Splitting a table
+
+The same pattern moves data between tables. Say billing addresses move out of `users` into a new `addresses` table keyed by `user_id`.
+
+| Step | Schema | Code running |
+| --- | --- | --- |
+| 1. Expand | Create `addresses`, no foreign key validation yet | v1: `users` columns only |
+| 2. Dual write | Both | v2: writes `users` and `addresses` in one transaction, reads `users` |
+| 3. Backfill and verify | Both, `addresses` complete | v2, plus a comparison job |
+| 4. Switch reads | Both | v3: reads `addresses`, still writes both |
+| 5. Stop old writes | Both | v4: `addresses` only |
+| 6. Contract | Drop the address columns from `users` | v4 |
+
+Same database, so v2 can write both tables in one transaction and they cannot drift. When the new home is a different database or service, you lose that transaction. Then dual writes can diverge on partial failure, and the safer route is to write the old store only and stream its changes to the new one with change data capture, as covered in [search, analytics and change data capture](/learn/data/search-analytics-cdc).
+
+## Which Postgres DDL locks what, and for how long
+
+A "safe" step is only safe if its DDL does not block traffic. In Postgres most `ALTER TABLE` forms take an `ACCESS EXCLUSIVE` lock, which blocks every read and write on the table. What matters is how long it is held: a catalog-only change holds it for milliseconds, a change that scans or rewrites the table holds it for minutes. The table below was checked against the PostgreSQL 19 documentation (current as of late 2026); the version column says when each behaviour arrived.
+
+| Change | Lock taken | Held for | Version and notes |
+| --- | --- | --- | --- |
+| `ADD COLUMN`, nullable, no default | `ACCESS EXCLUSIVE` | Catalog update only | All supported versions |
+| `ADD COLUMN ... DEFAULT` constant | `ACCESS EXCLUSIVE` | Catalog update only | No rewrite since 11; a volatile default such as `clock_timestamp()` still rewrites the table |
+| `SET NOT NULL` directly | `ACCESS EXCLUSIVE` | Full table scan | Scan skipped since 12 if a valid `CHECK (col IS NOT NULL)` exists |
+| `CHECK ... NOT VALID`, then `VALIDATE` | `ACCESS EXCLUSIVE` briefly, then `SHARE UPDATE EXCLUSIVE` | Add is instant; validate scans but allows reads and writes | Long-standing |
+| `CREATE INDEX` | `SHARE` | Whole build; blocks writes | All versions |
+| `CREATE INDEX CONCURRENTLY` | `SHARE UPDATE EXCLUSIVE` | Two scans plus waits; reads and writes continue | Cannot run inside a transaction block |
+| `ADD FOREIGN KEY ... NOT VALID`, then `VALIDATE` | `SHARE ROW EXCLUSIVE` on both tables briefly, then `SHARE UPDATE EXCLUSIVE` plus `ROW SHARE` on the referenced table | Add is instant; validate scans without blocking writes | Long-standing |
+
+For step 4 of the rename, the long-standing way to get a `NOT NULL` without a long `ACCESS EXCLUSIVE` scan goes through a `CHECK` constraint:
+
+```sql
+ALTER TABLE users
+  ADD CONSTRAINT users_contact_email_present
+  CHECK (contact_email IS NOT NULL) NOT VALID;          -- instant
+
+ALTER TABLE users
+  VALIDATE CONSTRAINT users_contact_email_present;      -- scans, writes continue
+
+ALTER TABLE users
+  ALTER COLUMN contact_email SET NOT NULL;              -- scan skipped (12+)
+
+ALTER TABLE users
+  DROP CONSTRAINT users_contact_email_present;
+```
+
+Since PostgreSQL 18 you can skip the detour: `ALTER TABLE users ADD CONSTRAINT users_contact_email_nn NOT NULL contact_email NOT VALID;` followed by `VALIDATE CONSTRAINT` does the same thing with one constraint.
+
+Indexes and foreign keys follow the same shape:
+
+```sql
+CREATE INDEX CONCURRENTLY addresses_user_id_idx ON addresses (user_id);
+
+ALTER TABLE addresses
+  ADD CONSTRAINT addresses_user_fk
+  FOREIGN KEY (user_id) REFERENCES users (id) NOT VALID;
+
+ALTER TABLE addresses VALIDATE CONSTRAINT addresses_user_fk;
+```
+
+If `CREATE INDEX CONCURRENTLY` fails, for example on a uniqueness violation, it leaves an `INVALID` index behind that is not used for queries but still slows every write. Check `pg_index.indisvalid`, drop it and retry.
+
+Migration tools often wrap every file in a transaction. That breaks `CREATE INDEX CONCURRENTLY`, and it also stretches every brief lock to the length of the whole file. Put each locking statement in its own migration with its own transaction setting. The [Flyway lesson](/learn/spring-data/database-migrations) shows how in a Spring project.
+
+## Lock timeouts and the lock queue
+
+The brief `ACCESS EXCLUSIVE` locks above are where most migration outages actually come from, and the cause is the queue, not the DDL.
+
+<Callout kind="failure">
+A one-millisecond `ALTER TABLE` cannot get its lock while a 90-second analytics query holds a conflicting one. It waits, and while it waits in the queue, every new query on that table, plain `SELECT`s included, queues behind it because their locks conflict with the pending `ACCESS EXCLUSIVE`. The table is effectively down for 90 seconds, and the connection pool fills up long before that.
+</Callout>
+
+The fix is to refuse to wait. `lock_timeout` aborts a statement that waits longer than the limit for any single lock; its default is zero, which means wait forever. Set it per migration, never globally (the documentation recommends against setting it in `postgresql.conf`):
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '5s';
+ALTER TABLE users ADD COLUMN contact_email text;
+COMMIT;
+```
+
+If the lock is not granted in 2 seconds, the statement fails, the queue behind it drains, and users saw at most 2 seconds of added latency. Your migration runner then retries with backoff, say five attempts with increasing pauses, and pages a human if all of them fail. Before a big change, look in `pg_stat_activity` for long-running transactions on the table and deal with those first.
+
+## Backfills that do not hurt production
+
+Step 3 copies 40 million values. One `UPDATE users SET contact_email = email` would run as a single transaction for many minutes, generate a burst of WAL that replicas must replay, hold row locks against application writes and leave 40 million dead tuples for vacuum. Instead the backfill is a job with four properties.
+
+- **Batched.** A few thousand rows per transaction, so each one is short and row locks are brief.
+- **Throttled.** A pause between batches, and an automatic pause when replication lag or primary CPU crosses a threshold you set.
+- **Checkpointed.** Progress is saved, so a crash or deploy resumes where it stopped.
+- **Idempotent.** Running a batch twice gives the same result.
+
+One batch, with the checkpoint stored in the database:
+
+```sql
+WITH batch AS (
+  SELECT id FROM users
+  WHERE id > (SELECT last_id FROM backfill_checkpoint WHERE job = 'contact_email')
+  ORDER BY id
+  LIMIT 5000
+), copied AS (
+  UPDATE users u
+  SET contact_email = u.email
+  FROM batch
+  WHERE u.id = batch.id AND u.contact_email IS NULL
+)
+UPDATE backfill_checkpoint
+SET last_id = (SELECT max(id) FROM batch)
+WHERE job = 'contact_email' AND EXISTS (SELECT 1 FROM batch);
+```
+
+The worker runs this in a loop, sleeps between iterations, and stops when the checkpoint no longer moves. Paging by primary key keeps every batch an index range scan; `OFFSET` paging would rescan everything already done.
+
+Size it before you start. At an assumed 5,000 rows per batch and one batch every 200 ms, 40 million rows take 8,000 batches, 8,000 × 0.2 s = 1,600 s, about 27 minutes of wall time plus the work itself. That arithmetic tells you whether the backfill is an afternoon or a week, and whether to schedule it off-peak.
+
+<Callout kind="rule">
+Throttle on the signal that hurts first. For most Postgres primaries with read replicas that is replica lag, because a backfill that outruns replay makes every replica read stale.
+</Callout>
+
+## Dual writes, verification and cut-over
+
+Before step 5 switches reads, prove the new shape is right. A comparison query does it for a column copy:
+
+```sql
+SELECT count(*) AS mismatched
+FROM users
+WHERE contact_email IS DISTINCT FROM email;
+```
+
+For larger moves, run it per id range so it stays cheap, or shadow-read: v3 can read both, serve the old value and log any difference for a few days before trusting the new one. Stripe's write-up of moving its subscriptions data describes exactly this four-phase dual-write sequence with comparison runs before each switch.
+
+<Callout kind="decision">
+Each step should be undone by a deploy, not by a data repair. If rolling back a step requires a script to fix rows, either split the step or keep dual writes running longer.
+</Callout>
+
+### On MySQL: gh-ost and pt-online-schema-change
+
+MySQL teams usually avoid in-place DDL on large tables and use a copy-and-swap tool. Percona's pt-online-schema-change creates an altered copy of the table, fills it in chunks and keeps it current with triggers on the original, then swaps the two with an atomic `RENAME TABLE`; its documentation warns it will not work if the table already has triggers and that foreign keys need special handling. GitHub's gh-ost does the same copy without triggers, replaying changes from the binary log instead, which lets it throttle or pause the migration completely. Both still need the application to follow expand and contract: the tools make one DDL step non-blocking, they do not make a rename compatible with old code.
+
+## Failure modes
+
+**Bundled migration and code.** The migration that drops or renames a column ships in the same release as the code that stops using it. Old instances fail for the length of the rollout. Fix: expand before the deploy, contract after it, in separate releases.
+
+**Lock queue pile-up.** A brief DDL waits behind a long query and blocks everything behind it. Connection pools exhaust and health checks fail. Fix: `lock_timeout` on every migration, retries with backoff, and a check for long transactions first.
+
+**Table rewrite by surprise.** Adding a column with a volatile default, changing a column's type (unless the new type is binary-compatible), or adding a stored generated column rewrites the table under `ACCESS EXCLUSIVE`. Fix: add the column without the default, backfill in batches, then set the default for new rows.
+
+**Forgotten writer.** A batch job, an admin console or a second service still writes the old column after the backfill, so the new one drifts. Fix: grep every repository, and keep the comparison query running until contract.
+
+**Invalid index left behind.** A failed concurrent build leaves an index that slows writes and serves no reads. Fix: alert on `indisvalid = false` and drop it.
+
+**Backfill that floods replicas.** An unthrottled loop pushes replica lag into minutes. Fix: throttle on lag and pause automatically.
+
+## Checklist
+
+- [ ] Every step is listed with the schema state and the code versions that run against it.
+- [ ] Expand migrations deploy before the code that needs them, and contract migrations after the code that stopped using the old shape.
+- [ ] Every migration sets `lock_timeout` and a statement timeout, and the runner retries on lock failure.
+- [ ] No migration rewrites a large table or holds `ACCESS EXCLUSIVE` during a scan; the lock table above was checked for each statement.
+- [ ] Indexes are built with `CREATE INDEX CONCURRENTLY` outside a transaction, and invalid indexes are alerted on.
+- [ ] New constraints are added `NOT VALID` and validated separately.
+- [ ] The backfill is batched, throttled on replica lag, checkpointed and idempotent, and its duration was estimated.
+- [ ] A comparison query or shadow read shows zero mismatches before reads switch.
+- [ ] Every step until contract can be rolled back with a deploy alone.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A migration runs `ALTER TABLE orders ADD COLUMN note text;` with no lock_timeout. It normally takes 2 ms. Today the API's error rate spikes for 60 seconds while it runs. What is the most likely cause?",
+      options: [
+        "Adding a column rewrites the whole table",
+        "The ALTER waited behind a long-running query, and every new query on orders queued behind the ALTER",
+        "Adding a nullable column takes a SHARE lock that blocks writes",
+        "The new column invalidated the query plan cache",
+      ],
+      answer: 1,
+      why: "A nullable column without a default is a catalog-only change, but it needs ACCESS EXCLUSIVE. While waiting for that lock, it blocks all later queries on the table. lock_timeout turns the 60-second outage into a failed, retryable migration.",
+    },
+    {
+      q: "You are at step 5 of a column rename: v3 reads the new column and still writes both. A bug appears. What do you do?",
+      options: [
+        "Roll forward a hotfix, because rolling back would lose writes",
+        "Run a script to copy recent writes back into the old column, then roll back",
+        "Roll back to v2; the old column is current because v3 kept writing it",
+        "Drop the new column and restart the migration",
+      ],
+      answer: 2,
+      why: "This is why v3 keeps dual writes: the old column never stopped being correct, so a plain deploy of v2 is a safe rollback. Needing a repair script would mean the steps were split badly.",
+    },
+    {
+      q: "On PostgreSQL 16 you must make a column on a 200-million-row table NOT NULL without blocking writes. Which sequence works?",
+      options: [
+        "ALTER COLUMN ... SET NOT NULL inside a transaction with lock_timeout",
+        "Add a CHECK (col IS NOT NULL) NOT VALID, validate it, then SET NOT NULL, which skips the scan",
+        "ADD CONSTRAINT ... NOT NULL col NOT VALID, then VALIDATE",
+        "CREATE INDEX CONCURRENTLY on the column, then SET NOT NULL",
+      ],
+      answer: 1,
+      why: "Since version 12, SET NOT NULL skips its scan when a valid CHECK constraint proves no nulls, and validation only takes SHARE UPDATE EXCLUSIVE. The NOT NULL ... NOT VALID form is tempting but only exists from PostgreSQL 18. lock_timeout alone does not shorten the scan.",
+    },
+    {
+      q: "A backfill updates 5,000 rows per batch with no pause. Replica lag climbs to four minutes and users report stale pages. What should change first?",
+      options: [
+        "Throttle the job on replica lag, pausing when it crosses a threshold",
+        "Increase the batch size so the job finishes sooner",
+        "Run the whole backfill as one UPDATE overnight",
+        "Route all reads to the primary until the backfill ends",
+      ],
+      answer: 0,
+      why: "The replicas cannot replay WAL as fast as the job generates it. Throttling on lag fixes the cause. Larger batches or one big UPDATE make the lag spike worse, and moving every read to the primary risks overloading it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html), PostgreSQL documentation. The lock each subcommand takes, when a table is rewritten, and `NOT VALID` with `VALIDATE CONSTRAINT`.
+- [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html), PostgreSQL documentation. How concurrent builds work, what they wait for and how to recover from a failed one.
+- [Explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html), PostgreSQL documentation. The table of lock modes and which conflict, the key to predicting what a migration blocks.
+- [Online migrations at scale](https://stripe.com/blog/online-migrations) (Jacqueline Xu, Stripe). A four-phase dual-write migration of a large production dataset, with verification at each phase.
+- [gh-ost](https://github.com/github/gh-ost), GitHub. The triggerless online schema migration tool for MySQL, with its design notes on throttling and cut-over.

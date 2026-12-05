@@ -1,0 +1,274 @@
+export const reviewed = "2026-12";
+
+Your product page serves 400 requests a second. Each one calls a recommendations service that normally answers in 80 ms, and the page server runs a pool of 200 worker threads. One afternoon the recommendations service starts taking 8 seconds to answer.
+
+By Little's law, requests in flight equal arrival rate times time in the system. Before: 400 times 0.08 s is 32 busy threads. After: 400 times 8 s is 3,200, against a pool of 200. Within a second every thread is waiting on recommendations, and the product page, checkout links and all, stops answering. A widget nobody would miss for an hour has taken down the page.
+
+This lesson is the toolkit that keeps a slow dependency from becoming your outage: timeouts set from numbers, deadlines that travel with the request, retries that cannot multiply, circuit breakers, bulkheads and fallbacks, and where each of them belongs.
+
+## A missing timeout is an outage waiting
+
+A call without a timeout waits as long as the other side does. Every waiting call holds something finite: a thread, a connection from a pool, a slot in an event loop's memory, a database transaction. When the dependency slows, those resources fill at the rate traffic arrives, and the caller fails for everything, not just for the slow feature.
+
+Do not assume your client has a default. The gRPC documentation states that gRPC sets no deadline by default, so a client can wait indefinitely, and many HTTP client libraries ship the same way. Check every client in the service, including the database driver and the SDK for your cloud provider.
+
+## Set timeouts from the budget and the percentiles
+
+Two numbers decide a timeout, one from each side of the call.
+
+**The caller's budget.** If the page must answer in 1 second, everything it calls in sequence must fit inside that second, with time left to render. A timeout longer than the caller's remaining budget is meaningless: the user has already gone.
+
+**The dependency's measured latency.** The Amazon Builders' Library article on timeouts and retries describes the method: choose the rate of false timeouts you can accept, say 0.1% of calls, and set the timeout at the matching percentile of the dependency's latency, here p99.9, with padding.
+
+| Input | Example value | What it tells you |
+| --- | --- | --- |
+| End-user budget for the page | 1,000 ms | The ceiling for everything downstream |
+| Recommendations p50 / p99 / p99.9 | 80 / 180 / 240 ms (assumed, read yours from a histogram) | 240 ms plus padding cuts off about 0.1% of healthy calls |
+| Chosen timeout | 300 ms | Fits the budget; a slow dependency costs at most 300 ms of a thread |
+
+If the percentile you need is larger than the budget allows, the timeout cannot fix that. Either the dependency gets faster, or the call moves off the request path (precompute, cache, or load it asynchronously in the browser).
+
+### Propagate the deadline, not the timeout
+
+A chain of independent timeouts wastes work. Suppose the edge gives up after 1 second, service A uses 600 ms before calling B, and B has its own 1-second timeout. B keeps working for up to a second on an answer nobody will read.
+
+Instead, the edge sets an absolute **deadline** and every hop passes the remaining time downstream, minus its own overhead. B receives "you have 350 ms", not "you have a second". When the remaining time is below what the work needs, the service refuses at once instead of starting.
+
+gRPC does this natively: the client's deadline is sent as a timeout with elapsed time already deducted, and its documentation says propagation to outgoing calls is on by default in Java and Go and must be enabled in C++. Over plain HTTP you carry it yourself in a header and convert it at each hop.
+
+## Retry only what is safe, with backoff and jitter
+
+A retry is a bet that the failure was transient. It is only a good bet under two conditions.
+
+**The operation is idempotent.** Retrying a read is safe. Retrying "charge the card" after a timeout may charge twice, because a timeout tells you nothing about whether the server acted. Make writes idempotent with a client-supplied key before you retry them; the [idempotency lesson](/learn/distributed/delivery-and-idempotency) covers how.
+
+**The error is retryable.**
+
+| Response | Retry? | Why |
+| --- | --- | --- |
+| Connection refused, reset before sending | Yes | The request never reached the server |
+| 503, 429 with `Retry-After` | Yes, after the stated delay | The server asked you to come back |
+| Timeout | Only if idempotent, and within the deadline | The server may have done the work |
+| 500 | Rarely | Often a bug that will fail the same way again |
+| 400, 401, 403, 404, 409 | No | The same request will get the same answer |
+
+When you retry, wait first, and wait a random amount. Marc Brooker's post "Exponential Backoff And Jitter" on the AWS Architecture Blog simulates clients contending for the same resource. Plain exponential backoff keeps the clients in synchronised waves; adding randomness spreads them out, and the variant it calls **full jitter**, a uniform random wait between zero and the capped exponential delay, did the least total work in its simulation.
+
+```ts
+const BASE_MS = 100;
+const CAP_MS = 2_000;
+const MAX_ATTEMPTS = 3; // the first call plus two retries
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function withRetry<T>(
+  call: (signal: AbortSignal) => Promise<T>,
+  isRetryable: (err: unknown) => boolean,
+  deadline: number, // epoch ms by which the caller needs an answer
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("deadline exceeded");
+    try {
+      return await call(AbortSignal.timeout(remaining));
+    } catch (err) {
+      if (attempt + 1 >= MAX_ATTEMPTS || !isRetryable(err)) throw err;
+      // Full jitter: uniform between 0 and min(cap, base * 2^attempt).
+      const backoff = Math.random() * Math.min(CAP_MS, BASE_MS * 2 ** attempt);
+      if (Date.now() + backoff >= deadline) throw err;
+      await sleep(backoff);
+    }
+  }
+}
+```
+
+Each attempt gets only the time remaining before the deadline, and the loop gives up rather than sleep past it.
+
+### Cap retries with a budget, not just a count
+
+A per-call limit of three attempts still triples load when everything is failing, which is exactly when the dependency can least afford it. A **retry budget** caps retries as a share of traffic. The SRE book's chapter on handling overload describes a per-client budget: retry only while retries are under 10% of requests, which it says holds the worst case to about 1.1 times normal load instead of nearly 3 times. Envoy implements the same idea per cluster; as of late 2026 its `retry_budget` defaults to allowing retries up to 20% of active requests, with a floor of 3 concurrent retries.
+
+## How retries become a storm
+
+Retries multiply across layers. Take three layers, each making up to three attempts (one call and two retries), in front of a database that has started timing out.
+
+<SequenceDiagram
+  title="Three layers, three attempts each"
+  actors={["Edge", "API", "Orders", "Database"]}
+  messages={[
+    { from: "Edge", to: "API", label: "attempt 1" },
+    { from: "API", to: "Orders", label: "attempt 1" },
+    { from: "Orders", to: "Database", label: "query, attempts 1 to 3" },
+    { from: "Database", to: "Orders", label: "3 timeouts", kind: "fail" },
+    { from: "Orders", to: "API", label: "error", kind: "fail" },
+    { from: "API", to: "Orders", label: "attempts 2 and 3" },
+    { from: "Orders", to: "Database", label: "6 more queries" },
+    { from: "Orders", to: "API", label: "errors", kind: "fail" },
+    { from: "API", to: "Edge", label: "error", kind: "fail" },
+    { note: "9 queries so far for one user request. The edge now retries twice." },
+    { from: "Edge", to: "API", label: "attempts 2 and 3" },
+    { from: "API", to: "Orders", label: "3 attempts, twice over" },
+    { from: "Orders", to: "Database", label: "18 more queries" },
+    { note: "27 queries hit an overloaded database for one click." },
+  ]}
+  caption="Each layer's retries multiply the ones below it: 3 times 3 times 3."
+/>
+
+```text
+attempts per layer = 3
+layers that retry  = 3
+database queries per user request = 3 * 3 * 3 = 27
+
+with 4 attempts per layer (a call plus 3 retries): 4 * 4 * 4 = 64
+```
+
+The Builders' Library article gives the same arithmetic at five layers deep: 3 to the fifth power, 243 times the load on the database. The overloaded database now sees 27 times the work at the moment it is slowest, so it gets slower, so more calls time out. This is how a brief blip becomes an hour-long outage.
+
+The fixes, in order of effect: retry at one layer only (usually the one nearest the failing dependency), apply a retry budget, and have an overloaded server return an error that tells callers not to retry. The SRE book describes exactly that: a distinct "overloaded; don't retry" response that stops retries from compounding up the stack.
+
+## Circuit breakers stop calling what is down
+
+A retry budget limits extra calls. A circuit breaker stops the calls altogether when a dependency is clearly failing, so callers fail in microseconds instead of waiting for a timeout each time.
+
+| State | What happens to calls | What moves it on |
+| --- | --- | --- |
+| Closed | Pass through; failures and slow calls are counted over a sliding window | Failure rate over the window crosses a threshold (with a minimum number of calls) |
+| Open | Rejected immediately; the caller uses its fallback | A wait period expires |
+| Half-open | A small number of probe calls are let through | Probes succeed: close. Any fail: open again |
+
+<ArchDiagram
+  title="A circuit breaker in front of recommendations"
+  nodes={[
+    { id: "client", label: "Browser", kind: "client", col: 1, row: 2 },
+    { id: "page", label: "Product page", kind: "service", col: 2, row: 2 },
+    { id: "breaker", label: "Breaker", kind: "gateway", col: 3, row: 2, note: "opens at 50% fail" },
+    { id: "recs", label: "Recommendations", kind: "service", col: 4, row: 2, note: "p99 8 s, degraded" },
+    { id: "fallback", label: "Bestsellers cache", kind: "cache", col: 2, row: 4, note: "refreshed hourly" },
+  ]}
+  edges={[
+    { from: "client", to: "page", label: "GET", both: true },
+    { from: "page", to: "breaker", label: "call", both: true },
+    { from: "breaker", to: "recs", label: "call", both: true },
+    { from: "page", to: "fallback", label: "fallback read", both: true },
+  ]}
+  steps={[
+    { title: "Closed", text: "Calls pass through the breaker to recommendations, which answers in 80 ms. The breaker counts outcomes.", path: ["client", "page", "breaker", "recs"] },
+    { title: "Failures trip it", text: "Recommendations slows down and calls hit the 300 ms timeout. Once half the calls in the window fail, the breaker opens.", path: ["page", "breaker", "recs"] },
+    { title: "Open: fail fast", text: "The breaker rejects calls without touching recommendations. The page shows bestsellers from the cache and stays fast; the sick service gets room to recover.", path: ["client", "page", "breaker", "page", "fallback"] },
+    { title: "Half-open probe", text: "After the wait period a few probe calls go through. If they succeed the breaker closes; if not it stays open for another period.", path: ["page", "breaker", "recs"] },
+  ]}
+  caption="The breaker turns a slow failure into a fast one, which is what lets the fallback keep the page usable."
+/>
+
+The threshold numbers in the drawing are examples. Tune them so that a handful of failures at low traffic does not trip the breaker (the minimum-calls setting) and so the wait period is longer than the dependency takes to restart.
+
+## Bulkheads, concurrency limits and fallbacks
+
+A **bulkhead** gives each dependency its own bounded share of resources, so one slow dependency can exhaust only its share. In the opening, cap recommendations at 40 concurrent calls out of the 200 threads. Normal load needs 400 times 0.08 s, about 32 in flight, so 40 leaves headroom. When recommendations slows down, 40 threads wait and 160 keep serving the rest of the page; calls beyond the cap are rejected at once and take the fallback.
+
+Size a concurrency limit the same way: expected rate times normal latency, plus headroom. Adaptive limiters that adjust the cap from observed latency exist, but a fixed cap derived from Little's law is a large improvement over no cap at all.
+
+A **fallback** is what you return when the call is not made. Decide it per feature, with the product owner, before the incident:
+
+| Fallback | Example | Cost |
+| --- | --- | --- |
+| Stale data | Last good recommendations from a cache | Users see something slightly out of date |
+| Static default | Bestsellers instead of personalised items | Lower conversion on that widget |
+| Omit the feature | Hide the reviews section | Page looks incomplete |
+| Fail the request | Payment authorisation | Needed when a wrong answer is worse than no answer |
+
+Graceful degradation is the sum of these choices: the page loses its least important parts first and keeps the ones that earn money.
+
+## Where these live
+
+| Place | Good at | Blind to |
+| --- | --- | --- |
+| Client library in the service (Resilience4j, Polly, your own wrapper) | Per-call fallbacks, knowing which operations are idempotent, deadlines from request context | Consistency across many services and languages |
+| Sidecar or service mesh (Envoy, Istio, Linkerd) | Uniform timeouts, retry budgets, outlier ejection and connection limits without code changes | Business fallbacks; whether a POST is safe to retry |
+| API gateway at the edge | The overall user deadline, rate limits, shedding load before it enters | Anything about calls between internal services |
+
+Most teams combine them: the gateway sets the deadline, the mesh enforces connection limits and ejects bad hosts, and the code owns retries for idempotent calls and every fallback. Make sure exactly one layer retries a given call. Note that Envoy's "circuit breaking" is a set of concurrency thresholds (connections, pending requests, retries), not the closed, open and half-open state machine; its per-host equivalent is outlier detection, which ejects a failing host from the pool for a period and then lets it back. For Java services, the [HTTP clients and resilience lesson](/learn/spring-production/http-clients-and-resilience) shows these with Resilience4j.
+
+## Failure modes
+
+**Timeout longer than the caller's.** The downstream keeps working after the upstream has given up, wasting capacity at the worst moment. Propagate deadlines; never set a downstream timeout above the remaining budget.
+
+**Retries at every layer.** Load multiplies as shown above. Pick one layer to retry and set retry budgets everywhere.
+
+**Retrying non-idempotent writes.** Duplicate orders or charges after a timeout. Add idempotency keys first, or do not retry.
+
+**Synchronised retries.** Fixed delays or backoff without jitter make every client return at once and knock the recovering service down again. Use full jitter.
+
+**Breaker that never opens or never closes.** Thresholds tuned at peak traffic ignore failures at night; a probe that hits a cold cache keeps it open. Set a minimum number of calls, and probe with a representative request.
+
+**Fallback that is never exercised.** The cache it reads was emptied months ago and nobody noticed. Force the breaker open in a game day and watch the page.
+
+<Callout kind="failure">
+Health checks that call dependencies turn a slow database into every instance failing its check at once and being removed from the load balancer. Keep liveness checks local; let breakers and fallbacks deal with dependencies.
+</Callout>
+
+## Checklist
+
+- [ ] Every outbound call, including database and cloud SDK calls, has an explicit timeout.
+- [ ] Each timeout is derived from the dependency's measured p99 or p99.9 and fits inside the caller's budget.
+- [ ] Deadlines propagate from the edge, and services refuse work whose deadline has passed.
+- [ ] Only idempotent operations retry, and only on retryable errors.
+- [ ] Retries use capped exponential backoff with full jitter.
+- [ ] Exactly one layer retries each call, and a retry budget caps retries as a share of traffic.
+- [ ] Each non-critical dependency sits behind a breaker and a concurrency limit, with a fallback agreed with product.
+- [ ] Fallbacks are tested by forcing breakers open in a game day.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service handles 300 requests a second, each calling a dependency once. The dependency's latency rises from 50 ms to 5 s. The service has 150 worker threads and no timeout on that call. What happens?",
+      options: [
+        "Latency rises but the service keeps up, since 150 threads is plenty",
+        "All threads are soon waiting on the dependency and the whole service stops answering",
+        "Only requests that use the dependency slow down",
+        "The dependency's own timeouts protect the caller",
+      ],
+      answer: 1,
+      why: "In flight equals rate times latency: 300 times 5 s is 1,500 concurrent calls against 150 threads. Every request needs a thread, so unrelated endpoints starve too. A timeout and a bulkhead on that call are what isolate it.",
+    },
+    {
+      q: "Edge, API and Orders each make up to 4 attempts (a call plus 3 retries) when the call below fails. The database behind Orders is timing out. How many database queries can one user click cause?",
+      options: ["12", "4", "64", "81"],
+      answer: 2,
+      why: "Attempts multiply through the layers: 4 times 4 times 4 is 64. Adding them (12) is the common mistake; the edge's second attempt reruns everything below it.",
+    },
+    {
+      q: "A POST that creates a payment times out after 2 seconds. What should the client do?",
+      options: [
+        "Retry immediately; a timeout means the server did not process it",
+        "Retry with backoff only if the request carries an idempotency key the server honours",
+        "Never retry; return an error and let the user click again",
+        "Retry with a longer timeout",
+      ],
+      answer: 1,
+      why: "A timeout says nothing about whether the server acted, so a blind retry can charge twice. With an idempotency key the retry is safe. Letting the user click again has the same double-charge problem without the key.",
+    },
+    {
+      q: "A circuit breaker opens every night at 3 a.m. though the dependency is healthy. Traffic is 2 requests a second then. What is the likely cause?",
+      options: [
+        "The wait period is too short",
+        "The failure-rate threshold applies over a window with too few calls, so one or two errors cross it",
+        "The breaker should be moved to the gateway",
+        "Retries should be added inside the breaker",
+      ],
+      answer: 1,
+      why: "With a handful of calls in the window, a single error can be 50%. A minimum-calls setting keeps the breaker closed until there is enough data to judge. The wait period only affects how long it stays open.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Timeouts, retries, and backoff with jitter](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter), Amazon Builders' Library. Timeouts from percentiles, retrying at a single layer, the 243x example and token-bucket retry limits.
+- [Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) (Marc Brooker, AWS Architecture Blog, 2015). The simulation comparing no jitter, full, equal and decorrelated jitter.
+- [Handling Overload](https://sre.google/sre-book/handling-overload/), the SRE book. Per-request and per-client retry budgets and the "overloaded; don't retry" error.
+- [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/), the SRE book. How overload spreads between services, deadline propagation and load shedding.
+- [Deadlines](https://grpc.io/docs/guides/deadlines/), gRPC documentation. Why there is no default deadline and how deadlines propagate between services.
+- [Circuit Breaker](https://martinfowler.com/bliki/CircuitBreaker.html) (Martin Fowler). The closed, open and half-open states with a worked implementation.

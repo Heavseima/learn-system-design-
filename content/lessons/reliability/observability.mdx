@@ -1,0 +1,279 @@
+export const reviewed = "2026-12";
+
+At 14:10 the checkout error rate climbs from 0.1% to 3%. CPU, memory and database dashboards are all green. The logs are 40 GB of unstructured lines from 60 pods, and nobody can tell which of them belong to the failing requests. Two hours later someone notices that every failing request went to one payment provider, from one region, for orders with a discount code. The data to see that existed all along; nothing connected it.
+
+Monitoring tells you that something you predicted has gone wrong. Observability is the property of being able to explain something you did not predict, from the telemetry you already collect, without shipping new code. You get it by instrumenting deliberately: metrics that aggregate correctly, logs and traces that share an id, and enough context on each event to slice by whatever turns out to matter.
+
+This lesson covers the three signals, what each costs, how OpenTelemetry carries them, and what belongs on a dashboard versus a pager.
+
+## Monitoring answers known questions; observability answers new ones
+
+A dashboard of CPU, error rate and latency per service is monitoring. It answers questions you wrote down in advance. It cannot answer "what do the failing requests have in common?", because that question did not exist until 14:10.
+
+To answer new questions you need high-dimensional data about individual requests (which customer, which provider, which build, which region) and a way to move from an aggregate ("3% errors") to examples of it and back. Each signal does part of that job.
+
+| Signal | Answers | Cost driver | Retention you can usually afford |
+| --- | --- | --- | --- |
+| Metrics | How much, how fast, how often, across everything | Number of distinct time series | Months to years |
+| Logs | What exactly happened in this process at this moment | Bytes ingested and indexed | Days to weeks |
+| Traces | Where the time went across services for one request | Spans kept after sampling | Days |
+
+## Metrics: counters, gauges and histograms
+
+Metrics are numbers aggregated in the process and scraped or pushed every few seconds. They are cheap per event because the event is gone after it is counted.
+
+| Type | What it records | Example | How you read it |
+| --- | --- | --- | --- |
+| Counter | A total that only goes up | Requests served, errors, bytes sent | Take the rate over a window |
+| Gauge | A value that goes up and down | Queue depth, pool connections in use | Read the current value |
+| Histogram | Counts of observations in buckets | Request duration, payload size | Compute percentiles from the buckets |
+
+### Why percentiles need histograms
+
+You cannot average percentiles. Suppose instance A served 1,000 requests with a p99 of 100 ms and instance B served 10 requests with a p99 of 2,000 ms. The average of the two p99s is 1,050 ms, a number that describes no request at all; the real fleet-wide p99 is close to A's, because A served 99% of the traffic.
+
+The Prometheus documentation is blunt about it: averaging the precomputed quantiles from a summary yields statistically nonsensical values. A histogram exports bucket counts instead, which add up correctly across instances, and the percentile is computed after summing:
+
+```text
+histogram_quantile(0.99,
+  sum by (le) (rate(http_server_request_duration_seconds_bucket[5m])))
+```
+
+The cost is precision: a classic histogram's error is bounded by the width of the bucket the percentile falls in, so choose bucket boundaries around your latency objective. Prometheus native histograms and OpenTelemetry exponential histograms pick buckets automatically and shrink that error; check your backend supports them before relying on it.
+
+### Cardinality is the bill
+
+Every distinct combination of label values is a separate time series, stored and indexed separately. They multiply:
+
+```text
+endpoints 40 * status classes 5 * instances 60 = 12,000 series
+as a classic histogram with 12 buckets, plus _sum and _count:
+12,000 * 14 = 168,000 series
+
+add a customer_id label with 50,000 values:
+168,000 * 50,000 = 8.4 billion series
+```
+
+No metrics backend you can afford stores 8.4 billion series. Keep metric labels to bounded sets (endpoint, status class, region, version), and put unbounded values (user, order, request id) on spans and log lines, where they cost bytes rather than series.
+
+## Logs and traces: one request, end to end
+
+### Structured logs with a correlation id
+
+A log line should be an event with fields, not a sentence to grep. JSON with a fixed set of keys (`timestamp`, `level`, `service`, `msg`, `trace_id`, plus whatever the event needs) lets you filter by `provider = "acme" and level = "error"` instead of writing regular expressions at 2 a.m.
+
+The field that matters most is the **trace id**. With it, every line any service wrote for one request can be pulled up together, and from a line you can jump to the trace.
+
+Logs cost by the byte. Assume 2,000 requests a second, three lines per request and 500 bytes a line:
+
+```text
+2,000 * 3 * 500 bytes = 3 MB/s
+3 MB/s * 86,400 s = about 259 GB a day
+```
+
+That is a large ingestion bill for mostly "request succeeded" lines. Log every error and warning, sample routine success lines (keep 1 in 100, and record the rate so counts can be scaled back), and let metrics carry the totals.
+
+### Traces, spans and context propagation
+
+A trace is the tree of work done for one request. Each unit of work, a handler, an outbound call, a query, is a **span** with a start, an end, a parent and attributes. The tree shows where the 800 ms went: 20 ms in your code, 740 ms waiting on the payment provider.
+
+For the tree to join up, each outbound call must carry the trace context. The W3C Trace Context Recommendation standardises this as the `traceparent` header:
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             version-trace id (16 bytes)-parent span id (8 bytes)-flags
+```
+
+The last field's lowest bit is the sampled flag. Any hop that drops the header (a hand-written HTTP client, a message queue that does not carry headers) breaks the trace into disconnected pieces. Put the context in message headers too, not only HTTP.
+
+### Head versus tail sampling
+
+Keeping every span is usually too expensive, so you sample. The question is when you decide.
+
+| | Head sampling | Tail sampling |
+| --- | --- | --- |
+| Decided | At the root, before anything happens | After the trace completes |
+| How | A probability, such as 1 in 20, carried in the sampled flag | A collector buffers all spans, then keeps errors, slow traces and a share of the rest |
+| Keeps rare errors | Only at the sampling rate | Yes, by rule |
+| Cost | Cheapest; dropped spans are never exported | Every span is exported and held in memory until the decision |
+| Operational catch | None | All spans of a trace must reach the same collector instance |
+
+Start with head sampling at a rate you can afford. Move to tail sampling when the traces you need most, the failures, are the ones you are throwing away.
+
+## OpenTelemetry: SDK, collector and OTLP
+
+OpenTelemetry is the vendor-neutral standard for producing telemetry. It has three parts:
+
+- **API and SDK** in each language. Your code calls the API; the SDK batches, samples and exports. Auto-instrumentation libraries cover common HTTP servers, clients and database drivers.
+- **OTLP**, the protocol between SDKs, collectors and backends, over gRPC (port 4317 by convention) or HTTP (4318).
+- **The Collector**, a separate process that receives, processes (batching, filtering, redacting, tail sampling) and exports to one or more backends.
+
+Stability differs by signal and language, so check before you commit. As of December 2026, the OpenTelemetry specification status page lists tracing as stable for API, SDK and protocol; logs as stable for the bridge API, SDK and protocol; metrics as stable for API and protocol with the SDK marked mixed; and profiles as in development. Per-language maturity varies: the same site lists traces, metrics and logs all stable for Java, Go and .NET, while JavaScript and Python logs are still in development. The Collector is listed as mixed, with stability documented per component.
+
+<ArchDiagram
+  title="A telemetry pipeline with OpenTelemetry"
+  nodes={[
+    { id: "app", label: "Checkout + OTel SDK", kind: "service", col: 1, row: 3 },
+    { id: "collector", label: "OTel Collector", kind: "worker", col: 2, row: 3, note: "batch, tail sample" },
+    { id: "metrics", label: "Metrics store", kind: "database", col: 4, row: 1 },
+    { id: "traces", label: "Trace store", kind: "database", col: 4, row: 3 },
+    { id: "logs", label: "Log store", kind: "storage", col: 4, row: 5 },
+    { id: "alerting", label: "Alerting", kind: "service", col: 5, row: 1, note: "burn-rate rules" },
+    { id: "dash", label: "Dashboards", kind: "client", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "app", to: "collector", label: "OTLP" },
+    { from: "collector", to: "metrics", label: "metrics", via: "v" },
+    { from: "collector", to: "traces", label: "spans" },
+    { from: "collector", to: "logs", label: "logs", via: "v" },
+    { from: "metrics", to: "alerting", label: "rules" },
+    { from: "metrics", to: "dash", label: "query", via: "v", both: true },
+    { from: "traces", to: "dash", label: "query", both: true },
+    { from: "logs", to: "dash", label: "query by trace id", both: true },
+  ]}
+  steps={[
+    { title: "Export", text: "The SDK batches spans, metrics and logs and sends them over OTLP to the Collector, which routes each signal to its own store.", path: ["app", "collector", "metrics"] },
+    { title: "Tail sampling", text: "The Collector holds each trace until it completes, keeps every error and slow trace plus a few percent of the rest, and drops the others.", path: ["app", "collector", "traces"] },
+    { title: "Alert to trace", text: "A burn-rate alert fires. The latency chart carries exemplars, so one click goes from a slow bucket to a trace that landed in it, then to its logs.", path: ["alerting", "metrics", "dash", "traces", "dash", "logs"] },
+    { title: "Collector down", text: "If the only Collector is unreachable, SDKs buffer briefly and then drop. Run Collectors as a redundant pool and watch their own dropped-data metrics.", path: ["app", "collector"] },
+  ]}
+  caption="The Collector decouples your code from your vendors: change backends or sampling by editing its config, not every service."
+/>
+
+An **exemplar** is a sample measurement attached to a metric point, carrying the trace id of a request that produced it. It is the bridge in the "Alert to trace" step: from "p99 is 2 s" to a specific 2-second trace in one click. OpenTelemetry's metrics data model and the OpenMetrics format both support exemplars; your metrics store and dashboard must too.
+
+Auto-instrumentation gives you HTTP and database spans. Add your own for the business operations you will want to slice by. In TypeScript with the OpenTelemetry API, where `logger` is a JSON logger such as pino:
+
+```ts
+import { trace, metrics, SpanStatusCode } from "@opentelemetry/api";
+
+const tracer = trace.getTracer("checkout");
+const authDuration = metrics.getMeter("checkout")
+  .createHistogram("checkout.payment.duration", { unit: "s" });
+
+export function authorise(order: Order): Promise<Authorisation> {
+  return tracer.startActiveSpan("authorise payment", async (span) => {
+    const start = performance.now();
+    span.setAttribute("order.id", order.id); // unbounded: fine on a span
+    let outcome = "ok";
+    try {
+      return await paymentClient.authorise(order);
+    } catch (err) {
+      outcome = "error";
+      span.recordException(err as Error);
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      throw err;
+    } finally {
+      const attrs = { "payment.provider": order.provider, outcome }; // bounded
+      authDuration.record((performance.now() - start) / 1000, attrs);
+      logger.info({ msg: "payment attempt", ...attrs, trace_id: span.spanContext().traceId });
+      span.end();
+    }
+  });
+}
+```
+
+Notice where each value goes: the order id on the span and in the log, only the provider and outcome on the metric. Because the measurement is recorded inside the active span, an SDK with exemplars enabled can attach this trace to the histogram bucket.
+
+## What goes on a dashboard and what pages
+
+Two published methods give a dashboard its first rows.
+
+| Method | For | Signals | Source |
+| --- | --- | --- | --- |
+| RED | Request-driven services | Rate, Errors, Duration (as a histogram) | Tom Wilkie, Grafana Labs |
+| USE | Resources: CPU, memory, disks, pools, queues | Utilisation, Saturation, Errors | Brendan Gregg |
+
+Put RED at the top of every service dashboard, per endpoint, with the SLO and remaining error budget beside it. Put USE for the resources the service depends on underneath: connection pool in use and waiters, queue depth, CPU throttling. The SRE book's "four golden signals" (latency, traffic, errors, saturation) cover the same ground.
+
+Pages are different from dashboards. **Page on symptoms tied to an SLO**, such as the multiwindow burn-rate alerts in the [SLO lesson](/learn/reliability/slos-and-error-budgets): users are being hurt at a rate that will exhaust the budget. Causes (CPU at 90%, a replica lagging, a pod restarting) go on dashboards and into tickets. A cause that never hurts users should not wake anyone, and a symptom with an unfamiliar cause still pages, which is the case observability exists for.
+
+<Callout kind="rule">
+Every page should be actionable, urgent and visible to users. If the right response to an alert is "look at it tomorrow", make it a ticket.
+</Callout>
+
+## Failure modes
+
+**Unbounded label on a metric.** Someone adds `user_id` or a raw URL path with ids in it; series count explodes, the metrics backend slows or drops data, and the bill jumps. Enforce a cardinality limit in the Collector or the backend, and review new labels like schema changes.
+
+**Averaged percentiles.** A dashboard shows the mean of per-pod p99s and looks healthy while users wait. Compute percentiles from summed histograms.
+
+**Broken propagation.** Traces end at the queue or at a hand-rolled client and every service shows a separate root span. Test that one request produces one trace across every hop, including async ones.
+
+**Logging everything at info.** Ingestion costs exceed the compute they describe and searches time out. Sample success lines, keep errors, and move counts to metrics.
+
+**Head sampling hides the failures.** At 1 in 100, a 0.1% error appears in one trace per 100,000 requests. Use tail sampling or always-keep rules for errors.
+
+**Alert on every cause.** Dozens of pages a week for conditions users never noticed, and the real one gets ignored. Page on SLO burn; route the rest to tickets.
+
+## Checklist
+
+- [ ] Each service exports RED metrics per endpoint, with duration as a histogram.
+- [ ] No metric label takes unbounded values; per-request ids live on spans and logs.
+- [ ] Logs are structured JSON and every line written during a request carries the trace id.
+- [ ] Trace context propagates through HTTP, gRPC and message headers, verified end to end.
+- [ ] The sampling strategy keeps errors and slow requests, not just a random share.
+- [ ] Telemetry goes through a redundant pool of Collectors, whose own drop counters are monitored.
+- [ ] The SDK stability for your language and signals was checked against opentelemetry.io.
+- [ ] Pages are burn-rate alerts on SLOs; resource alerts are tickets or dashboards.
+- [ ] Latency charts carry exemplars that open the matching trace.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Ten pods each export a p99 latency from a summary. The dashboard averages them and shows 180 ms. One pod with 40% of the traffic has a p99 of 900 ms. What is true of the fleet-wide p99?",
+      options: [
+        "It is 180 ms, the average",
+        "It cannot be computed from these numbers; export histograms and compute it from summed buckets",
+        "It is 900 ms, the maximum",
+        "It is the median of the ten values",
+      ],
+      answer: 1,
+      why: "Percentiles do not average or combine from per-instance values. The true p99 depends on the full distribution, which summed histogram buckets preserve. The maximum is an upper bound, not the answer.",
+    },
+    {
+      q: "A team adds a tenant_id label to its request-duration histogram to debug one customer. There are 20,000 tenants. What happens first?",
+      options: [
+        "Nothing noticeable; labels are free",
+        "The number of time series multiplies by up to 20,000, straining the metrics backend and the bill",
+        "Logs grow by 20,000 lines a second",
+        "Traces lose their parent spans",
+      ],
+      answer: 1,
+      why: "Each tenant value multiplies every existing series, including each histogram bucket. Put tenant_id on spans and log lines, where it costs bytes, and query those for one customer.",
+    },
+    {
+      q: "Errors affect 0.05% of requests and you head-sample traces at 1%. Engineers complain they never find a failing trace. What fixes it with the least extra cost?",
+      options: [
+        "Raise head sampling to 100%",
+        "Tail-sample in the Collector, keeping every trace with an error plus 1% of the rest",
+        "Add more log lines to the error path",
+        "Lower sampling to 0.1% to reduce noise",
+      ],
+      answer: 1,
+      why: "Tail sampling decides after the outcome is known, so every error trace is kept while successes stay at 1%. Sampling everything works but multiplies storage by 100 for traces you mostly do not need.",
+    },
+    {
+      q: "Which alert should page the on-call engineer?",
+      options: [
+        "CPU above 85% on any pod for 5 minutes",
+        "The checkout error budget burning at 14.4 times over both the last hour and the last 5 minutes",
+        "A pod restarted",
+        "Disk usage above 70% on the log store",
+      ],
+      answer: 1,
+      why: "Only the burn-rate alert says users are being hurt fast enough to matter. The others are causes that may never affect a user; they belong on dashboards or in tickets.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [OpenTelemetry specification status](https://opentelemetry.io/docs/specs/status/). Current stability of each signal for API, SDK and protocol; check it before adopting a signal.
+- [OpenTelemetry sampling](https://opentelemetry.io/docs/concepts/sampling/). Head and tail sampling and the trade-offs of each, from the project's own documentation.
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/). The Recommendation defining the `traceparent` and `tracestate` headers.
+- [Histograms and summaries](https://prometheus.io/docs/practices/histograms/), Prometheus documentation. Why summaries cannot be aggregated and how bucket choice sets the error.
+- [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/), the SRE book. Symptoms versus causes, the four golden signals and what deserves a page.
+- [The USE Method](https://www.brendangregg.com/usemethod.html) (Brendan Gregg). Utilisation, saturation and errors as a checklist for every resource.

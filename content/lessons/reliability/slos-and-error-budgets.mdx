@@ -1,0 +1,246 @@
+export const reviewed = "2026-12";
+
+Your checkout API's dashboard says 99.98% of requests succeeded last month. Support says customers on mobile keep seeing "something went wrong" at the payment step. Both are right: the dashboard counts responses the service sent, and the failures happened at the load balancer when pods were replaced, so the service never saw them.
+
+Meanwhile product wants to ship a new payment method this week and the on-call engineer wants a freeze. Nobody can settle it, because nobody agreed in advance what "reliable enough" means.
+
+A service level objective is that agreement, written as a number users would recognise. Its error budget turns the argument about shipping into arithmetic. This lesson shows how to pick the indicator, set the target, compute the budget in minutes and in requests, and alert on it without paging people for noise.
+
+## Three terms, three audiences
+
+The three terms get used interchangeably. They are for different people and carry different consequences.
+
+| Term | What it is | Who it is for | What happens when you miss it |
+| --- | --- | --- | --- |
+| SLI (indicator) | A measurement: good events divided by valid events | Engineers, to see the service the way users do | Nothing; it is just a number |
+| SLO (objective) | A target for the SLI over a window: "99.9% of checkout requests succeed over 28 days" | The team and its product owner, to decide what to work on | The team changes its priorities, by a policy agreed in advance |
+| SLA (agreement) | A contract that names an SLO-like target and a penalty | Customers and lawyers | Money or credits change hands |
+
+Keep the SLA looser than the SLO. If the internal objective is 99.9%, an external promise of 99.5% leaves room to notice you are slipping and fix it before it costs anything. A team with only an SLA finds out it is in trouble from the finance team.
+
+## Choose indicators a user would recognise
+
+An SLI is a ratio: **good events divided by valid events**, which makes every indicator a percentage between 0 and 100 and lets every budget be computed the same way. This is the form recommended in the Implementing SLOs chapter of the Google SRE Workbook.
+
+Both halves need a definition someone could implement:
+
+- **Valid** excludes what is not your failure: requests rejected for bad input (most 4xx), health checks, traffic from your own load tests.
+- **Good** is what the user would call success: a 2xx or a deliberate 4xx, returned in under a latency threshold the product chose.
+
+A user does not experience CPU, queue depth or replica lag. They experience "the page loaded" and "my payment went through". Choose indicators at that level, and per user journey rather than per service: "add to cart", "checkout", "search".
+
+### Measure as close to the user as you can afford
+
+Where you count changes what you see. The workbook recommends moving measurement towards the user, at the cost of more work.
+
+<ArchDiagram
+  title="Where an SLI can be measured"
+  nodes={[
+    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2, note: "client telemetry" },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "access logs" },
+    { id: "api", label: "Checkout API", kind: "service", col: 3, row: 2, note: "server metrics" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 2 },
+    { id: "probe", label: "Synthetic prober", kind: "external", col: 2, row: 4, note: "1 request per 30 s" },
+  ]}
+  edges={[
+    { from: "client", to: "lb", label: "HTTPS", both: true },
+    { from: "lb", to: "api", label: "HTTP", both: true },
+    { from: "api", to: "db", label: "SQL", both: true },
+    { from: "probe", to: "lb", label: "scripted checkout" },
+  ]}
+  steps={[
+    { title: "Normal request", text: "Every measurement point sees the request and agrees it succeeded.", path: ["client", "lb", "api", "db"] },
+    { title: "Failure before the service", text: "A pod is terminated with requests in flight and the load balancer returns 502. Server metrics never record the request; load balancer logs and the client do.", path: ["client", "lb"] },
+    { title: "No traffic at all", text: "DNS breaks and no requests arrive. A ratio of zero over zero looks fine. Only the prober, sending known traffic on a schedule, notices.", path: ["probe", "lb"] },
+  ]}
+  caption="Server-side metrics are cheapest and miss the most. Load balancer logs are the usual compromise for request-driven services."
+/>
+
+For most HTTP services, count at the load balancer and add a synthetic prober for low-traffic hours. Client telemetry is the most honest view and the noisiest: it includes the user's train going into a tunnel.
+
+### Example indicators by service type
+
+The SRE Workbook groups indicators by the kind of system. These are the starting points it lists, with concrete versions you could write down.
+
+| Service type | Indicator | Good event, concretely | Valid event |
+| --- | --- | --- | --- |
+| Request-driven API | Availability | Response is not a 5xx and not a timeout | Every request except health checks and 4xx from bad input |
+| Request-driven API | Latency | Response completes in under 400 ms | Same as above |
+| Data pipeline | Freshness | Dashboard data is less than 10 minutes old when read | Every read of the dashboard |
+| Data pipeline | Correctness | Output record matches a known-good test input | Every test record injected |
+| Batch job | Coverage | Tenant's nightly export completed | Every tenant scheduled for export |
+| Storage | Durability | Object written can be read back | Every object written |
+
+The thresholds in the table (400 ms, 10 minutes) are examples. Yours come from the product.
+
+## Set the target from user need, then check it against history
+
+Start from what the user needs. If checkout fails one time in a hundred, people retry and some give up; if it fails one time in a thousand, almost nobody notices. That conversation, with a product owner and whatever data you have on abandonment, gives you a candidate target.
+
+Then check it against the last few months. If the service has run at 99.95% and the candidate is 99.9%, the objective is achievable and leaves slack. If it has run at 99.7%, a 99.9% objective is a commitment to a reliability project, and you should say so before signing up. The workbook warns against simply adopting current performance as the target, because that locks in whatever you happen to achieve, but accepts it as a starting point when you have nothing better.
+
+<Callout kind="rule">
+Each extra nine cuts the budget by a factor of ten (43 minutes a month becomes 4), so it usually means new redundancy, slower releases or both, and your users cannot see past the reliability of their own network and phone. Choose the lowest target users would not complain about, not the highest one you can hit.
+</Callout>
+
+## Error budget arithmetic
+
+The error budget is one minus the objective. At 99.9% you may fail 0.1% of valid events in the window.
+
+The workbook recommends a four-week rolling window: it always contains the same number of weekends, and an outage on the last day of a month is not forgotten on the first. Some teams use 30 days to match calendar reporting. Both give a budget in minutes:
+
+```text
+28 days = 28 * 24 * 60 = 40,320 minutes
+30 days = 30 * 24 * 60 = 43,200 minutes
+
+99.9%  over 28 days: 40,320 * 0.001 = 40.3 minutes
+99.9%  over 30 days: 43,200 * 0.001 = 43.2 minutes
+```
+
+| Objective | Budget, 28 days | Budget, 30 days |
+| --- | --- | --- |
+| 99% | 403 minutes (6.7 hours) | 432 minutes (7.2 hours) |
+| 99.5% | 202 minutes | 216 minutes |
+| 99.9% | 40.3 minutes | 43.2 minutes |
+| 99.95% | 20.2 minutes | 21.6 minutes |
+| 99.99% | 4.0 minutes | 4.3 minutes |
+
+Minutes are how people talk. Requests are how a request-based SLI actually spends. Assume an average of 200 requests a second over a 28-day window:
+
+```text
+valid requests = 200 * 86,400 * 28 = 483,840,000
+budget at 99.9% = 483,840,000 * 0.001 = 483,840 failed requests
+
+A 10-minute total outage at a peak of 600 requests a second:
+600 * 600 = 360,000 failed requests
+360,000 / 483,840 = 74% of the budget
+```
+
+The same outage is 10 / 40.3, or 25%, of the time budget. Traffic is not flat, so an outage at peak costs a request-based budget far more than its minutes suggest, and one at 4 a.m. costs less. That is the point of counting requests: the budget tracks how many users were hurt.
+
+<Lab id="availability">Compose a chain of dependencies, convert each objective into minutes of downtime, and see how much budget is left for your own service.</Lab>
+
+## Spend the budget: ship or stabilise
+
+A budget only changes behaviour if the consequence is agreed before it runs out. The Google SRE Workbook publishes an example error budget policy. Its core rules: if the service has exceeded its budget over the preceding four weeks, halt all changes and releases except urgent fixes and security patches until it is back within the objective; and any single incident that consumes more than 20% of the four-week budget gets a postmortem with at least one high-priority action.
+
+That gives you a decision procedure:
+
+| Budget state | What the team does |
+| --- | --- |
+| Plenty left, burning slowly | Ship. Take reasonable risks: a migration, a dependency upgrade, a bigger canary step |
+| Being spent faster than the window allows | Slow down. Smaller changes, longer canaries, look at what is eating it |
+| Exhausted | Freeze features. Work goes to the causes of the spend until the rolling window recovers |
+
+The budget is also a licence. A service that sits at 99.99% against a 99.9% objective is over-investing in reliability, and the team can move faster, run chaos tests or retire an expensive redundancy.
+
+<Callout kind="decision">
+Get the product owner to sign the policy while the budget is full. Agreeing on a feature freeze in the middle of an incident review never goes well.
+</Callout>
+
+## Alert on burn rate, not on single errors
+
+Burn rate is how fast you are spending the budget, relative to spending it exactly over the window:
+
+```text
+burn rate = observed error rate / (1 - objective)
+
+objective 99.9%, observed error rate 0.1%  -> burn rate 1 (budget lasts the window)
+objective 99.9%, observed error rate 1.44% -> burn rate 14.4
+```
+
+At a burn rate of 14.4, a 30-day budget is gone in 30 / 14.4, about 2.1 days. One hour at that rate spends 14.4 / 720 of the budget, which is 2%.
+
+The Alerting on SLOs chapter of the Google SRE Workbook works through several alerting schemes and recommends **multiwindow, multi-burn-rate alerts**. Its published parameters for a 99.9% objective over 30 days:
+
+| Severity | Long window | Short window | Burn rate | Budget consumed |
+| --- | --- | --- | --- | --- |
+| Page | 1 hour | 5 minutes | 14.4 | 2% |
+| Page | 6 hours | 30 minutes | 6 | 5% |
+| Ticket | 3 days | 6 hours | 1 | 10% |
+
+Each alert fires only when the burn rate exceeds the threshold over **both** windows. The long window makes the alert significant: 2% of a month's budget in an hour is worth waking someone for. The short window, one twelfth of the long one as the chapter suggests, makes it current: once the problem stops, the 5-minute rate drops and the alert clears, instead of firing for the rest of the hour.
+
+The thresholds scale with the objective. For 99.9%, the fast page fires at an error rate of 14.4 times 0.1%, which is 1.44%. For 99.5%, the same burn rate means 7.2%. Write the rules in terms of burn rate and the objective, not hard-coded error percentages.
+
+<Callout kind="production">
+Low-traffic services break ratio alerts. With 50 requests an hour, two failures is a 4% error rate and pages at 99.9%. Add synthetic traffic, group small services under one objective, or require a minimum count of failures before the alert can fire.
+</Callout>
+
+## Failure modes
+
+**The 100% objective.** It has no budget, so every failure is a crisis and no change is ever safe. Real users see failures from their own networks well before they see yours. Pick a number below 100 and defend it.
+
+**Per-server objectives.** "Each host at 99.9%" pages someone when one pod of forty is unhealthy and the load balancer has already routed around it. Objectives describe the service as users reach it, aggregated across instances.
+
+**Alerting on causes.** CPU above 80%, replica lag above 5 seconds, a full disk queue. Some of these never hurt a user and some user-facing failures trip none of them. Page on symptoms (budget burn); send causes to dashboards and tickets.
+
+**Server-side measurement only.** The dashboard stays green during failures that happen in front of the service, as in the opening. Count at the load balancer, and probe.
+
+**An objective nobody enforces.** The budget runs out, nothing changes, and the team learns the number is decoration. Without a signed policy, an SLO is a metric.
+
+**Too many objectives.** Twenty indicators per service means nobody knows which one matters. Two or three per user journey (availability, latency, maybe freshness) is plenty.
+
+## Checklist
+
+- [ ] Each objective is written per user journey, with the good and valid events defined precisely enough to implement.
+- [ ] The SLI is measured at the load balancer or the client, not only inside the service.
+- [ ] A synthetic prober covers hours when real traffic is too low to measure.
+- [ ] The target was set with the product owner and checked against at least a month of history.
+- [ ] The window (28 or 30 days, rolling) and the budget in minutes and in requests are written next to the objective.
+- [ ] An error budget policy says what changes when the budget is exhausted, and the product owner has agreed to it.
+- [ ] Pages fire on multiwindow burn-rate rules, not on individual errors or resource thresholds.
+- [ ] Any external SLA is looser than the internal objective.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service has a 99.9% availability objective over 28 days and serves a steady 100 requests a second. A bad deploy returns errors for every request for 15 minutes. Roughly how much of the request budget is spent?",
+      options: ["About 4%", "About 37%", "About 15%", "All of it"],
+      answer: 1,
+      why: "The budget is 100 * 86,400 * 28 * 0.001, about 241,920 requests. Fifteen minutes of total failure is 100 * 900 = 90,000, about 37%. With flat traffic this matches the time view: 15 of 40.3 minutes.",
+    },
+    {
+      q: "Your server metrics show 99.98% success, but users report checkout failures during deploys. Which change makes the SLI reflect what they see?",
+      options: [
+        "Raise the objective to 99.99% so small dips alert",
+        "Count successes and failures from load balancer logs instead of the service's own metrics",
+        "Add CPU and memory alerts to every pod",
+        "Measure each pod's success rate separately",
+      ],
+      answer: 1,
+      why: "Requests failed by the load balancer during pod replacement never reach the service, so its metrics cannot count them. Raising the target changes nothing if the failures are invisible to the measurement.",
+    },
+    {
+      q: "With a 99.9% objective, the error rate has been 2% for the last 70 minutes and 0.05% for the last 5 minutes. Under the Workbook's multiwindow rules, does the fast page fire?",
+      options: [
+        "Yes, the 1-hour burn rate is 20, above 14.4",
+        "No, the short window shows the problem has stopped",
+        "Yes, any burn rate above 1 pages",
+        "No, 2% is below the 99.9% threshold",
+      ],
+      answer: 1,
+      why: "Both windows must exceed the threshold. The 1-hour burn rate is 20, but the 5-minute rate is 0.5, so the incident is over and paging now would wake someone for nothing. That is exactly what the short window is for.",
+    },
+    {
+      q: "A team wants to set its first objective. The service ran at 99.7% last quarter, and the product owner asks for 99.99%. What is the best next step?",
+      options: [
+        "Set 99.99%; the objective should be aspirational",
+        "Set 99.7%, the current performance, and never revisit it",
+        "Agree a target from what users need, likely between the two, and state that anything above 99.7% requires reliability work first",
+        "Skip the objective until the service reaches 99.99%",
+      ],
+      answer: 2,
+      why: "A target the service has never met is exhausted on day one and teaches everyone to ignore it. Current performance is a starting point, not the answer; the gap between it and user need is the reliability backlog, stated openly.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Implementing SLOs](https://sre.google/workbook/implementing-slos/), Google SRE Workbook. Good-over-valid indicators, where to measure them, the example SLIs by service type and the four-week window.
+- [Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/), Google SRE Workbook. Six alerting schemes compared, ending with the multiwindow, multi-burn-rate parameters used above.
+- [Example error budget policy](https://sre.google/workbook/error-budget-policy/), Google SRE Workbook. A complete policy you can adapt, including the freeze rule and the 20% postmortem threshold.
+- [Service Level Objectives](https://sre.google/sre-book/service-level-objectives/), Site Reliability Engineering (the SRE book). The original chapter on indicators, objectives and agreements, and why 100% is the wrong target.
