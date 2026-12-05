@@ -1,0 +1,682 @@
+export const reviewed = "2026-12";
+
+A partner integration needs bigger pages from `GET /orders`, so product asks for the maximum page size to become configuration instead of the hard-coded 100. It is a four-line change. Getting it to production safely touches every tool on the DevOps path: a pull request, CI, an image, a registry, a configuration repository, Argo CD, a rolling update, Prometheus and an alert. This lesson follows that one change from `git push` to a monitored rollout, then follows a bad release of it back out by reverting one commit.
+
+Every file appears in full, and they agree with each other: the image name, the `app: orders` label, port 8080 named `http`, the probe paths, the job label the alert queries. That consistency is the point. Most failed deploys are not bad code; they are two files that disagree about a name. Written against Spring Boot 4.2 on Java 25, GitHub Actions with the action versions pinned in [GitHub Actions in practice](/learn/cicd/github-actions), Argo CD 3.6, Kubernetes 1.37 documentation, Prometheus 3.16 and Trivy 0.77.
+
+The hands-on has two tiers. Tier one runs on Docker alone and we ran it: build, scan, run, and an alert rule tested and then fired against a local Prometheus. Tier two is the full path on GitHub and a local kind cluster; we verified it line by line against current documentation but could not execute it here, and it is marked as such.
+
+## The change and its pull request
+
+The order service is the one from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers) with Actuator and the Prometheus registry added as in [monitoring with Prometheus and Grafana](/learn/platform/monitoring-with-prometheus-and-grafana). The change, in `OrderController.java`, adds a constructor parameter and uses it in `list`:
+
+```java
+    private final OrderService orders;
+    private final int maxPageSize;
+
+    public OrderController(OrderService orders,
+                           @Value("${orders.page.max-size:100}") int maxPageSize) {
+        this.orders = orders;
+        this.maxPageSize = maxPageSize;
+    }
+```
+
+```java
+        int safeSize = Math.clamp(size, 1, maxPageSize);
+```
+
+with `import org.springframework.beans.factory.annotation.Value;`. Spring's relaxed binding means the environment variable `ORDERS_PAGE_MAX_SIZE` sets `orders.page.max-size`, which is how Kubernetes will configure it. The default keeps today's behaviour, so the change is safe to deploy before anyone sets the value.
+
+It goes up as a short-lived branch and a pull request, as in [Git workflows for teams](/learn/cicd/git-workflows). `ci.yml` runs on the pull request; branch protection requires it to pass and one review before merge.
+
+## CI builds once and identifies the image by digest
+
+The repository holds two workflows. In `.github/workflows/ci.yml`, which runs on every pull request and push to `main`:
+
+```yaml
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - run: ./mvnw -B verify
+      - run: docker build -t orders:${{ github.sha }} .
+```
+
+The last step only proves the Dockerfile still builds; nothing is pushed from a pull request. The Dockerfile is the one from [writing good Dockerfiles](/learn/containers/writing-dockerfiles), minus its `HEALTHCHECK`, which Kubernetes ignores in favour of probes. In `Dockerfile`, the build stage:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+
+FROM eclipse-temurin:25-jdk-noble@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f AS build
+WORKDIR /src
+COPY mvnw pom.xml ./
+COPY .mvn/ .mvn/
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q dependency:go-offline
+COPY src/ src/
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
+ && cp target/orders-0.0.1-SNAPSHOT.jar application.jar \
+ && java -Djarmode=tools -jar application.jar extract --layers --destination /extracted
+```
+
+and the runtime stage, which runs as the numeric user `10001:10001` so the pod's `runAsNonRoot` check can verify it:
+
+```dockerfile
+FROM eclipse-temurin:25-jre-noble@sha256:22979b66470fe2b26bfe2716793388ddcc131cc6965772f1d0383c8154138fdd
+RUN groupadd --system --gid 10001 orders \
+ && useradd --system --uid 10001 --gid orders --no-create-home orders
+WORKDIR /app
+COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/dependencies/ ./
+COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/spring-boot-loader/ ./
+COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/snapshot-dependencies/ ./
+COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/application/ ./
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "application.jar"]
+```
+
+Releasing is pushing a tag. After the merge, the release is cut with `git tag v1.0.1` and `git push origin v1.0.1`, which starts `.github/workflows/deploy.yml`. Its first job builds and pushes once, tagged with the version and the commit SHA, and exports the digest:
+
+```yaml
+name: deploy
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/orders:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/orders:${{ github.sha }}
+      - name: Scan the pushed image
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/orders@${{ steps.push.outputs.digest }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD aquasec/trivy:0.77.0 image --timeout 15m --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"
+```
+
+Tags are for people; the digest is the identity. `orders:1.0.1` can be pushed again, `orders@sha256:...` cannot change, so everything downstream refers to the digest. GHCR needs a lowercase owner. The scan runs against exactly the bytes that will deploy, and a HIGH or CRITICAL finding fails the job before promotion. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) and [image security](/learn/containers/image-security-and-registries) cover both decisions; [pipeline security](/learn/cicd/pipeline-security) adds signing and provenance.
+
+## Promotion is a pull request to the configuration repository
+
+The second job of `deploy.yml` changes one line in `orders-config` and opens a pull request. It holds a token for that repository only and no cluster credentials:
+
+```yaml
+  promote:
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/orders-config
+          token: ${{ secrets.CONFIG_REPO_TOKEN }}
+      - env:
+          GH_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/orders@${{ needs.image.outputs.digest }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          cd apps/orders/overlays/production
+          kustomize edit set image "orders=$IMAGE"
+          git switch -c "promote-orders-$VERSION"
+          git -c user.name=orders-ci -c user.email=orders-ci@users.noreply.github.com commit -am "orders: promote $VERSION to production"
+          git push origin HEAD
+          gh pr create --fill --base main
+```
+
+Values reach the script through `env`, not `${{ }}` inside `run`, so a crafted tag name cannot inject shell. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 as of December 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: orders-prod
+resources:
+- ../../base
+replicas:
+- count: 4
+  name: orders
+images:
+- digest: sha256:<digest from the image job>
+  name: orders
+  newName: ghcr.io/acme/orders
+```
+
+`images` rewrites every container whose image is named `orders`. The promotion pull request is a one-line diff of the digest; merging it is the deploy decision, recorded with a reviewer.
+
+## The cluster side: base manifests and the Argo CD Application
+
+The base matches the Kubernetes track: label `app: orders`, container port 8080 named `http`, probes on Actuator's health groups. In `apps/orders/base/deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          ports:
+            - name: http
+              containerPort: 8080
+```
+
+The rest of the same container entry, continuing the file: three probes on the named port, and resource requests and a memory limit.
+
+```yaml
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            failureThreshold: 30
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+```
+
+`maxUnavailable: 0` and `maxSurge: 1` mean the rollout adds one new pod, waits until its readiness probe passes, and only then removes an old one, so capacity never drops below four. A pod that never becomes ready stalls the rollout with the old pods still serving; [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize) walks through the arithmetic and [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) the probe settings.
+
+The Service carries the label too, because the ServiceMonitor selects Services, not pods. In `apps/orders/base/service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+  labels:
+    app: orders
+spec:
+  selector:
+    app: orders
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+```
+
+In `apps/orders/base/servicemonitor.yaml`, the scrape target from the monitoring lesson. The Prometheus Operator sets the `job` label to the Service name, `orders`, which is what the alert queries:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: orders
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app: orders
+  endpoints:
+    - port: http
+      path: /actuator/prometheus
+      interval: 15s
+```
+
+The alert ships with the service, in `apps/orders/base/prometheusrule.yaml`. It is the fast-burn rule for a 99.9% objective from [SLOs and error budgets](/learn/reliability/slos-and-error-budgets), written without recording rules so this file stands alone:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: orders-slo
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: orders-slo
+      rules:
+        - alert: OrdersErrorBudgetFastBurn
+          expr: |
+            (
+              sum(rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*", status=~"5.."}[1h]))
+              / sum(rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*"}[1h]))
+            ) > (14.4 * 0.001)
+            and
+            (
+              sum(rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*", status=~"5.."}[5m]))
+              / sum(rate(http_server_requests_seconds_count{job="orders", uri!~"/actuator.*"}[5m]))
+            ) > (14.4 * 0.001)
+          for: 2m
+          labels:
+            severity: page
+          annotations:
+            summary: "orders is spending its 30-day error budget 14.4 times too fast"
+```
+
+`release: kube-prometheus-stack` is the label that chart's Prometheus selects rules and monitors by; check yours. In `apps/orders/base/kustomization.yaml`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+  - servicemonitor.yaml
+  - prometheusrule.yaml
+```
+
+Argo CD is pointed at the overlay once, by a person, in `argocd/orders-production.yaml`:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-production
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/acme/orders-config.git
+    targetRevision: main
+    path: apps/orders/overlays/production
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: orders-prod
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+```
+
+When the promotion pull request merges, the controller notices on its next poll (about every three minutes by default) or at once with a webhook, renders the overlay, and applies the changed Deployment. Kubernetes runs the rolling update; Argo CD reports `Progressing` until it finishes and `Healthy` after.
+
+### Migrations run before the code that needs them
+
+This change has no schema change. When one does, for example a `currency` column in the persisted service from [database migrations with Flyway](/learn/spring-data/database-migrations), the rule from [zero-downtime migrations](/learn/reliability/zero-downtime-migrations) sets the order of releases, because during a rolling update old and new pods run side by side against one database:
+
+| Release | Database change | Code |
+| --- | --- | --- |
+| Expand | Add the column, nullable, no default rewrite | Old code ignores it; new code writes it and tolerates nulls |
+| Migrate | Backfill in batches | Reads the column |
+| Contract | Drop what the old code used, one release later | Never references the dropped column |
+
+Flyway runs at startup, so the first new pod applies the expand step before it reports ready. Each step is its own trip through this whole pipeline.
+
+## Watching the rollout, and the bad release
+
+<ArchDiagram
+  title="One change from push to production, and back"
+  nodes={[
+    { id: "dev", label: "Engineer", kind: "client", col: 1, row: 1 },
+    { id: "app", label: "orders repo", kind: "storage", col: 2, row: 1 },
+    { id: "ci", label: "GitHub Actions", kind: "worker", col: 3, row: 1, note: "ci.yml, deploy.yml" },
+    { id: "reg", label: "ghcr.io", kind: "storage", col: 4, row: 1, note: "orders@sha256" },
+    { id: "cfg", label: "orders-config repo", kind: "storage", col: 3, row: 3, note: "digest in overlay" },
+    { id: "argo", label: "Argo CD", kind: "service", col: 4, row: 3 },
+    { id: "pods", label: "orders pods", kind: "service", col: 5, row: 3, note: "orders-prod, 4 pods" },
+    { id: "prom", label: "Prometheus", kind: "database", col: 5, row: 5, note: "fast-burn rule" },
+    { id: "am", label: "Alertmanager", kind: "worker", col: 4, row: 5 },
+    { id: "oncall", label: "On-call engineer", kind: "client", col: 3, row: 5 },
+  ]}
+  edges={[
+    { from: "dev", to: "app", label: "push" },
+    { from: "app", to: "ci", label: "trigger" },
+    { from: "ci", to: "reg", label: "push" },
+    { from: "ci", to: "cfg", label: "promotion PR" },
+    { from: "cfg", to: "argo", label: "poll" },
+    { from: "argo", to: "pods", label: "apply" },
+    { from: "pods", to: "reg", label: "pull by digest", via: "v" },
+    { from: "prom", to: "pods", label: "scrape" },
+    { from: "prom", to: "am", label: "alert" },
+    { from: "am", to: "oncall", label: "page" },
+    { from: "oncall", to: "cfg", label: "git revert" },
+  ]}
+  steps={[
+    { title: "Happy path", text: "The tag push runs deploy.yml: build, scan, push by digest, then a one-line promotion PR. After merge Argo CD applies the overlay and the rolling update swaps pods one at a time, each gated by its readiness probe.", path: ["dev", "app", "ci", "cfg", "argo", "pods", "reg"] },
+    { title: "Watching it", text: "Prometheus scrapes each new pod within 15 s of it appearing. The fast-burn rule needs errors in both the 1-hour and 5-minute windows, for 2 minutes, before it fires.", path: ["prom", "pods"] },
+    { title: "Rollback", text: "The page reaches the on-call engineer, who reverts the promotion commit. Argo CD syncs the previous digest and configuration, and a new rolling update restores the old pods.", path: ["prom", "am", "oncall", "cfg", "argo", "pods"] },
+  ]}
+  caption="CI never touches the cluster and nobody runs kubectl: both the deploy and the rollback are commits to orders-config."
+/>
+
+Two weeks later the partner asks for unlimited pages, and the next promotion pull request sets the value in the production overlay. It adds `patches: - path: page-size.yaml` to the overlay's `kustomization.yaml` and, in `apps/orders/overlays/production/page-size.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  template:
+    spec:
+      containers:
+        - name: orders
+          env:
+            - name: ORDERS_PAGE_MAX_SIZE
+              value: "0"
+```
+
+The author meant zero as "no limit". `Math.clamp(size, 1, 0)` throws `IllegalArgumentException: 1 > 0`, so every list request returns 500. Every new pod starts, passes its readiness probe and takes traffic, because readiness asks whether the process can serve, not whether its business logic is right. The rollout completes, Argo CD shows `Synced` and `Healthy`, and the only thing that notices is the alert. Tier one reproduces exactly this: in our run the alert went pending 28 seconds after the bad configuration started serving and fired two minutes after that.
+
+The rollback is one command in a checkout of `orders-config`, reviewed like any other change:
+
+```bash
+git revert --no-edit HEAD
+git push origin main
+```
+
+Reverting rather than resetting keeps the bad release in the history; the next sync restores the previous overlay. Argo CD's own rollback button is refused for an Application with automated sync, which is one more reason to roll back through Git. [Safe deploys](/learn/reliability/safe-deploys) covers canaries that would have caught this on one pod instead of four, and [debugging workloads](/learn/kubernetes/debugging-kubernetes) the case where the rollout stalls instead.
+
+### Where it can fail and where the time goes
+
+| Stage | Tool | What can fail | How you find out |
+| --- | --- | --- | --- |
+| Pull request | `ci.yml` | Tests, compile, Dockerfile | Red check on the PR |
+| Release build | `deploy.yml` | Push permission, Trivy finding, scan timeout | Failed job, no promotion PR |
+| Promotion | Config repo PR | Wrong digest, typo in overlay | Review; `kustomize build` in the config repo's CI |
+| Sync | Argo CD | Invalid manifest, missing CRD, RBAC | Application `OutOfSync` or sync error |
+| Rollout | Deployment controller | Crash loop, failed readiness, image pull | Rollout stalls; `Degraded` after `progressDeadlineSeconds` (default 600) |
+| Running | Prometheus and Alertmanager | Logic bugs readiness cannot see | Burn-rate page |
+
+Time from merge to pods running is the sum of the build, the review of the promotion PR, Argo CD's poll (up to about three minutes without a webhook), and the rollout, which for four pods with surge one is four pod start-ups plus readiness each. Time from a bad release to a page is at least the `for` duration plus one or two evaluation intervals. The human steps (two reviews) usually dominate, and that is where teams buy speed with auto-merge for low-risk promotions.
+
+## Hands-on
+
+### Tier one: build, scan, run and fire the alert (run with Docker)
+
+You need Docker, `git` and the order service from the first section with the change committed. Allow 20 minutes.
+
+1. Add `Dockerfile` (both blocks, in order) and a `.dockerignore` containing `target/`, then build and tag the image as CI would, by version and by commit:
+
+```bash
+docker build -t orders:1.0.1 -t orders:$(git rev-parse HEAD) .
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --timeout 15m --scanners vuln --severity HIGH,CRITICAL --exit-code 1 orders:1.0.1
+```
+
+```text
+Report Summary
+
+┌──────────────────────────────────────────────────────────────┬────────┬─────────────────┐
+│                            Target                            │  Type  │ Vulnerabilities │
+├──────────────────────────────────────────────────────────────┼────────┼─────────────────┤
+│ orders:1.0.1 (ubuntu 24.04)                                  │ ubuntu │        0        │
+├──────────────────────────────────────────────────────────────┼────────┼─────────────────┤
+│ app/application.jar                                          │  jar   │        0        │
+```
+
+The table continues with one row per jar, all 0 in our run in December 2026; your counts depend on the day's vulnerability database.
+
+2. Unit-test the alert rule before any cluster sees it. Extract the rule groups from `prometheusrule.yaml` into a plain rule file, the same way the config repository's CI should:
+
+```bash
+sed -n '/^spec:/,$p' apps/orders/base/prometheusrule.yaml | tail -n +2 | sed 's/^  //' > orders-slo.rules.yml
+```
+
+In `orders-slo.test.yml`, synthetic traffic of 6 requests a second that starts failing at one in ten after 5 minutes:
+
+```yaml
+rule_files:
+  - orders-slo.rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="orders", uri="/orders", status="200"}'
+        values: '0+90x80'
+      - series: 'http_server_requests_seconds_count{job="orders", uri="/orders", status="500"}'
+        values: '0x20 10+10x60'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: OrdersErrorBudgetFastBurn
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: OrdersErrorBudgetFastBurn
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "orders is spending its 30-day error budget 14.4 times too fast"
+```
+
+```bash
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint promtool prom/prometheus:v3.16.0 test rules orders-slo.test.yml
+```
+
+```text
+Processing test file: orders-slo.test.yml
+  SUCCESS
+```
+
+At 6 minutes the alert is pending, which `exp_alerts: []` accepts; by 8 minutes the 2-minute `for` has passed.
+
+3. Run the image with a local Prometheus. In `prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files:
+  - /etc/prometheus/orders-slo.rules.yml
+scrape_configs:
+  - job_name: orders
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["orders:8080"]
+```
+
+In `compose.yaml`:
+
+```yaml
+services:
+  orders:
+    image: orders:1.0.1
+    environment:
+      ORDERS_PAGE_MAX_SIZE: ${ORDERS_PAGE_MAX_SIZE:-100}
+    ports:
+      - "8080:8080"
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./orders-slo.rules.yml:/etc/prometheus/orders-slo.rules.yml:ro
+    ports:
+      - "9090:9090"
+```
+
+```bash
+docker compose up -d
+curl -s localhost:8080/actuator/health/readiness
+curl -s 'localhost:8080/orders?size=500'
+docker inspect "$(docker compose ps -q orders)" --format '{{.Config.User}}'
+```
+
+```text
+{"status":"UP"}
+{"items":[],"page":0,"size":100,"totalItems":0}
+10001:10001
+```
+
+4. Ship the bad configuration and send traffic:
+
+```bash
+ORDERS_PAGE_MAX_SIZE=0 docker compose up -d orders
+curl -s localhost:8080/actuator/health/readiness
+curl -s -o /dev/null -w '%{http_code}\n' 'localhost:8080/orders?size=10'
+while true; do curl -s -o /dev/null 'localhost:8080/orders?size=10'; curl -s -o /dev/null localhost:8080/orders/1; sleep 0.2; done
+```
+
+Readiness still says `{"status":"UP"}` and the list returns `500`. In a second terminal, check `ALERTS` every 30 seconds:
+
+```bash
+docker compose exec prometheus promtool query instant http://localhost:9090 'ALERTS'
+```
+
+```text
+ALERTS{alertname="OrdersErrorBudgetFastBurn", alertstate="pending", severity="page"} => 1 @[1796498909.951]
+ALERTS{alertname="OrdersErrorBudgetFastBurn", alertstate="firing", severity="page"} => 1 @[1796499032.264]
+```
+
+The two lines come from two runs of the command, about two minutes apart. There is no `job` label on the alert because `sum` without `by` drops it; add `by (job)` if your routing needs it.
+
+5. Roll back with `docker compose up -d orders` (the default of 100 again) and leave the loop running. The alert clears once the 5-minute window no longer exceeds the threshold: in our run, five minutes after the rollback. Then stop the loop and run `docker compose down -v`.
+
+### Tier two: the full path on GitHub and kind (verified by reading, not executed)
+
+We could not run this tier here: it needs a GitHub account and a Kubernetes cluster. Every file and command was checked against the current GitHub Actions, Argo CD, Prometheus Operator and Kubernetes documentation. Expected outputs below are the documented shapes.
+
+1. Create the local kind cluster from [how Kubernetes works](/learn/kubernetes/kubernetes-architecture), install Argo CD 3.6.4 as in [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd), and install the kube-prometheus-stack Helm chart with release name `kube-prometheus-stack` in namespace `monitoring`.
+2. Create two repositories, `orders` (code, `Dockerfile`, both workflows) and `orders-config` (the `apps/orders` tree and `argocd/orders-production.yaml`), replacing `acme` with your lowercase user name. Add a fine-grained token with contents and pull-request write access to `orders-config` only, as the `CONFIG_REPO_TOKEN` secret of `orders`. Make the package public after the first push, or give the cluster a pull secret.
+3. `kubectl apply -f argocd/orders-production.yaml`. Push a branch with the change, open the PR, merge it after `ci` passes, then `git tag v1.0.1` and `git push origin v1.0.1`.
+4. When `deploy` finishes, merge the promotion PR in `orders-config` and watch: `kubectl -n orders-prod rollout status deployment/orders` ends with `deployment "orders" successfully rolled out`, and `kubectl -n argocd get application orders-production` shows `Synced` and `Healthy`.
+5. Merge a second promotion PR adding `page-size.yaml`, send list traffic through `kubectl -n orders-prod port-forward service/orders 8080:80`, and watch the alert in the Prometheus UI. Revert the commit and watch the rollout restore the previous pods.
+
+## Common mistakes
+
+**Promoting a tag instead of a digest.** Symptom: production runs code nobody reviewed, because `1.0.1` was pushed twice. Fix: overlays reference `@sha256:`, written by CI from the build output.
+
+**Readiness as the only safety net.** Symptom: the rollout completes, Argo CD is green, users get 500s. Readiness catches processes that cannot serve, not wrong answers. Fix: burn-rate alerts, and canaries for risky changes.
+
+**The ServiceMonitor port as a number.** Symptom: no `orders` target in Prometheus, no error, and an alert that can never fire. Fix: `port: http`, the Service port's name.
+
+**`runAsNonRoot` with a named user.** Symptom: `CreateContainerConfigError` with `container has runAsNonRoot and image has non-numeric user`. Fix: `USER 10001:10001` in the Dockerfile.
+
+**Trivy timing out on the first run.** Symptom: `FATAL ... context deadline exceeded` while it analyses the jar layer, and a failed job with no findings. This happened to us with the default 5-minute timeout. Fix: `--timeout 15m` and a persistent cache.
+
+**Cluster credentials in CI.** Symptom: a leaked CI token can change production directly. Fix: CI writes to `orders-config` only; Argo CD pulls.
+
+## Checklist
+
+- [ ] Every image is built once per release, tagged with version and commit, and deployed by digest.
+- [ ] The pushed digest is scanned before promotion, and a HIGH or CRITICAL finding stops it.
+- [ ] Promotion to production is a reviewed pull request in the configuration repository.
+- [ ] CI has no cluster credentials; its token can write only to the configuration repository.
+- [ ] Deployments use `maxUnavailable: 0`, startup, liveness and readiness probes on Actuator's health groups, and a numeric non-root user.
+- [ ] Label `app: orders`, port name `http` and the `job` label used by alerts agree across Deployment, Service, ServiceMonitor and rule.
+- [ ] Alert rules live next to the manifests and are unit-tested with `promtool test rules` in CI.
+- [ ] Schema changes ship as separate expand and contract releases.
+- [ ] Rollback is `git revert` of the promotion commit, and the team has practised it.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A release makes GET /orders return 500 for every request, but the process starts normally. With this lesson's Deployment, what happens during the rollout?",
+      options: [
+        "The rollout stalls because readiness fails",
+        "The rollout completes and every pod serves 500s until the burn-rate alert pages",
+        "Kubernetes restarts the pods because liveness fails",
+        "Argo CD marks the Application Degraded and rolls back",
+      ],
+      answer: 1,
+      why: "Readiness and liveness call Actuator health groups, which report UP for a process that can serve. Nothing in Kubernetes inspects business responses, so only the metrics-based alert notices.",
+    },
+    {
+      q: "The production overlay references ghcr.io/acme/orders:1.0.1. Someone rebuilds and pushes 1.0.1 with a hotfix. What happens to pods created by the next node drain?",
+      options: [
+        "They may run the new bytes, so production now mixes two builds under one name",
+        "They keep running the original image, because Kubernetes caches tags forever",
+        "The push is rejected because tags are immutable in every registry",
+        "Argo CD detects the change and opens a pull request",
+      ],
+      answer: 0,
+      why: "A tag is a movable pointer. New pods on nodes without the old image cached pull whatever 1.0.1 points to now. A digest names exact bytes, which is why promotion uses it.",
+    },
+    {
+      q: "Prometheus has no orders target after the rollout. The Service's port is named http on port 80, and the ServiceMonitor says port: 8080. What is the fix?",
+      options: [
+        "Change the Service to port 8080",
+        "Set honor_labels on the scrape",
+        "Change the ServiceMonitor to port: http",
+        "Add the Prometheus Operator's release label to the pods",
+      ],
+      answer: 2,
+      why: "endpoints[].port names a Service port. 8080 matches no name, so the operator generates no target and reports no error. The release label matters on the ServiceMonitor itself, not on pods.",
+    },
+    {
+      q: "The bad release is live and paging. Which rollback keeps the cluster and Git in agreement?",
+      options: [
+        "kubectl rollout undo deployment/orders",
+        "git revert the promotion commit in orders-config and push",
+        "Click Rollback in the Argo CD UI",
+        "Force-push orders-config to the previous commit",
+      ],
+      answer: 1,
+      why: "With automated sync and selfHeal, kubectl rollout undo is reverted by Argo CD within seconds, and Argo CD refuses its own rollback for auto-synced apps. A revert records who rolled back and why; a force-push erases the bad release from history.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/), Kubernetes documentation. Rolling update parameters, progress deadlines and rollout status.
+- [Automated sync policy](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/), Argo CD documentation. Prune, self-heal and why rollback is disabled with automated sync.
+- [Getting started with the Prometheus Operator](https://prometheus-operator.dev/docs/developer/getting-started/). ServiceMonitor and Prometheus selectors.
+- [Unit testing for rules](https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/), Prometheus documentation. The `promtool test rules` format used in tier one.
+- [Security hardening for GitHub Actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions), GitHub documentation. Pinning actions, token permissions and script injection.
+- [Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/), Google SRE Workbook. The burn-rate thresholds behind the rule.

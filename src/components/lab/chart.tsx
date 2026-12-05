@@ -1,4 +1,7 @@
-import type { CSSProperties } from "react";
+"use client";
+
+import { useRef, type CSSProperties } from "react";
+import { useScrollFocus } from "@/lib/use-scroll-focus";
 import styles from "./lab.module.css";
 
 /**
@@ -60,10 +63,14 @@ export function LineChart({ title, series, xLabel, yLabel, xFormat = compact, yF
   const sx = (x: number) => M.left + ((x - xMin) / (xMax - xMin || 1)) * innerW;
   const sy = (y: number) => M.top + innerH - (Math.min(y, top) / (top || 1)) * innerH;
   const xTicks = Array.from({ length: 5 }, (_, i) => xMin + ((xMax - xMin) * i) / 4);
+  const scroller = useRef<HTMLDivElement>(null);
+  useScrollFocus(scroller);
 
   return (
     <div className={styles.chart}>
       <p className={styles.chartTitle}>{title}</p>
+      {/* Below its minimum width the chart scrolls in this box instead of shrinking its text past legibility. */}
+      <div className={styles.chartScroll} ref={scroller} role="group" aria-label={title}>
       <svg className={styles.chartSvg} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}. ${yLabel} against ${xLabel}. Series: ${series.map((s) => s.name).join(", ")}.`}>
         {yTicks.map((tick) => (
           <g key={`y${tick}`}>
@@ -111,6 +118,7 @@ export function LineChart({ title, series, xLabel, yLabel, xFormat = compact, yF
           />
         ))}
       </svg>
+      </div>
       {series.length > 1 && (
         <ul className={styles.legend}>
           {series.map((s) => (

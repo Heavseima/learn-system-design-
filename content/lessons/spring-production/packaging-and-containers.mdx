@@ -54,8 +54,6 @@ RUN --mount=type=cache,target=/root/.m2 ./mvnw -q -DskipTests package \
  && java -Djarmode=tools -jar target/orders-0.0.1-SNAPSHOT.jar extract --layers --application-filename application.jar --destination extracted
 
 FROM eclipse-temurin:25.0.5.1_2-jre-resolute
-RUN groupadd --system --gid 10001 spring \
- && useradd --system --uid 10001 --gid spring --no-create-home spring
 WORKDIR /app
 COPY --from=build /workspace/extracted/dependencies/ ./
 COPY --from=build /workspace/extracted/spring-boot-loader/ ./
@@ -69,10 +67,10 @@ ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "application.jar"]
 What each choice buys:
 
 - **Two stages.** The JDK, Maven and the local repository stay in the build stage. The runtime image has only a JRE and your files.
-- **A pinned base image.** `25.0.5.1_2-jre-resolute` names the exact JDK build and Ubuntu release, so a rebuild next month gives the same runtime. A floating `25-jre` tag changes under you. For full reproducibility pin the digest as well (`eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:...`) and let a bot such as Dependabot propose updates.
+- **A pinned base image.** `25.0.5.1_2-jre-resolute` is the pinned form of `eclipse-temurin:25-jre`: it names the exact JDK build and Ubuntu release, so a rebuild next month gives the same runtime. A floating `25-jre` tag changes under you. For full reproducibility pin the digest as well (`eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:...`) and let a bot such as Dependabot propose updates.
 - **Dependencies resolved before sources are copied.** `pom.xml` changes rarely, so the `dependency:go-offline` step stays cached across code changes. The cache mount keeps Maven's repository between builds without baking it into a layer.
 - **Layers copied in order of change.** A code change invalidates only the last `COPY`.
-- **A numeric non-root user.** A process that escapes the JVM is not root, and the application files stay owned by root, so the app cannot rewrite its own code. Kubernetes' `runAsNonRoot` can only verify a numeric `USER`. [Image security and registries](/learn/containers/image-security-and-registries) goes further.
+- **A numeric non-root user.** `USER 10001:10001` needs no `useradd`: the kernel only cares about the numbers, so there is no named user to create. A process that escapes the JVM is not root, and the application files stay owned by root, so the app cannot rewrite its own code. Kubernetes' `runAsNonRoot` can only verify a numeric `USER`, and the Kubernetes lessons on this site run the image as `10001:10001`. [Image security and registries](/learn/containers/image-security-and-registries) goes further.
 - **`ENTRYPOINT` in exec form.** The JSON array makes `java` process 1 in the container, so it receives SIGTERM directly. The shell form (`ENTRYPOINT java -jar ...`) runs `/bin/sh -c`, which does not forward the signal.
 - **`-XX:MaxRAMPercentage=75`.** The JVM's default heap is 25% of the container limit. [Virtual threads and performance tuning](/learn/spring-production/virtual-threads-and-performance) shows the measurements and the garbage collector rule.
 
@@ -139,7 +137,7 @@ Configuration comes in through environment variables. Spring Boot's relaxed bind
 
 ## Hands-on
 
-You need Docker with BuildKit (any recent Docker), `curl`, and the order service from [REST controllers](/learn/spring-core/rest-controllers) with Spring Boot Actuator added. About 20 minutes, most of it the first build.
+You need Docker with BuildKit (any recent Docker), `curl`, and the order service from [REST controllers](/learn/spring-core/rest-controllers) with Spring Boot Actuator added. If your copy carries the security configuration from the earlier lessons, the probe paths stay open through the management chain from [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability), but `/slow` falls under `anyRequest().denyAll()`: add a `permitAll()` rule for it while you try the shutdown step. About 20 minutes, most of it the first build.
 
 1. Add an endpoint that takes one second, so there is a request in flight to shut down on, in `SlowController.java`:
 
@@ -165,15 +163,16 @@ class SlowController {
 2. Create `Dockerfile` and `.dockerignore` from the section above, then build and look at the layers:
 
 ```bash
-docker build -t orders:1.0 .
-docker images orders:1.0
-docker history orders:1.0
+docker build -t orders:1.0.0 .
+docker images orders:1.0.0
+docker history orders:1.0.0
 ```
 
-The first build took 2 min 29 s, mostly Maven downloading dependencies. The image is 137 MB compressed (517 MB unpacked on disk). The top of the history:
+On the machine this lesson was tested on, the first build took 2 min 29 s, mostly Maven downloading dependencies, and the image was 137 MB compressed (517 MB unpacked on disk); a review rebuild on another day gave the same sizes. These are one machine's measurements, not targets. The top of the history:
 
 ```text
 0B	ENTRYPOINT ["java" "-XX:MaxRAMPercentage=75"…
+0B	EXPOSE 8080/tcp
 0B	USER 10001:10001
 28.7kB	COPY /workspace/extracted/application/ ./ # …
 4.1kB	COPY /workspace/extracted/snapshot-dependenc…
@@ -184,7 +183,7 @@ The first build took 2 min 29 s, mostly Maven downloading dependencies. The imag
 3. Run it with a memory and CPU limit, and check the start time, the user and the probes:
 
 ```bash
-docker run -d --name orders -p 8080:8080 -m 1g --cpus=2 orders:1.0
+docker run -d --name orders -p 8080:8080 -m 1g --cpus=2 orders:1.0.0
 docker logs orders
 docker exec orders id
 curl localhost:8080/actuator/health/readiness
@@ -192,11 +191,11 @@ curl localhost:8080/actuator/health/readiness
 
 ```text
 Started OrdersApplication in 5.839 seconds (process running for 6.528)
-uid=10001(spring) gid=10001(spring) groups=10001(spring)
+uid=10001(10001) gid=10001(10001) groups=10001(10001)
 {"status":"UP"}
 ```
 
-On a busy shared machine, start-up took 5.2 to 5.8 s with `--cpus=2` and 8.7 s with `--cpus=1`. Start time scales with the CPU you give it, which matters for how fast you can scale out.
+`id` also prints `cannot find name for user ID 10001` on stderr: there is no `/etc/passwd` entry, which is expected and harmless. Start times are one machine's measurements: on a busy shared machine, start-up took 5.2 to 5.8 s with `--cpus=2` and 8.7 s with `--cpus=1`, and 2.4 s with `--cpus=2` on a quieter run during review. Start time scales with the CPU you give it, which matters for how fast you can scale out.
 
 4. Send SIGTERM while a request is in flight. Start the slow request in the background, then stop the container:
 
@@ -216,9 +215,9 @@ INFO 1 --- [orders] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown : Gracefu
 
 The request finished with a 200, `docker stop` returned in about a second, and exit code 143 (128 plus SIGTERM's 15) shows the JVM exited on the signal. Note `INFO 1`: the JVM is process 1.
 
-5. Change one line in `SlowController.java`, rebuild as `orders:1.1`, and watch the build output: every step is `CACHED` except copying `src/`, the Maven package, and the final `COPY` of the `application` layer. That rebuild took 18 s.
+5. Change one line in `SlowController.java`, rebuild as `orders:1.0.1`, and watch the build output: every step is `CACHED` except copying `src/`, the Maven package, and the final `COPY` of the `application` layer. That rebuild took 18 s on the test machine.
 
-6. Clean up with `docker rm orders` and `docker rmi orders:1.0 orders:1.1`.
+6. Clean up with `docker rm orders` and `docker rmi orders:1.0.0 orders:1.0.1`.
 
 ## Common mistakes
 
@@ -233,7 +232,7 @@ The request finished with a 200, `docker stop` returned in about a second, and e
 **Shutdown timeout longer than the grace period.** Symptom: during deploys, a few requests fail with connection resets, and pods show exit code 137. Fix: keep `timeout-per-shutdown-phase` comfortably below `terminationGracePeriodSeconds`.
 
 <Callout kind="production">
-Scan the image you ship, not the source tree. Trivy, Grype and Docker Scout read the OS packages and the jars inside the layers and report known CVEs: `trivy image orders:1.0` with Trivy installed. Most findings in a fresh image come from the base OS, which is the argument for a minimal runtime base and for rebuilding on a schedule even when your code has not changed.
+Scan the image you ship, not the source tree. Trivy, Grype and Docker Scout read the OS packages and the jars inside the layers and report known CVEs: `trivy image orders:1.0.0` with Trivy installed. Most findings in a fresh image come from the base OS, which is the argument for a minimal runtime base and for rebuilding on a schedule even when your code has not changed.
 </Callout>
 
 ## Checklist

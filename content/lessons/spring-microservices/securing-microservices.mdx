@@ -1,0 +1,425 @@
+export const reviewed = "2026-12";
+
+The order service calls inventory over plain HTTP inside the cluster, and inventory answers anyone who asks. A security review has flagged it: a compromised pod in any namespace can read stock levels, and nothing stops a token issued for the reporting job from being replayed against inventory. You are asked to make every internal call carry a verifiable identity, and to make each service accept only tokens meant for it.
+
+By the end you will have orders acting as an OAuth 2 resource server that validates the user's JWT, and as an OAuth 2 client that fetches its own token with the client credentials grant to call inventory; inventory accepts only tokens whose audience is `inventory`. You will run it against Keycloak in Docker and see real 401 and 201 responses. Written against Spring Boot 4.2 (Spring Security 7.2), Keycloak 26.8 and Java 25. It starts from [the order service](/learn/spring-core/rest-controllers); [JWT and OAuth 2 resource servers](/learn/spring-production/jwt-and-oauth2) covers single-service JWT validation in depth.
+
+## Two identities on every internal call
+
+When Alice places an order, inventory receives a request from orders on Alice's behalf. Two separate facts are in play: **who the end user is** (Alice, with her permissions) and **which service is calling** (orders, not a reporting job or an attacker's pod). A design that carries only one of them cannot answer the other question: user-only tokens cannot stop a compromised service from replaying them, and service-only credentials lose who asked.
+
+"It is inside the VPC" answers neither. Network position says where a packet came from, not who sent it, and every lateral-movement incident starts from a foothold inside the network. Zero trust in practice means each hop authenticates the caller and authorises the request, as [Authorization](/learn/security/authorization) puts it, at the service that owns the resource.
+
+<SequenceDiagram
+  title="A user request with both token types, and a token for the wrong audience"
+  actors={["Browser", "Gateway", "Orders", "Keycloak", "Inventory"]}
+  messages={[
+    { from: "Browser", to: "Gateway", label: "POST /orders, user JWT" },
+    { from: "Gateway", to: "Gateway", label: "validate signature, expiry" },
+    { from: "Gateway", to: "Orders", label: "relay the same user JWT" },
+    { from: "Orders", to: "Orders", label: "validate again: iss, aud orders" },
+    { from: "Orders", to: "Keycloak", label: "client_credentials (orders)" },
+    { from: "Keycloak", to: "Orders", label: "service JWT (aud inventory)", kind: "reply" },
+    { from: "Orders", to: "Inventory", label: "GET /stock/BOOK-1, service JWT" },
+    { from: "Inventory", to: "Orders", label: "200 available 12", kind: "reply" },
+    { from: "Orders", to: "Gateway", label: "201 Created", kind: "reply" },
+    { note: "Later: the reporting job replays its own token at inventory." },
+    { from: "Gateway", to: "Inventory", label: "GET /stock, JWT aud reports", kind: "fail" },
+    { from: "Inventory", to: "Gateway", label: "401 invalid_token: aud", kind: "reply" },
+  ]}
+  caption="The user token proves who asked; the service token proves which service is calling. Each service checks that a token was issued for it."
+/>
+
+## Validating the user's token at the edge and at each service
+
+A gateway can validate the JWT and pass the request on. The question is what the service behind it does next.
+
+**Trusting gateway-injected headers** (the gateway validates, then adds `X-User-Id: alice`) is cheaper per request, but it is only safe if nothing except the gateway can reach the service. That needs network policy that denies every other source, a gateway that strips any incoming `X-User-Id` before adding its own, and the discipline to keep both true forever. One misconfigured route or one pod with direct access, and anyone can be Alice.
+
+**Validating again at each service** (defence in depth) costs a signature check per request (the public keys are fetched once from the issuer's JWKS endpoint and cached) and removes that dependency. Spring Cloud Gateway's `TokenRelay` filter forwards the user's token downstream; [the gateway lesson](/learn/spring-microservices/gateway-discovery-and-config) shows the route. Orders is then a resource server. In `SecurityConfig.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.client.AuthorizedClientServiceOAuth2AuthorizedClientManager;
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClientManager;
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClientService;
+import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
+                .oauth2ResourceServer(rs -> rs.jwt(Customizer.withDefaults()))
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .csrf(csrf -> csrf.disable());
+        return http.build();
+    }
+
+    @Bean
+    OAuth2AuthorizedClientManager serviceClients(ClientRegistrationRepository registrations,
+                                                 OAuth2AuthorizedClientService authorizedClients) {
+        return new AuthorizedClientServiceOAuth2AuthorizedClientManager(registrations, authorizedClients);
+    }
+}
+```
+
+The `BearerTokenAuthenticationFilter` reads `Authorization: Bearer`, and the `JwtDecoder` that Boot builds from the issuer URI checks the signature against the issuer's keys, the `iss` claim, `exp` and `nbf`, and (with `spring.security.oauth2.resourceserver.jwt.audiences` set) that `aud` contains this service. CSRF protection is off because no browser session or cookie authenticates these requests; the token does. The second bean is used in the next section.
+
+When orders needs to call a downstream service **as the user**, it propagates the token it received. Spring Security ships this for `WebClient` but not for `RestClient`, so it is a small interceptor, in `BearerTokenRelay.java`:
+
+```java
+package com.example.orders;
+
+import java.io.IOException;
+
+import org.springframework.http.HttpRequest;
+import org.springframework.http.client.ClientHttpRequestExecution;
+import org.springframework.http.client.ClientHttpRequestInterceptor;
+import org.springframework.http.client.ClientHttpResponse;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+
+class BearerTokenRelay implements ClientHttpRequestInterceptor {
+
+    @Override
+    public ClientHttpResponse intercept(HttpRequest request, byte[] body,
+                                        ClientHttpRequestExecution execution) throws IOException {
+        if (SecurityContextHolder.getContext().getAuthentication() instanceof JwtAuthenticationToken jwt) {
+            request.getHeaders().setBearerAuth(jwt.getToken().getTokenValue());
+        }
+        return execution.execute(request, body);
+    }
+}
+```
+
+Register it with `RestClient.builder().requestInterceptor(new BearerTokenRelay())` on a client for a service that should see the user. It reads the security context of the current thread, so it does nothing on `@Async` threads or Kafka listeners. Note what relaying implies: the downstream service must accept a token whose audience is orders, which is exactly what audience restriction forbids. That tension is why the next two sections exist.
+
+## Service identity with client credentials
+
+For orders calling inventory as itself, orders holds a client id and secret registered with the authorization server and exchanges them for a short-lived access token: the OAuth 2 **client credentials** grant (RFC 6749, section 4.4). Spring Security's OAuth 2 client fetches the token, caches it until shortly before expiry, and adds it to requests. For `RestClient`, the hook is `OAuth2ClientHttpRequestInterceptor` (Spring Security 6.4 onwards; before that you wrote your own interceptor around an `OAuth2AuthorizedClientManager`). In `InventoryClient.java`:
+
+```java
+package com.example.orders;
+
+import static org.springframework.security.oauth2.client.web.client.RequestAttributeClientRegistrationIdResolver.clientRegistrationId;
+import static org.springframework.security.oauth2.client.web.client.RequestAttributePrincipalResolver.principal;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.oauth2.client.OAuth2AuthorizedClientManager;
+import org.springframework.security.oauth2.client.web.client.OAuth2ClientHttpRequestInterceptor;
+import org.springframework.security.oauth2.client.web.client.RequestAttributePrincipalResolver;
+import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
+
+@Component
+public class InventoryClient {
+
+    public record Stock(String sku, int available) {}
+
+    private final RestClient http;
+
+    public InventoryClient(RestClient.Builder builder, OAuth2AuthorizedClientManager serviceClients,
+                           @Value("${inventory.base-url}") String baseUrl) {
+        var oauth = new OAuth2ClientHttpRequestInterceptor(serviceClients);
+        oauth.setPrincipalResolver(new RequestAttributePrincipalResolver());
+        this.http = builder.baseUrl(baseUrl).requestInterceptor(oauth).build();
+    }
+
+    public int available(String sku) {
+        Stock stock = http.get().uri("/stock/{sku}", sku)
+                .attributes(clientRegistrationId("inventory"))
+                .attributes(principal("orders-service"))
+                .retrieve()
+                .body(Stock.class);
+        return stock.available();
+    }
+}
+```
+
+Three choices matter. `AuthorizedClientServiceOAuth2AuthorizedClientManager` (the bean in `SecurityConfig`) stores tokens in a service rather than in the HTTP request, so it also works off request threads. `clientRegistrationId("inventory")` names the registration in the properties below. And the principal is fixed to `orders-service`: by default the interceptor keys the cached token by the current user, which would fetch a fresh service token for every user who places an order.
+
+The configuration, in `application.properties`:
+
+```properties
+spring.application.name=orders
+spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8180/realms/shop
+spring.security.oauth2.resourceserver.jwt.audiences=orders
+spring.security.oauth2.client.provider.keycloak.issuer-uri=http://localhost:8180/realms/shop
+spring.security.oauth2.client.registration.inventory.provider=keycloak
+spring.security.oauth2.client.registration.inventory.client-id=orders
+spring.security.oauth2.client.registration.inventory.client-secret=${ORDERS_CLIENT_SECRET}
+spring.security.oauth2.client.registration.inventory.authorization-grant-type=client_credentials
+inventory.base-url=http://localhost:8081
+```
+
+The secret comes from the environment, never from the file; in Kubernetes it is a mounted Secret, and [Secrets, keys and encryption](/learn/security/secrets-and-encryption) covers rotation and where it should really live.
+
+## Audience restriction and token exchange
+
+Every token from one realm is signed by the same key. If inventory checked only the signature and issuer, it would accept a token issued to the reporting job, or Alice's token for orders. The `aud` claim says which service a token is for, and inventory must reject anything else. In inventory's `application.properties`:
+
+```properties
+spring.application.name=inventory
+server.port=8081
+spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8180/realms/shop
+spring.security.oauth2.resourceserver.jwt.audiences=inventory
+```
+
+Keycloak adds an audience to a client's tokens through an audience protocol mapper on that client; the realm file in the hands-on gives `orders` tokens the audience `inventory`, `reports` tokens the audience `reports`, and user tokens from the CLI client the audience `orders`.
+
+**Token exchange** (RFC 8693) resolves the relay tension. Orders sends the user's token to the authorization server and asks for a new one for audience `inventory`; the result carries Alice as subject and orders as the actor, so inventory sees both identities in one token it is entitled to accept. It costs a call to the authorization server per new user and audience (cacheable until expiry) and support on both sides: Spring Security provides `TokenExchangeOAuth2AuthorizedClientProvider`, and the authorization server must permit the exchange per client.
+
+## Mutual TLS, and where authorisation happens
+
+A bearer token proves possession, not origin: anyone who steals it can use it until it expires. **Mutual TLS** adds proof at the connection: both sides present certificates, so inventory knows the TCP peer holds the private key for a certificate naming orders, and traffic is encrypted on the wire.
+
+The two ways to get it:
+
+- **Platform-provided**, from a service mesh such as Istio or Linkerd. A sidecar or node proxy terminates mTLS on each side, the mesh issues and rotates short-lived certificates per workload, and the application speaks plain HTTP to localhost. Policy can say "only orders may call inventory" without touching code.
+- **Application-level**, with Spring Boot SSL bundles. You define a bundle (for example `spring.ssl.bundle.pem.mtls.keystore.certificate`, `.keystore.private-key` and `.truststore.certificate`), point the server at it with `server.ssl.bundle=mtls` and `server.ssl.client-auth=need`, and point outgoing HTTP clients at it with `spring.http.clients.ssl.bundle=mtls`. You own issuance, distribution and rotation of every certificate.
+
+| Approach | What it proves | Operational cost |
+| --- | --- | --- |
+| Network position only | That a packet came from some address inside | None, and no protection after any foothold |
+| Gateway validates, injects headers | The user, if nothing bypasses the gateway | Network policy and header stripping that must never drift |
+| JWT validated at every service | The user, and that the token was issued for this service | A JWKS fetch at startup and a signature check per request |
+| Client credentials | Which service is calling | A client and secret per service, rotation, one token call per expiry |
+| Token exchange | User and calling service in one token | Authorization server support and a call per user and audience |
+| mTLS from a mesh | The workload at each end of the connection | Running the mesh; little application code |
+| mTLS with SSL bundles | The certificate holder at each end | Your own certificate issuance and rotation |
+
+None of these is authorisation. Authentication says who is calling; the decision whether Alice may cancel order 42 belongs in orders, which owns orders and knows that order 42 is Alice's. A gateway can coarsely reject (no token, wrong scope), but the resource check lives with the resource.
+
+<Callout kind="failure">
+The commonest gap in a service-to-service setup is a downstream service with `issuer-uri` set and no `audiences`. Every token from the realm, including every user's token and every other service's token, then works against it. Run the hands-on's step 7 against your own services.
+</Callout>
+
+## Hands-on
+
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need Docker, a JDK 25 and `curl`; `python3` decodes a token. Allow 30 minutes. Orders runs on 8080, inventory on 8081 and Keycloak on 8180.
+
+1. Generate orders with the security dependencies, copy in the exemplar's classes, and generate inventory beside it:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web,oauth2-resource-server,oauth2-client,spring-restclient -o orders.zip
+unzip orders.zip -d orders
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=inventory -d name=inventory -d packageName=com.example.inventory -d dependencies=web,oauth2-resource-server -o inventory.zip
+unzip inventory.zip -d inventory
+```
+
+2. In orders, add `SecurityConfig.java`, `InventoryClient.java` and the properties above. Add the stock check from [Testing microservices](/learn/spring-microservices/testing-microservices): its `OutOfStockException.java` and the `OrderService.java` change that calls `inventory.available(...)`.
+
+3. In inventory, add a `SecurityConfig.java` with the same `api` filter chain as orders (package `com.example.inventory`, without the `serviceClients` bean and its four `oauth2.client` imports, which inventory does not have on its classpath), the properties above, and the endpoint, in `StockController.java`:
+
+```java
+package com.example.inventory;
+
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class StockController {
+
+    record StockResponse(String sku, int available) {}
+
+    private static final Logger log = LoggerFactory.getLogger(StockController.class);
+
+    private final Map<String, Integer> stock = Map.of("BOOK-1", 12, "MUG-3", 0);
+
+    @GetMapping("/stock/{sku}")
+    ResponseEntity<StockResponse> stock(@PathVariable String sku, @AuthenticationPrincipal Jwt caller) {
+        log.info("Stock query for {} from client {} (aud {})",
+                sku, caller.getClaimAsString("azp"), caller.getAudience());
+        Integer available = stock.get(sku);
+        return available == null
+                ? ResponseEntity.notFound().build()
+                : ResponseEntity.ok(new StockResponse(sku, available));
+    }
+}
+```
+
+4. Describe the realm, in `keycloak/shop-realm.json`. The user's password and the client secrets are throwaway values for this local realm only. The `shop-cli` client allows the password grant so you can get a user token with `curl`; it is deprecated by the OAuth 2.0 Security Best Current Practice (RFC 9700) and has no place outside local testing.
+
+```json
+{
+  "realm": "shop",
+  "enabled": true,
+  "users": [
+    {
+      "username": "alice", "enabled": true, "email": "alice@example.com", "emailVerified": true,
+      "firstName": "Alice", "lastName": "Example",
+      "credentials": [{ "type": "password", "value": "alice-dev-password", "temporary": false }]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "shop-cli", "publicClient": true, "directAccessGrantsEnabled": true, "standardFlowEnabled": false,
+      "protocolMappers": [{ "name": "aud-orders", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+        "config": { "included.custom.audience": "orders", "access.token.claim": "true" } }]
+    },
+    {
+      "clientId": "orders", "secret": "orders-dev-secret", "publicClient": false, "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false, "directAccessGrantsEnabled": false,
+      "protocolMappers": [{ "name": "aud-inventory", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+        "config": { "included.custom.audience": "inventory", "access.token.claim": "true" } }]
+    },
+    {
+      "clientId": "reports", "secret": "reports-dev-secret", "publicClient": false, "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false, "directAccessGrantsEnabled": false,
+      "protocolMappers": [{ "name": "aud-reports", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+        "config": { "included.custom.audience": "reports", "access.token.claim": "true" } }]
+    }
+  ]
+}
+```
+
+5. Start Keycloak in dev mode from the official image, importing the realm, and wait for the `Keycloak 26.8.2 on JVM ... started` log line:
+
+```bash
+docker run -d --name keycloak -p 8180:8080 -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin -v "$PWD/keycloak:/opt/keycloak/data/import:ro" quay.io/keycloak/keycloak:26.8.2 start-dev --import-realm
+```
+
+6. Start inventory with `./mvnw spring-boot:run` in `inventory/`, then orders in `orders/` with its client secret in the environment:
+
+```bash
+ORDERS_CLIENT_SECRET=orders-dev-secret ./mvnw spring-boot:run
+```
+
+7. Call orders with no token, then with Alice's token, then try the reporting job's token and Alice's token directly against inventory:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+USER_TOKEN=$(curl -s localhost:8180/realms/shop/protocol/openid-connect/token -d grant_type=password -d client_id=shop-cli -d username=alice -d password=alice-dev-password | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+curl -i -X POST localhost:8080/orders -H "Authorization: Bearer $USER_TOKEN" -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+REPORTS_TOKEN=$(curl -s localhost:8180/realms/shop/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=reports -d client_secret=reports-dev-secret | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+curl -i localhost:8081/stock/BOOK-1 -H "Authorization: Bearer $REPORTS_TOKEN"
+curl -i localhost:8081/stock/BOOK-1 -H "Authorization: Bearer $USER_TOKEN"
+```
+
+What you should see, headers trimmed (the `createdAt` will differ):
+
+```text
+HTTP/1.1 401
+WWW-Authenticate: Bearer resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource"
+
+HTTP/1.1 201
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T19:32:05.882935707Z"}
+
+HTTP/1.1 401
+WWW-Authenticate: Bearer error="invalid_token", error_description="An error occurred while attempting to decode the Jwt: The aud claim is not valid", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1", resource_metadata="http://localhost:8081/.well-known/oauth-protected-resource"
+
+HTTP/1.1 401
+WWW-Authenticate: Bearer error="invalid_token", error_description="An error occurred while attempting to decode the Jwt: The aud claim is not valid", ...
+```
+
+Inventory's log shows that the 201 used orders' own token, not Alice's:
+
+```text
+c.e.inventory.StockController : Stock query for BOOK-1 from client orders (aud [inventory, account])
+```
+
+Keycloak adds `account` to service-account tokens by default; inventory only requires that `inventory` is among the audiences. Place an order for `MUG-3` with Alice's token to see 409 from the stock check. Clean up with `docker rm -f -v keycloak`.
+
+If you cannot run Keycloak, Spring Security's test support exercises the same filter chain without an authorization server: `spring-boot-starter-security-oauth2-resource-server-test` brings `SecurityMockMvcRequestPostProcessors.jwt()`, which puts a JWT of your choosing in the security context for a MockMvc request. It bypasses the decoder, so it tests your authorisation rules, not audience validation.
+
+## Common mistakes
+
+**No audience check.** Symptom: step 7's reporting token gets 200 from inventory. Fix: `spring.security.oauth2.resourceserver.jwt.audiences` on every resource server.
+
+**Issuer mismatch between the token and the service.** Symptom: every request returns 401 with `The iss claim is not valid`, typically when tokens are fetched through `localhost` but the service is configured with the in-cluster hostname, or the reverse. The issuer is a string comparison. Fix: one canonical issuer URL that clients and services both use, set on Keycloak with its `hostname` option.
+
+**Relaying the user token where a service token belongs.** Symptom: inventory works only during user requests, and a scheduled job or Kafka listener in orders gets 401 because there is no user token to relay. Fix: client credentials for service-to-service calls, or token exchange where the user must be visible downstream.
+
+**One token per user for the service account.** Symptom: the authorization server sees a token request for most orders, and its latency adds to checkout. Fix: a fixed principal for the client credentials registration, as `InventoryClient` does.
+
+**Secrets in `application.properties` or the image.** Symptom: the client secret appears in Git history or in `docker history`. Fix: environment or mounted secrets, and rotate any secret that was ever committed.
+
+**Trusting `X-User-Id` from anywhere.** Symptom: a request sent straight to the service's pod with a forged header is accepted as that user. Fix: validate the JWT in the service, or enforce that only the gateway can reach it and that the gateway strips the header.
+
+## Checklist
+
+- [ ] Every service validates JWT signature, issuer, expiry and audience; none relies on network position.
+- [ ] Each resource server's `audiences` names only itself.
+- [ ] Service-to-service calls use client credentials or token exchange, with a client per calling service.
+- [ ] Client credentials tokens are cached per service, not per user.
+- [ ] Client secrets come from the environment or a secret store, never from Git or images, and have a rotation plan.
+- [ ] If services trust gateway headers, network policy proves that only the gateway can reach them and the gateway strips incoming copies.
+- [ ] Authorisation decisions about a resource are made in the service that owns it.
+- [ ] mTLS is provided by the mesh or by SSL bundles for traffic that crosses a trust boundary, with automated certificate rotation.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Inventory sets issuer-uri but not audiences. The reporting job's client_credentials token, issued by the same realm, calls GET /stock/BOOK-1. What happens?",
+      options: [
+        "401, because the token was issued to another client",
+        "200, because the signature, issuer and expiry are all valid",
+        "403, because Spring Security checks the azp claim",
+        "401, because client credentials tokens have no subject",
+      ],
+      answer: 1,
+      why: "Without an audience check the decoder validates only signature, issuer and time claims, which every token from the realm passes. Setting audiences to inventory turns this into the 401 with The aud claim is not valid.",
+    },
+    {
+      q: "Orders uses the BearerTokenRelay interceptor for its inventory client. A Kafka listener in orders calls the same client. What does inventory see?",
+      options: [
+        "The last user's token, reused from the previous request",
+        "A request with no Authorization header, which it rejects with 401",
+        "Orders' service token, fetched automatically",
+        "The listener's thread identity as a token",
+      ],
+      answer: 1,
+      why: "The interceptor reads the current thread's security context, which is empty on a listener thread, so no header is added. Service calls that are not on behalf of a user need the client credentials interceptor.",
+    },
+    {
+      q: "Your services trust an X-User-Id header set by the gateway. Which change makes that safe enough?",
+      options: [
+        "Use HTTPS between the gateway and the services",
+        "Sign the header with a shared secret known to every service",
+        "Network policy allowing only the gateway to reach the services, and the gateway stripping any incoming X-User-Id",
+        "Validate the header format with a regular expression",
+      ],
+      answer: 2,
+      why: "The header is only trustworthy if nothing but the gateway can set it. HTTPS protects it in transit but not from a pod calling the service directly; a shared signing secret is a home-made token scheme with worse rotation.",
+    },
+    {
+      q: "A service mesh provides mTLS between all pods. Do you still need tokens on internal calls?",
+      options: [
+        "No, mTLS already proves the user's identity",
+        "Yes for the end user's identity: mTLS identifies the workloads at each end, not who asked",
+        "No, because tokens and mTLS cannot be used together",
+        "Yes, because mTLS does not encrypt traffic",
+      ],
+      answer: 1,
+      why: "Mesh mTLS proves which workload holds each end of the connection and can replace service tokens for that purpose, but it carries nothing about Alice. User-level authorisation still needs her identity in a token.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [OAuth 2.0 resource server JWT](https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html), Spring Security reference. Decoder configuration, audience validation and testing with `jwt()`.
+- [OAuth 2.0 client: authorized clients and RestClient](https://docs.spring.io/spring-security/reference/servlet/oauth2/client/authorized-clients.html), Spring Security reference. `OAuth2ClientHttpRequestInterceptor`, client registration and principal resolvers.
+- [RFC 8693: OAuth 2.0 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693). Subject and actor tokens and the exchange request.
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700). Audience-restricted tokens and why the password grant is deprecated.
+- [Running Keycloak in a container](https://www.keycloak.org/server/containers), Keycloak documentation. The official image, dev mode and realm import.
+- [SSL bundles](https://docs.spring.io/spring-boot/reference/features/ssl.html), Spring Boot reference. Defining PEM and keystore bundles and applying them to servers and clients.

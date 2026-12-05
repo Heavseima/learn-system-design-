@@ -4,6 +4,7 @@ import Link from "next/link";
 import { createContext, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Button } from "@/components/ui";
 import { clearLesson, markLesson, saveQuiz, useProgress } from "@/lib/progress/store";
+import { useScrollFocus } from "@/lib/use-scroll-focus";
 import styles from "./lesson.module.css";
 
 /** The stable id of the lesson, case study or exercise being read. */
@@ -251,19 +252,7 @@ export function CodeBlock(props: ComponentProps<"pre">) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
 
-  // A block that scrolls sideways has to be reachable by keyboard to be scrolled; one that fits stays out of the tab order.
-  useEffect(() => {
-    const pre = ref.current;
-    if (!pre) return;
-    const sync = () => {
-      if (pre.scrollWidth > pre.clientWidth + 1) pre.tabIndex = 0;
-      else pre.removeAttribute("tabindex");
-    };
-    sync();
-    const observer = new ResizeObserver(sync);
-    observer.observe(pre);
-    return () => observer.disconnect();
-  }, []);
+  useScrollFocus(ref);
 
   async function copy() {
     try {

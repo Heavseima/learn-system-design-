@@ -13,7 +13,9 @@
 /* Charts */
 .chart { display: grid; gap: var(--space-xs); min-width: 0; }
 .chartTitle { font-size: var(--text-sm); font-weight: 500; }
-.chartSvg { width: 100%; height: auto; overflow: visible; }
+.chartScroll { overflow-x: auto; overflow-y: hidden; min-width: 0; }
+/* 560px keeps the 11px ticks at about 8.5px rendered; narrower, the box scrolls. */
+.chartSvg { width: 100%; min-width: 560px; height: auto; overflow: visible; }
 .gridLine { fill: none; stroke: var(--color-grid-2); stroke-width: 1; }
 .axis { fill: none; stroke: var(--color-rule); stroke-width: 1; }
 .tick { fill: var(--color-muted); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }

@@ -22,7 +22,7 @@ A warehouse team is being formed and will own stock from next quarter, with its 
 
 Assume a few orders a second at peak, a few hundred SKUs, and that inventory restarts several times a day during the handover. Use Postgres in Docker for both databases. Kafka is optional: a relay that delivers outbox rows over HTTP to an inbox endpoint is acceptable, and so is a relay to a Kafka topic. Say which you chose and why.
 
-You need a JDK 25, Docker and `curl`. Generate each service from Spring Initializr with `web,jdbc,flyway,postgresql,actuator,testcontainers` (add `validation`, and `spring-boot-starter-restclient` to orders), or start from your own order service. The lessons behind each part: [from monolith to microservices](/learn/spring-microservices/monolith-to-microservices), [data consistency across services](/learn/spring-microservices/data-consistency-across-services), [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas), [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency), [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience) and [testing microservices](/learn/spring-microservices/testing-microservices).
+You need a JDK 25, Docker and `curl`. Generate each service from Spring Initializr with `web,jdbc,flyway,postgresql,actuator,testcontainers` (add `validation` and `spring-restclient`, the HTTP Client entry, to orders; it brings `spring-boot-starter-restclient` and the `spring-boot-starter-restclient-test` that `@RestClientTest` needs), or start from your own order service. The lessons behind each part: [from monolith to microservices](/learn/spring-microservices/monolith-to-microservices), [data consistency across services](/learn/spring-microservices/data-consistency-across-services), [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas), [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency), [HTTP clients and resilience](/learn/spring-production/http-clients-and-resilience) and [testing microservices](/learn/spring-microservices/testing-microservices).
 
 A finished answer is the two services, their migrations, the tests, and a transcript of the checks in the rubric.
 
@@ -37,7 +37,7 @@ Write down your choices before you build (who owns which table, what the reserve
 <Rubric
   items={[
     { id: "own-databases", text: "Each service has its own database and Flyway migrations; grepping the orders code for the stock or reservations tables, and the inventory code for orders or outbox, finds nothing" },
-    { id: "outbox-same-tx", text: "The order insert and the outbox insert run inside one transaction on one connection, and no network call happens inside that transaction; a test shows a failed placement leaves neither row" },
+    { id: "outbox-same-tx", text: "Reading the placement code shows the order insert and the outbox insert inside one transaction block, and the reserve call to inventory outside and before it" },
     { id: "timeouts", text: "The client to inventory has an explicit connect and read timeout; with the inventory process paused (kill -STOP), POST /orders returns 503 in about the read timeout, not after 30 seconds or more" },
     { id: "inventory-down", text: "With inventory stopped, POST /orders returns 503 immediately with a problem body, and select count(*) from orders does not change" },
     { id: "out-of-stock", text: "Ordering more than is available returns 409 from orders, and inventory leaves no reservation row behind" },
@@ -200,6 +200,7 @@ The consumer, in `OrderPlacedConsumer.java`, records the event id in the same tr
                 from confirmed c where s.sku = c.sku""")
                 .param("orderId", event.orderId())
                 .update();
+        log.info("Applied OrderPlaced {} for order {}", event.eventId(), event.orderId());
     }
 ```
 

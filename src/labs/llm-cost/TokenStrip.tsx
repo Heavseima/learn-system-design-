@@ -105,9 +105,11 @@ export function TokenStrip({ id, tokens, money }: { id: string; tokens: Breakdow
                 {`${Math.round(tokenValues[i]).toLocaleString("en-US")} tok`}
               </text>
             )}
-            {bot[i].w > fits(`${share(moneyValues[i], totalMoney)} · ${dollars(moneyValues[i])}`) && (
+            {/* Share and amount are two pieces of text with a gap, not one string joined by a separator. */}
+            {bot[i].w > fits(`${share(moneyValues[i], totalMoney)}   ${dollars(moneyValues[i])}`) && (
               <text className={styles.segLabel} x={bot[i].x + 2} y={BOT.y + BOT.h + 18}>
-                {`${share(moneyValues[i], totalMoney)} · ${dollars(moneyValues[i])}`}
+                <tspan>{share(moneyValues[i], totalMoney)}</tspan>
+                <tspan dx={12}>{dollars(moneyValues[i])}</tspan>
               </text>
             )}
           </g>

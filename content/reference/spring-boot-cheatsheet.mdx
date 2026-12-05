@@ -113,6 +113,9 @@ Taught in [configuration and profiles](/learn/spring-core/configuration-and-prof
 | `spring.mvc.problemdetails.enabled` | `false` | `true` makes MVC's own errors RFC 9457 problem bodies |
 | `spring.threads.virtual.enabled` | `false` | `true` runs Tomcat requests and task executors on virtual threads ([virtual threads](/learn/spring-production/virtual-threads-and-performance)) |
 | `spring.main.keep-alive` | `false` | Keeps the JVM alive with virtual threads and no other non-daemon thread |
+| `spring.task.execution.pool.core-size` | `8` | Max size and queue capacity are unbounded by default; give `@Async` work its own bounded executor |
+| `spring.http.clients.connect-timeout`, `.read-timeout` | none | Boot 4 names (Boot 3's `spring.http.client.*` is deprecated); without them the JDK client waits indefinitely ([HTTP clients](/learn/spring-production/http-clients-and-resilience)) |
+| `spring.rabbitmq.listener.simple.retry.max-retries` | `3` | Replaces Boot 3's `max-attempts`; retries only when `retry.enabled=true` |
 
 ### Data, JPA and Jackson
 
@@ -140,10 +143,12 @@ Taught in [Actuator and observability](/learn/spring-production/actuator-and-obs
 | Property | Default | Note |
 | --- | --- | --- |
 | `management.endpoints.web.exposure.include` | `health` | List endpoints explicitly; never `*` on a reachable port |
-| `management.server.port` | same as `server.port` | A separate port keeps Actuator off the public listener |
+| `management.server.port` | same as `server.port` | A separate port keeps Actuator off the public listener; this site's lessons keep 8080 so probes use the main port |
 | `management.endpoint.health.show-details` | `never` | `when-authorized` for operators |
 | `management.endpoint.health.probes.enabled` | `true` | Serves `/actuator/health/liveness` and `/actuator/health/readiness` |
-| `management.endpoint.health.probes.add-additional-paths` | `false` | `true` also serves `/livez` and `/readyz` on the main port |
+| `management.endpoint.health.probes.add-additional-paths` | `false` | `true` also serves `/livez` and `/readyz` on the main port; the lessons probe the `/actuator/health/...` paths instead |
+| `management.tracing.sampling.probability` | `0.1` | One trace in ten; set it on purpose |
+| `management.opentelemetry.tracing.export.otlp.endpoint` | none | Boot 4 name; Boot 3's `management.otlp.tracing.endpoint` no longer binds and nothing warns |
 | `logging.level.<logger>` | root at `INFO` | `logging.level.com.example.orders=debug` |
 | `logging.structured.format.console` | not set (plain text) | `ecs`, `gelf` or `logstash` for JSON logs |
 | `logging.file.name` | not set (console only) | Containers should log to stdout |

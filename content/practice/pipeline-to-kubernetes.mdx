@@ -5,13 +5,13 @@ The order service builds on developers' laptops and is deployed by whoever remem
 > **Put the order service on a pipeline to Kubernetes.**
 >
 > - A multi-stage `Dockerfile` whose final image runs as a numeric non-root user.
-> - A GitHub Actions workflow that, on every push and pull request, runs the full test suite (including Testcontainers), builds the image and scans it, failing on fixable critical or high vulnerabilities. On a push to `main` it also pushes the image to GitHub Container Registry tagged with the commit SHA. No `latest`.
+> - A GitHub Actions workflow that, on every push and pull request, runs the full test suite (including Testcontainers), builds the image and scans it, failing on fixable critical or high vulnerabilities. On a push to `main` it also pushes the image to GitHub Container Registry as `ghcr.io/<owner>/orders` tagged with the commit SHA; a pushed release tag such as `v1.0.0` also gets the semantic version tag `1.0.0`. No `latest`. The cluster pulls each release by digest.
 > - Kubernetes manifests: a Deployment with startup, liveness and readiness probes on Actuator's health groups, CPU and memory requests, a memory limit, and a rolling update that never drops below the desired replica count; a Service; a HorizontalPodAutoscaler from 2 to 5 replicas on CPU.
-> - Deploy version 1, roll out version 2, then roll out a deliberately broken version 3 and show that the rollout stalls while version 2 keeps serving. Roll back.
+> - Deploy `1.0.0`, roll out `1.0.1`, then roll out a deliberately broken `2.0.0` and show that the rollout stalls while `1.0.1` keeps serving. Roll back.
 
-The service is the one from [Build an order service with Spring Boot](/practice/spring-order-service): Spring Boot with Postgres, Flyway, and Actuator with `management.endpoint.health.probes.enabled=true`. Any Spring Boot service with those health groups works.
+The service is the one from [Build an order service with Spring Boot](/practice/spring-order-service): Spring Boot with Postgres, Flyway, and Actuator, which in Spring Boot 4 serves the `/actuator/health/liveness` and `/actuator/health/readiness` groups by default. Any Spring Boot service with those health groups works.
 
-What you need, all free: a GitHub account and a repository for the service (public, or private within the free Actions minutes), Docker, `kubectl`, and either [kind](https://kind.sigs.k8s.io/) or minikube. The model answer uses kind v0.33.0, whose default node image runs Kubernetes 1.37. Nothing runs in a cloud.
+What you need, all free: a GitHub account and a repository for the service (public, or private within the free Actions minutes), Docker, `kubectl`, and a local kind cluster: the three-node cluster from [Kubernetes architecture](/learn/kubernetes/kubernetes-architecture). The model answer uses kind v0.33.0, whose default node image runs Kubernetes 1.37. Nothing runs in a cloud.
 
 The lessons behind each part: [writing good Dockerfiles](/learn/containers/writing-dockerfiles), [GitHub Actions in practice](/learn/cicd/github-actions), [artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning), [securing the pipeline](/learn/cicd/pipeline-security), [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services), [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) and [rollouts](/learn/kubernetes/rollouts-helm-and-kustomize).
 
@@ -31,13 +31,13 @@ Before you open the model answer, note your choices: base images, how the image 
     { id: "ci-tests", text: "A push to the repository starts the workflow, and its test step log shows the Testcontainers test starting Postgres and passing" },
     { id: "scan-gate", text: "The scan step uses exit-code 1 with severity CRITICAL,HIGH, runs before any push, and the third-party scan action is pinned to a full commit SHA" },
     { id: "pr-no-push", text: "A pull request run builds and scans but skips the login and push steps, and the GHCR package gains no tag from it" },
-    { id: "sha-tag", text: "After a push to main, the GHCR package lists a tag containing the full output of git rev-parse HEAD, and no latest tag" },
+    { id: "sha-tag", text: "After pushing the tag v1.0.0, the GHCR package ghcr.io/<owner>/orders lists 1.0.0 and a tag containing the full output of git rev-parse HEAD, and no latest tag; the run summary shows the pushed digest" },
     { id: "pods-ready", text: "After kubectl apply, kubectl get pods shows two orders pods at 1/1 READY, and kubectl describe pod shows the startup, liveness and readiness probes on /actuator/health paths" },
     { id: "service-works", text: "Through kubectl port-forward svc/orders 8080:80, POST /orders returns 201" },
     { id: "hpa-metrics", text: "kubectl get hpa orders shows a CPU percentage against a 70% target, not unknown, and under a load loop the replica count rises above 2" },
-    { id: "rollout-v2", text: "kubectl set image to the second commit's tag, then kubectl rollout status, ends with successfully rolled out, and kubectl rollout history shows two revisions" },
-    { id: "v3-stalls", text: "For the broken third version, kubectl rollout status ends with exceeded its progress deadline and exits 1, the new pod never becomes ready, and both version 2 pods stay ready and serving" },
-    { id: "rollback", text: "kubectl rollout undo deployment/orders brings the Deployment back to the version 2 image, rollout status reports success, and the stalled pod is gone" },
+    { id: "rollout-v2", text: "kubectl set image to 1.0.1 by digest, then kubectl rollout status, ends with successfully rolled out, and kubectl rollout history shows two revisions" },
+    { id: "v3-stalls", text: "For the broken 2.0.0, kubectl rollout status ends with exceeded its progress deadline and exits 1, the new pod never becomes ready, and both 1.0.1 pods stay ready and serving" },
+    { id: "rollback", text: "kubectl rollout undo deployment/orders brings the Deployment back to the 1.0.1 image, rollout status reports success, and the stalled pod is gone" },
   ]}
 />
 
@@ -45,14 +45,14 @@ Before you open the model answer, note your choices: base images, how the image 
 
 <ModelAnswer>
 
-Checked in December 2026 against Kubernetes 1.37 (kind v0.33.0, metrics-server v0.9.1), the GitHub Actions documentation, and these action releases: `actions/checkout` v7, `actions/setup-java` v6, `docker/setup-buildx-action` v4, `docker/metadata-action` v6, `docker/build-push-action` v7, `docker/login-action` v4 and `aquasecurity/trivy-action` v0.36.0. The image was built and run in Docker for real, including the broken version; the workflow and the cluster steps were checked line by line against docs.github.com, kubernetes.io and each action's own documentation, and every YAML file was parsed, but neither was executed for this answer. The outputs shown for those steps are the documented shapes.
+Checked in December 2026 against Kubernetes 1.37 (kind v0.33.0, metrics-server v0.9.1), the GitHub Actions documentation, and these action releases: `actions/checkout` v7, `actions/setup-java` v6, `docker/setup-buildx-action` v4, `docker/metadata-action` v6, `docker/build-push-action` v7, `docker/login-action` v4 and `aquasecurity/trivy-action` v0.36.0, each pinned to the commit SHA of the release named in its comment. The image was built and run in Docker for real, including the broken version; the workflow and the cluster steps were checked line by line against docs.github.com, kubernetes.io and each action's own documentation, and every YAML file was parsed, but neither was executed for this answer. The outputs shown for those steps are the documented shapes.
 
 <ArchDiagram
   title="From a push to a running Deployment"
   nodes={[
     { id: "dev", label: "git push", kind: "client", col: 1, row: 2 },
     { id: "ci", label: "GitHub Actions", kind: "worker", col: 2, row: 2, note: "test, build, scan" },
-    { id: "ghcr", label: "GHCR", kind: "storage", col: 3, row: 2, note: "tag sha-<commit>" },
+    { id: "ghcr", label: "GHCR", kind: "storage", col: 3, row: 2, note: "semver + sha- tags" },
     { id: "deploy", label: "Deployment orders", kind: "service", col: 4, row: 2, note: "maxUnavailable 0" },
     { id: "hpa", label: "HPA", kind: "gateway", col: 4, row: 1, note: "2 to 5, CPU 70%" },
     { id: "svc", label: "Service orders", kind: "balancer", col: 5, row: 2 },
@@ -61,13 +61,13 @@ Checked in December 2026 against Kubernetes 1.37 (kind v0.33.0, metrics-server v
   edges={[
     { from: "dev", to: "ci", label: "trigger" },
     { from: "ci", to: "ghcr", label: "push" },
-    { from: "ghcr", to: "deploy", label: "pull" },
+    { from: "ghcr", to: "deploy", label: "digest" },
     { from: "hpa", to: "deploy", label: "replicas" },
     { from: "svc", to: "deploy", label: "ready" },
     { from: "deploy", to: "db", label: "JDBC" },
   ]}
   steps={[
-    { title: "A push to main", text: "Tests run against a real Postgres, the image is built and scanned, and only then pushed under the commit's tag. kubectl set image moves the Deployment to it.", path: ["dev", "ci", "ghcr", "deploy", "db"] },
+    { title: "A push to main", text: "Tests run against a real Postgres, the image is built and scanned, and only then pushed under the commit's tag. kubectl set image moves the Deployment to it by digest.", path: ["dev", "ci", "ghcr", "deploy", "db"] },
     { title: "Scaling", text: "metrics-server reports pod CPU against the 250m request; above 70% average, the HPA raises replicas, and the Service sends traffic to each new pod once its readiness probe passes.", path: ["hpa", "deploy", "svc"] },
     { title: "A broken version", text: "The new pod never passes readiness. With maxUnavailable 0, no old pod is removed, the Service keeps using them, and after 120 seconds the Deployment reports ProgressDeadlineExceeded.", path: ["ghcr", "deploy", "svc"] },
   ]}
@@ -76,11 +76,11 @@ Checked in December 2026 against Kubernetes 1.37 (kind v0.33.0, metrics-server v
 
 ### The image
 
-Use the multi-stage, layered, non-root `Dockerfile` from [the order service model answer](/practice/spring-order-service): a JDK stage that runs `./mvnw package -DskipTests` and extracts the jar's layers, and a `eclipse-temurin:25-jre-alpine` stage that runs as `USER 10001`. Add `.github` and `k8s` to `.dockerignore` so editing a manifest does not invalidate the build cache. Built here, `docker exec` with `id -u` printed `10001`, and both `/actuator/health/liveness` and `/actuator/health/readiness` answered `{"status":"UP"}` with 200. The numeric user matters for the cluster: with `runAsNonRoot: true` the kubelet checks the image's user, and refuses to start a container whose user is a name rather than a number, because it cannot tell whether that name maps to root.
+Use the multi-stage, layered, non-root `Dockerfile` from [the order service model answer](/practice/spring-order-service): a JDK stage that runs `./mvnw package -DskipTests` and extracts the jar's layers, and an `eclipse-temurin:25-jre` stage that runs as `USER 10001:10001`. Add `.github` and `k8s` to `.dockerignore` so editing a manifest does not invalidate the build cache. Built here, `docker exec` with `id -u` printed `10001`, and both `/actuator/health/liveness` and `/actuator/health/readiness` answered `{"status":"UP"}` with 200. The numeric user matters for the cluster: with `runAsNonRoot: true` the kubelet checks the image's user, and refuses to start a container whose user is a name rather than a number, because it cannot tell whether that name maps to root.
 
 ### The workflow
 
-In `.github/workflows/ci.yaml`, the trigger, permissions and test step:
+In `.github/workflows/ci.yml`, the trigger, permissions and test step:
 
 ```yaml
 name: ci
@@ -88,6 +88,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -98,9 +99,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
@@ -110,19 +111,22 @@ jobs:
         run: ./mvnw -B verify
 ```
 
-GitHub-hosted Ubuntu runners have a Docker daemon, so Testcontainers works with no extra setup. `permissions` narrows the automatic `GITHUB_TOKEN` to reading the code and writing packages, which is all the job needs. The rest of the same job, which builds, scans and pushes:
+GitHub-hosted Ubuntu runners have a Docker daemon, so Testcontainers works with no extra setup. `permissions` narrows the automatic `GITHUB_TOKEN` to reading the code and writing packages, which is all the job needs. The rest of the same job builds and scans:
 
 ```yaml
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
-          tags: type=sha,format=long
+          images: ghcr.io/${{ github.repository_owner }}/orders
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=long
 
       - name: Build image for scanning
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -134,42 +138,54 @@ GitHub-hosted Ubuntu runners have a Docker daemon, so Testcontainers works with 
       - name: Scan image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.meta.outputs.tags }}
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
+```
 
+Then the push, which only a push event reaches:
+
+```yaml
       - name: Log in to GHCR
         if: github.event_name == 'push'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push image
+        id: push
         if: github.event_name == 'push'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+
+      - name: Record the digest
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: echo "Pushed digest ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
 ```
 
 The decisions:
 
-- **Tag by commit.** `type=sha,format=long` produces `sha-` plus the full 40-character SHA, and metadata-action lowercases the image name, which GHCR requires and `github.repository` does not guarantee. One commit, one tag, never moved: a running pod always tells you which commit it is.
+- **Tag by commit and by release.** `type=sha,format=long` produces `sha-` plus the full 40-character SHA on every push; `type=semver` adds `1.0.0` when the event is the tag `v1.0.0`, and nothing otherwise. metadata-action adds `latest` by default whenever a semver tag is generated, hence `flavor: latest=false`. It also lowercases the image name, which GHCR requires and `github.repository_owner` does not guarantee. Trivy takes one reference, so it scans the first entry of the JSON output rather than the newline-separated `tags` list.
+- **Deploy the digest.** A tag records which release you meant; the digest, written to the run summary, is what was pushed and cannot be moved. The tag push builds again, so `1.0.0` has a different digest from the `main` build of the same commit; deploy the one from the tag run.
 - **Scan before push.** The first build loads the image into the runner's Docker, Trivy scans it, and only a passing image is built again with `push: true`, almost entirely from the GitHub Actions cache. `ignore-unfixed` keeps the gate to findings you can act on today.
-- **Pin by SHA where trust is thinner.** GitHub's security hardening guide recommends a full commit SHA for third-party actions, since a tag can be moved. The maintainers' v0.35.0 release notes describe a supply chain attack on trivy-action's tags in 2026. The GitHub- and Docker-owned actions are pinned to major tags here; pinning them by SHA too, with Dependabot to update them, is stricter.
-- **Pull requests do not push.** Both `if:` conditions skip login and push on `pull_request`, so a fork's code never reaches your registry.
+- **Pin every action by SHA.** GitHub's secure use reference recommends a full commit SHA, since a tag can be moved. The trivy-action maintainers' v0.35.0 release notes (March 2026) describe a supply chain attack on that action's tags. Keep the version in a comment and let Dependabot move the pins, as in [securing the pipeline](/learn/cicd/pipeline-security).
+- **Pull requests do not push.** The `if:` conditions skip login, push and the digest step on `pull_request`, so a fork's code never reaches your registry.
 
-A newly published GHCR package is private, according to GitHub's documentation. For a local cluster, either make it public under **Package settings**, or `docker pull` the tag and copy it into the cluster with `kind load docker-image`.
+A newly published GHCR package is private, according to GitHub's documentation. Pulling by digest means the cluster pulls from GHCR, so for this rehearsal make the package public under **Package settings** (or give the Deployment an `imagePullSecrets` entry for a registry Secret). Read the digest from the run summary or with `docker buildx imagetools inspect ghcr.io/OWNER/orders:1.0.0`.
 
 ### The manifests
 
-The pod template's container, in `k8s/deployment.yaml` (above it: `apiVersion: apps/v1`, `replicas: 2`, `progressDeadlineSeconds: 120`, a `RollingUpdate` strategy with `maxSurge: 1` and `maxUnavailable: 0`, `runAsNonRoot: true` in the pod `securityContext`, and the image set to your first `sha-` tag):
+The pod template's container, in `k8s/deployment.yaml` (above it: `apiVersion: apps/v1`, `replicas: 2`, the selector and pod labels `app: orders`, `progressDeadlineSeconds: 120`, a `RollingUpdate` strategy with `maxSurge: 1` and `maxUnavailable: 0`, `runAsNonRoot: true` in the pod `securityContext`, and the image set to `ghcr.io/OWNER/orders:1.0.0@sha256:` plus the digest of the `v1.0.0` run; the container is named `orders` and declares `containerPort: 8080` named `http`):
 
 ```yaml
           env:
@@ -231,7 +247,6 @@ Utilization is measured against the request, so 70% means 175m per pod on averag
 ### Run it on kind
 
 ```bash
-kind create cluster --name orders --image kindest/node:v1.37.0
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
 kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
 kubectl apply -f k8s/
@@ -245,24 +260,24 @@ kubectl run load --image=busybox:1.37 --restart=Never -- /bin/sh -c "while true;
 kubectl get hpa orders --watch
 ```
 
-Then the three versions. Version 2 is any commit; version 3 adds `server.port=9090` to `application.properties`, so the app starts and is healthy but nothing listens on 8080. Built here, the version 3 container logged `Tomcat started on port 9090` and answered readiness on 9090, while port 8080 accepted nothing.
+Then the three releases, each a pushed tag. `v1.0.1` is any change; `v2.0.0` adds `server.port=9090` to `application.properties`, so the app starts and is healthy but nothing listens on 8080. Built here, that container logged `Tomcat started on port 9090` and answered readiness on 9090, while port 8080 accepted nothing.
 
 ```bash
-kubectl set image deployment/orders orders=ghcr.io/OWNER/REPO:sha-SECOND_COMMIT
+kubectl set image deployment/orders orders=ghcr.io/OWNER/orders:1.0.1@sha256:DIGEST_1_0_1
 kubectl rollout status deployment/orders
-kubectl set image deployment/orders orders=ghcr.io/OWNER/REPO:sha-THIRD_COMMIT
+kubectl set image deployment/orders orders=ghcr.io/OWNER/orders:2.0.0@sha256:DIGEST_2_0_0
 kubectl rollout status deployment/orders
 kubectl rollout undo deployment/orders
 ```
 
-For version 3, the Kubernetes documentation gives the shape of what you see once the 120 second deadline passes:
+For `2.0.0`, once the 120 second deadline passes, the output has this shape (the message formats in kubectl's rollout status code; the Deployment documentation shows the same error line):
 
 ```text
 Waiting for deployment "orders" rollout to finish: 1 out of 2 new replicas have been updated...
 error: deployment "orders" exceeded its progress deadline
 ```
 
-The command exits 1, `kubectl get deploy orders -o yaml` shows a `Progressing` condition with status `False` and reason `ProgressDeadlineExceeded`, and the two version 2 pods are still ready behind the Service. Kubernetes takes no further action on its own. The startup probe eventually fails too, so the new pod restarts until you act; `rollout undo` returns to the previous revision.
+The command exits 1, `kubectl get deploy orders -o yaml` shows a `Progressing` condition with status `False` and reason `ProgressDeadlineExceeded`, and the two `1.0.1` pods are still ready behind the Service. Kubernetes takes no further action on its own. The startup probe eventually fails too, so the new pod restarts until you act; `rollout undo` returns to the previous revision.
 
 ### Where reasonable engineers differ
 

@@ -178,6 +178,8 @@ export function Stat({ label, value, unit, note }: { label: string; value: React
       <dt className={styles.statLabel}>{label}</dt>
       <dd className={styles.statValue}>
         {value}
+        {/* The hidden space keeps "389 requests" from being read as one word; the gap on screen comes from the margin. */}
+        {unit && <span className="visually-hidden"> </span>}
         {unit && <span className={styles.statUnit}>{unit}</span>}
       </dd>
       {note && <dd className={styles.statNote} style={{ margin: 0 }}>{note}</dd>}

@@ -116,13 +116,13 @@ The sequences step by 50 to match `allocationSize = 50` on the entities, so Hibe
 spring.application.name=orders
 spring.datasource.url=jdbc:postgresql://localhost:5432/orders
 spring.datasource.username=orders
-spring.datasource.password=${DB_PASSWORD:orders}
+spring.datasource.password=${DB_PASSWORD}
 spring.jpa.hibernate.ddl-auto=validate
 spring.jpa.open-in-view=false
 spring.jpa.properties.hibernate.default_batch_fetch_size=50
 ```
 
-`validate` makes startup fail if an entity and the migrated schema disagree, which is the cheapest place to find out. `open-in-view=false` forces mapping to response records inside the transaction. `default_batch_fetch_size` makes a page of 20 orders load its line items in one extra query instead of 20, without the in-memory paging Hibernate falls back to when you join-fetch a collection under a page limit. No property is needed for the probes: since Spring Boot 4.0 `management.endpoint.health.probes.enabled` defaults to `true`, so `/actuator/health/liveness` and `/actuator/health/readiness` exist outside Kubernetes too.
+The password placeholder has no default, so no password is ever compiled into the jar and a missing `DB_PASSWORD` fails at startup; in tests, `@ServiceConnection` supplies the container's credentials instead. `validate` makes startup fail if an entity and the migrated schema disagree, which is the cheapest place to find out. `open-in-view=false` forces mapping to response records inside the transaction. `default_batch_fetch_size` makes a page of 20 orders load its line items in one extra query instead of 20, without the in-memory paging Hibernate falls back to when you join-fetch a collection under a page limit. No property is needed for the probes: since Spring Boot 4.0 `management.endpoint.health.probes.enabled` defaults to `true`, so `/actuator/health/liveness` and `/actuator/health/readiness` exist outside Kubernetes too.
 
 ### The rule lives on the entity
 

@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service deploys from GitHub Actions: the workflow holds credentials for three clusters and runs `kubectl set image`. During last week's incident an engineer scaled production to eight replicas with `kubectl edit` and nobody scaled it back. Now nobody can say with confidence what is running in production, the audit team wants to know who can change it, and the answer is "anything with the CI credentials".
 
-Your task is to move the service to GitOps: the desired state of every environment lives in a Git repository, a controller inside each cluster pulls it and keeps the cluster matching it, and CI never touches the cluster. By the end you will have Argo CD running on a local kind cluster, deploying the order service from your own repository, scaling it by commit and undoing a manual change by itself. Written against Argo CD 3.6.4, Kubernetes 1.37, kind 0.33 and Kustomize 5.8 (December 2026).
+Your task is to move the service to GitOps: the desired state of every environment lives in a Git repository, a controller inside each cluster pulls it and keeps the cluster matching it, and CI never touches the cluster. By the end you will have Argo CD running on the local kind cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture), deploying the order service from your own repository, scaling it by commit and undoing a manual change by itself. Written against Argo CD 3.6.4, Kubernetes 1.37, kind 0.33 and Kustomize 5.8 (December 2026).
 
 This lesson assumes the delivery pipeline from [continuous delivery](/learn/cicd/continuous-delivery) and the Deployment basics from [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services).
 
@@ -56,11 +56,12 @@ spec:
         - name: orders
           image: orders:1.0.0
           ports:
-            - containerPort: 8080
+            - name: http
+              containerPort: 8080
           readinessProbe:
             httpGet:
-              path: /orders
-              port: 8080
+              path: /actuator/health/readiness
+              port: http
           resources:
             requests:
               cpu: 100m
@@ -69,7 +70,7 @@ spec:
               memory: 512Mi
 ```
 
-The readiness probe calls the list endpoint of [the order service](/learn/spring-core/rest-controllers), so a pod receives traffic only once it answers. In `apps/orders/base/service.yaml`:
+The readiness probe calls Actuator's readiness group, which Spring Boot exposes on its own when it detects Kubernetes ([probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) covers it), so a pod receives traffic only once the application reports ready. In `apps/orders/base/service.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -81,7 +82,7 @@ spec:
     app: orders
   ports:
     - port: 80
-      targetPort: 8080
+      targetPort: http
 ```
 
 In `apps/orders/base/kustomization.yaml`:
@@ -143,7 +144,7 @@ An application can be `Synced` and `Degraded`: the cluster matches Git exactly, 
   ]}
   steps={[
     { title: "Merge and sync", text: "A pull request changes the production digest and is merged. On its next poll the repo server renders the new manifests, the controller finds the Application OutOfSync and applies the difference, and the Deployment rolls out.", path: ["dev", "git", "repo", "ctrl", "api", "pods"] },
-    { title: "Drift corrected", text: "Someone scales the Deployment by hand. The controller sees live state differ from Git and, with selfHeal on, applies Git's version again after the self-heal timeout, 5 seconds by default.", path: ["human", "api", "ctrl", "api", "pods"] },
+    { title: "Drift corrected", text: "Someone scales the Deployment by hand. The controller sees live state differ from Git and, with selfHeal on, applies Git's version again within seconds.", path: ["human", "api", "ctrl", "api", "pods"] },
     { title: "Rollback by revert", text: "The new release is bad. git revert of the promotion commit makes the previous digest the desired state again, and the controller syncs it like any other change.", path: ["dev", "git", "repo", "ctrl", "api", "pods"] },
   ]}
   caption="Every change, including a rollback, goes in through Git. The only writer to the cluster is the controller."
@@ -197,7 +198,7 @@ Two details from the Argo CD documentation matter in practice. Automated sync do
 
 ## Drift: what happens on `kubectl edit`
 
-Someone runs `kubectl -n orders-prod scale deployment orders --replicas=8`. The controller watches the objects it manages, so the Application turns `OutOfSync` almost immediately. What happens next depends on one switch. Without `selfHeal`, it stays `OutOfSync` and the eight replicas run until the next commit is synced. With `selfHeal`, the controller re-applies Git's four replicas after the self-heal timeout and the change is gone within seconds.
+Someone runs `kubectl -n orders-prod scale deployment orders --replicas=8`. The controller watches the objects it manages, so the Application turns `OutOfSync` almost immediately. What happens next depends on one switch. Without `selfHeal`, it stays `OutOfSync` and the eight replicas run until the next commit is synced. With `selfHeal`, the controller re-applies Git's four replicas within seconds. (Argo CD 3.6's controller reference gives an exponential self-heal backoff starting at 2 seconds; the older auto-sync page still says a 5-second timeout.)
 
 That is the intended behaviour and also a surprise during an incident: the engineer's emergency scale-up disappears. The GitOps answer is to make the emergency change in Git (a one-line pull request that can be fast-tracked), or to suspend automated sync on that Application for the duration and say so in the incident channel.
 
@@ -205,7 +206,7 @@ Some drift is legitimate. A HorizontalPodAutoscaler owns `spec.replicas` once it
 
 ## Promotion is a commit
 
-In GitOps, deploying means changing the configuration repository. CI's last step changes from `kubectl set image` to a commit. From the root of a checkout of `orders-config`, with the digest from the build job in `DIGEST`:
+In GitOps, deploying means changing the configuration repository. CI's last step changes from `kubectl set image` to a commit. From the root of a checkout of `orders-config`, with the digest from the `image` job of `ci.yml` in `DIGEST`:
 
 ```bash
 cd apps/orders/overlays/dev
@@ -246,10 +247,10 @@ Pick Argo CD when developers will look at deployments through a UI and a platfor
 
 You need Docker, `kind` 0.33 or later, `kubectl`, `git`, and a free GitHub account. Kustomize is built into `kubectl`, and `kubectl kustomize apps/orders/overlays/dev` shows what Argo CD will render.
 
-1. Create a cluster:
+1. Use the three-node kind cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture) (named `kind`), and check that `kubectl` points at it:
 
 ```bash
-kind create cluster --name gitops
+kubectl config use-context kind-kind
 ```
 
 2. Install Argo CD 3.6.4. Server-side apply is required because some of its CRDs exceed the client-side annotation size limit:
@@ -261,11 +262,12 @@ kubectl -n argocd rollout status statefulset/argocd-application-controller
 kubectl -n argocd rollout status deployment/argocd-repo-server
 ```
 
-3. Build the order service image with the Dockerfile from [continuous delivery](/learn/cicd/continuous-delivery), then copy it into the kind node so the cluster needs no registry:
+3. In the order service project, with Actuator on the classpath and the `Dockerfile` from [GitHub Actions in practice](/learn/cicd/github-actions), build the jar and the image, then copy the image into the kind nodes so the cluster needs no registry:
 
 ```bash
+./mvnw -B -q package
 docker build -t orders:1.0.0 .
-kind load docker-image orders:1.0.0 --name gitops
+kind load docker-image orders:1.0.0
 ```
 
 4. Create a public repository named `orders-config` on GitHub and clone it. Add the three base files from the layout section and a dev overlay in `apps/orders/overlays/dev/kustomization.yaml`:
@@ -313,7 +315,7 @@ kubectl -n orders-dev scale deployment orders --replicas=5
 
 The watch shows the desired count jump to 5 and, a few seconds later, return to 2 as self-heal re-applies Git. Run `kubectl -n argocd get application orders-dev -o jsonpath='{.status.operationState.message}'` to see the sync that did it.
 
-8. Roll back by revert: `git revert --no-edit HEAD && git push`, refresh as in step 6, and the Deployment returns to one replica. Clean up with `kind delete cluster --name gitops`.
+8. Roll back by revert: `git revert --no-edit HEAD && git push`, refresh as in step 6, and the Deployment returns to one replica. Clean up, leaving the cluster for the Kubernetes track: `kubectl delete -f orders-dev.yaml` (the finalizer removes the Deployment and Service), then `kubectl delete -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml` and `kubectl delete namespace argocd orders-dev`.
 
 ## Common mistakes
 

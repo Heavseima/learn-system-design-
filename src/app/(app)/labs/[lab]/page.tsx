@@ -6,6 +6,7 @@ import { Page, PageSkeleton } from "@/components/shell/AppShell";
 import { getLab, labs } from "@/content/catalog";
 import { allLessons, lessonHref } from "@/content/curriculum";
 import { labComponents } from "@/labs";
+import styles from "./lab-page.module.css";
 
 export function generateStaticParams() {
   return labs.map((lab) => ({ lab: lab.id }));
@@ -28,11 +29,18 @@ async function LabContent({ params }: Pick<PageProps<"/labs/[lab]">, "params">) 
       meta={
         <>
           <Link href="/labs">Labs</Link>
-          {related.map(({ track, lesson }) => (
-            <span key={lesson.slug}>
-              Goes with <Link href={lessonHref(track.id, lesson.slug)}>{lesson.title}</Link>
+          {related.length > 0 && (
+            <span className={styles.goesWith}>
+              <span>Goes with</span>
+              <ul className={styles.goesWithLinks}>
+                {related.map(({ track, lesson }) => (
+                  <li key={lesson.slug}>
+                    <Link href={lessonHref(track.id, lesson.slug)}>{lesson.title}</Link>
+                  </li>
+                ))}
+              </ul>
             </span>
-          ))}
+          )}
         </>
       }
     >

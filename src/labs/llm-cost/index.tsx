@@ -205,9 +205,8 @@ export default function LlmCostLab() {
             <PatternSwatch pattern={k.pattern} id={patternId} />
             <span>{k.label}</span>
             <span className={styles.keyNum}>{grouped(callTokens[k.key])} tok</span>
-            <span className={styles.keyNum}>
-              {dollars(money[k.key])} · {totalMoney > 0 ? Math.round((money[k.key] / totalMoney) * 100) : 0}%
-            </span>
+            <span className={styles.keyNum}>{dollars(money[k.key])}</span>
+            <span className={styles.keyNum}>{totalMoney > 0 ? Math.round((money[k.key] / totalMoney) * 100) : 0}%</span>
           </li>
         ))}
       </ul>
