@@ -67,7 +67,7 @@ The `traceId` comes from Micrometer Tracing's MDC entry: the line was written in
 
 The Kubernetes logging documentation describes the path. The container runtime captures each container's stdout and stderr and, by default, the kubelet has it write them to files under `/var/log/pods` on the node. The kubelet rotates them at `containerLogMaxSize` (default 10Mi), keeping `containerLogMaxFiles` (default 5). `kubectl logs` reads only the latest file, and when a pod is evicted its logs go with it. So the files are a buffer, not storage.
 
-The documentation recommends a **node logging agent** run as a DaemonSet: one pod per node, mounting the log directory read-only, tailing every file and forwarding lines. With the OpenTelemetry Collector as the agent, the receiver is `file_log` (in 0.166 the components are named `file_log`, `k8s_attributes` and `load_balancing`; older configs use names without the underscore). From the OpenTelemetry Kubernetes documentation:
+The documentation recommends a **node logging agent** run as a DaemonSet: one pod per node, mounting the log directory read-only, tailing every file and forwarding lines. With the OpenTelemetry Collector as the agent, the receiver is `file_log` (in 0.166 the components are named `file_log`, `k8s_attributes` and `load_balancing`; older configs use names without the underscore, which 0.166 still accepts with a deprecation warning). Adapted from the OpenTelemetry Kubernetes documentation:
 
 ```yaml
 receivers:

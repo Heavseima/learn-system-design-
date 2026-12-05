@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The security team's quarterly report lands: the order service image has 985 known vulnerabilities, it runs as root, the production deployment pulls `orders:latest`, and nobody can say which commit that tag was built from. Meanwhile a contractor's build log shows an npm token in `docker history`. You are asked to fix all of it before the next audit.
 
-By the end you will have found a secret in an image layer and removed it properly with a BuildKit secret mount, run the order service with a hardened set of `docker run` flags, scanned an old and a current base image and compared real counts, and pushed to a local registry and pulled by digest. Written against Docker Engine 29.10 with Buildx 0.39 (outputs captured on Engine 29.9), Trivy 0.77.0, cosign 3.1 and the CNCF Distribution registry 3.1 (`registry:3`).
+By the end you will have found a secret in an image layer and removed it properly with a BuildKit secret mount, run the order service with a hardened set of `docker run` flags, scanned an old and a current base image and compared real counts, and pushed to a local registry and pulled by digest. Written against, and the outputs captured on, Docker Engine 29.9.3 with Buildx 0.39, Trivy 0.77.0 and the CNCF Distribution registry 3.1 (`registry:3`); the cosign commands are for cosign 3.1 and were not run.
 
 ## The image is your supply chain
 
@@ -16,7 +16,7 @@ A container is a process on the host kernel with namespaces and cgroups around i
 
 | Flag | Default | Hardened | What it stops |
 | --- | --- | --- | --- |
-| `--user 1000:1000` (or `USER` in the image) | Root (uid 0) unless the image sets a user | A non-root uid | Writing to root-owned paths, many container-escape techniques that need root |
+| `--user 10001:10001` (or `USER` in the image) | Root (uid 0) unless the image sets a user | A non-root uid | Writing to root-owned paths, many container-escape techniques that need root |
 | `--read-only` | Writable root filesystem | Read-only root, `tmpfs` for scratch | Dropping tools or modifying the app on disk |
 | `--cap-drop ALL` | A default set of Linux capabilities | None, add back only what is needed | Raw sockets, changing file ownership, binding low ports |
 | `--security-opt no-new-privileges` | Off | On | Gaining privileges through setuid binaries |
@@ -45,7 +45,7 @@ Most findings in a typical image come from the base, not your code. A vulnerabil
 Every instruction in a Dockerfile produces history, and every `RUN`, `COPY` and `ADD` produces a layer. Deleting a file in a later instruction hides it from the final filesystem, but the earlier layer still contains it and anyone who can pull the image can extract it. Build arguments are worse: their values are recorded in the image history. In `Dockerfile`, a pattern that looks harmless:
 
 ```dockerfile
-FROM alpine:3.23
+FROM alpine:3.25
 ARG NPM_TOKEN
 RUN echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > /root/.npmrc \
  && echo "installing dependencies" \
@@ -64,7 +64,7 @@ A BuildKit secret mount makes the value available to one `RUN` instruction, as a
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-FROM alpine:3.23
+FROM alpine:3.25
 RUN --mount=type=secret,id=npm_token,env=NPM_TOKEN \
     echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > /root/.npmrc \
  && echo "installing dependencies" \
@@ -95,8 +95,8 @@ Fail the pipeline on new critical and high findings with a fix available (`--sev
 **A signature** proves that an image digest was approved by a known identity. Sigstore's cosign signs in keyless mode: it creates a throwaway key pair, obtains an OpenID Connect token (in CI, the workflow's own token), and Sigstore's Fulcio certificate authority issues a certificate binding that identity to the key, valid for 10 minutes according to the Fulcio documentation. The signing event is recorded in Rekor, a public transparency log, so a verifier can check it long after the certificate expires. Your identity (an email address or a workflow path) is public in that log; for private software, check that is acceptable. These commands were not run for this lesson, because they publish to the public log:
 
 ```bash
-cosign sign --yes registry.example.com/orders@sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3
-cosign verify registry.example.com/orders@sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3 --certificate-identity-regexp '^https://github.com/example/orders/\.github/workflows/release\.yml@refs/heads/main$' --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign sign --yes ghcr.io/example/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e
+cosign verify ghcr.io/example/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e --certificate-identity-regexp '^https://github.com/example/orders/\.github/workflows/release\.yml@refs/heads/main$' --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 Sign the digest, not a tag. `verify` checks the signature, that the certificate chains to Fulcio, and that its identity and issuer match what you require. A signature is only useful if something checks it at deploy time: in Kubernetes, an admission controller such as Sigstore's policy-controller or Kyverno rejects pods whose image is unsigned or signed by the wrong identity.
@@ -130,9 +130,9 @@ Sign the digest, not a tag. `verify` checks the signature, that the certificate 
 
 ## Registries: tags, digests and traceability
 
-A tag is a mutable pointer; a digest is the SHA-256 of the manifest and cannot change. Push a different image under `orders:1.4.0` and every later pull of the tag gets the new one, while a pull of the old digest still returns exactly the old bytes. The hands-on shows it.
+A tag is a mutable pointer; a digest is the SHA-256 of the manifest and cannot change. Push a different image under `orders:1.0.0` and every later pull of the tag gets the new one, while a pull of the old digest still returns exactly the old bytes. The hands-on shows it.
 
-A tagging scheme that makes deploys traceable gives every image two tags at build time: the semantic version (`1.4.0`) for humans and the commit (`sha-3f9c2e1`) for machines, then deploys by digest. The digest goes into the manifest or Helm values, so what runs can be traced to a commit and cannot be changed under you. Never deploy `latest`. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning) develops the promotion side.
+A tagging scheme that makes deploys traceable gives every image two tags at build time: the semantic version (`1.0.0`) for humans and the commit (`sha-3f9c2e1`) for machines, then deploys by digest. In GitHub Container Registry the order service is `ghcr.io/<owner>/orders`; the local registry below stands in for it. The digest goes into the manifest or Helm values, so what runs can be traced to a commit and cannot be changed under you. Never deploy `latest`. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning) develops the promotion side.
 
 Registry settings worth turning on:
 
@@ -153,7 +153,7 @@ Registry settings worth turning on:
 
 ## Hands-on
 
-You need Docker Engine 29 with Buildx and about 25 minutes; the first Trivy run downloads its vulnerability database. You also need the `orders:dev` image from [the Compose lesson](/learn/containers/docker-compose) for steps 3 and 6.
+You need Docker Engine 29 with Buildx and about 25 minutes; the first Trivy run downloads its vulnerability database. You also need the `orders:1.0.0` image from [the Compose lesson](/learn/containers/docker-compose) for steps 3 and 6.
 
 1. Create `leak/Dockerfile` from the leaky block above, build it with a dummy token, and find the token:
 
@@ -177,14 +177,14 @@ The count is `0`.
 3. Run the order service hardened. The datasource URL only needs to exist; the health indicators for Postgres and Redis are off because neither is running:
 
 ```bash
-docker run -d --name hard --read-only --tmpfs /tmp:size=64m --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders -e MANAGEMENT_HEALTH_DB_ENABLED=false -e MANAGEMENT_HEALTH_REDIS_ENABLED=false orders:dev
+docker run -d --name hard --read-only --tmpfs /tmp:size=64m --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders -e MANAGEMENT_HEALTH_DB_ENABLED=false -e MANAGEMENT_HEALTH_REDIS_ENABLED=false orders:1.0.0
 curl -s localhost:8080/actuator/health
 docker exec hard sh -c 'id; grep -E "^(CapEff|NoNewPrivs)" /proc/1/status; touch /app/x'
 ```
 
 ```text
 {"groups":["liveness","readiness"],"status":"UP"}
-uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu)
+uid=10001(orders) gid=10001(orders) groups=10001(orders)
 CapEff:	0000000000000000
 NoNewPrivs:	1
 touch: cannot touch '/app/x': Read-only file system
@@ -200,7 +200,7 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/roo
 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ aquasec/trivy:0.77.0 image --quiet --scanners vuln eclipse-temurin:25-jre-alpine
 ```
 
-Each prints a table per target with a `Total:` line by severity. The old image has many layers of outdated packages to analyse, so its scan gets a longer `--timeout` than the 5-minute default, which it exceeded here with `context deadline exceeded`. The counts on 6 December 2026 were:
+Each prints a table per target with a `Total:` line by severity. These scans were run once, on one machine, against the Trivy database of that day. The old image has many layers of outdated packages to analyse, so its scan gets a longer `--timeout` than the 5-minute default, which it exceeded here with `context deadline exceeded`. The counts on 6 December 2026 were:
 
 | Image | Total | Critical | High | Medium | Low |
 | --- | --- | --- | --- | --- | --- |
@@ -219,17 +219,17 @@ docker run -d --name registry -p 127.0.0.1:5000:5000 -v registry-data:/var/lib/r
 6. Push the order service with a version tag and a commit tag, and look at what the registry stores:
 
 ```bash
-docker tag orders:dev localhost:5000/orders:1.4.0
-docker tag orders:dev localhost:5000/orders:sha-3f9c2e1
-docker push localhost:5000/orders:1.4.0
+docker tag orders:1.0.0 localhost:5000/orders:1.0.0
+docker tag orders:1.0.0 localhost:5000/orders:sha-3f9c2e1
+docker push localhost:5000/orders:1.0.0
 docker push localhost:5000/orders:sha-3f9c2e1
 curl -s localhost:5000/v2/orders/tags/list
 ```
 
 ```text
-1.4.0: digest: sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3 size: 856
-sha-3f9c2e1: digest: sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3 size: 856
-{"name":"orders","tags":["1.4.0","sha-3f9c2e1"]}
+1.0.0: digest: sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e size: 856
+sha-3f9c2e1: digest: sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e size: 856
+{"name":"orders","tags":["1.0.0","sha-3f9c2e1"]}
 ```
 
 Two tags, one digest. Yours will differ from this one.
@@ -237,14 +237,14 @@ Two tags, one digest. Yours will differ from this one.
 7. Pull by digest, then overwrite the tag and compare (use your digest from step 6):
 
 ```bash
-docker rmi localhost:5000/orders:1.4.0 localhost:5000/orders:sha-3f9c2e1
-docker pull localhost:5000/orders@sha256:0ca5cc5d9343ba70a02a592f8ffeb7f41676f30d1757f2172b33ad53293a85e3
-docker tag fixed:1 localhost:5000/orders:1.4.0
-docker push localhost:5000/orders:1.4.0
-docker buildx imagetools inspect localhost:5000/orders:1.4.0
+docker rmi localhost:5000/orders:1.0.0 localhost:5000/orders:sha-3f9c2e1
+docker pull localhost:5000/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e
+docker tag fixed:1 localhost:5000/orders:1.0.0
+docker push localhost:5000/orders:1.0.0
+docker buildx imagetools inspect localhost:5000/orders:1.0.0
 ```
 
-The push reports a new digest for `1.4.0` (`sha256:07ea3cbe...` here), and `imagetools inspect` of the tag shows it; inspecting the old digest still returns the order service. Anything deployed by tag would now run the wrong image.
+The push reports a new digest for `1.0.0` (`sha256:91fa47e3...` here), and `imagetools inspect` of the tag shows it; inspecting the old digest still returns the order service. Anything deployed by tag would now run the wrong image.
 
 8. Build with attestations straight into the registry and read the SBOM:
 
@@ -254,15 +254,15 @@ docker buildx imagetools inspect localhost:5000/attested:1.0.0 --format '{{ rang
 ```
 
 ```text
-alpine-baselayout 3.7.2-r0
-alpine-baselayout-data 3.7.2-r0
+alpine-baselayout 3.8.0-r0
+alpine-baselayout-data 3.8.0-r0
 alpine-keys 2.6-r0
-alpine-release 3.23.8-r0
-apk-tools 3.0.9-r0
-busybox 1.37.0-r30
+alpine-release 3.25.0-r0
+apk-tools 3.0.11-r0
+busybox 1.38.0-r9
 ```
 
-Plain `imagetools inspect` shows the index holding the image manifest and a second manifest with platform `unknown/unknown` annotated `attestation-manifest`. Clean up with `docker rm -f registry` and `docker volume rm registry-data trivy-cache`.
+Those are the first lines; the list goes on through the rest of the Alpine packages. Plain `imagetools inspect` shows the index holding the image manifest and a second manifest with platform `unknown/unknown` annotated `attestation-manifest`. Clean up with `docker rm -f registry` and `docker volume rm registry-data trivy-cache`.
 
 ## Common mistakes
 
@@ -276,7 +276,7 @@ Plain `imagetools inspect` shows the index holding the image manifest and a seco
 
 **Ignoring instead of fixing.** Symptom: a `.trivyignore` with 200 lines and no dates. Fix: rebuild first; ignore only unfixed or unreachable findings, with an owner and an expiry.
 
-**Deploying a mutable tag.** Symptom: two pods in one Deployment run different code after a node replacement pulled `1.4.0` again. Fix: deploy by digest and make release tags immutable.
+**Deploying a mutable tag.** Symptom: two pods in one Deployment run different code after a node replacement pulled `1.0.0` again. Fix: deploy by digest and make release tags immutable.
 
 **Unauthenticated pulls in CI.** Symptom: `toomanyrequests: You have reached your unauthenticated pull rate limit` on shared runners. Fix: authenticate, or pull through a cache.
 
@@ -334,7 +334,7 @@ The fastest win in most organisations is not a new tool: it is a scheduled rebui
       why: "The base publisher has already shipped the fixes; a rebuild on the current base picks them up. Upgrading packages in your own layer works but adds size and drifts from the base you are supposed to be tracking. Ignoring fixable findings is the mistake the scan exists to catch.",
     },
     {
-      q: "Production pulls orders:1.4.0. Someone pushes a hotfix image under the same tag. A node is replaced and its pods restart. What happens?",
+      q: "Production pulls orders:1.0.0. Someone pushes a hotfix image under the same tag. A node is replaced and its pods restart. What happens?",
       options: [
         "Nothing, Kubernetes caches the original image cluster-wide",
         "The registry rejects the push because tags are immutable by default",

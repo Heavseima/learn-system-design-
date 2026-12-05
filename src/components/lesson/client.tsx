@@ -95,6 +95,31 @@ export function Quiz({ questions }: { questions: QuizQuestion[] }) {
   const saved = useProgress().quizzes[id ?? ""];
   const [picked, setPicked] = useState<(number | null)[]>(() => questions.map(() => null));
   const [checked, setChecked] = useState(false);
+  const draftKey = `loadbearing.quiz-draft:${id ?? ""}:${questions.length}`;
+
+  // Picks made before checking survive a reload for this tab. Storage can be blocked; then they last for the page view.
+  useEffect(() => {
+    try {
+      const raw = window.sessionStorage.getItem(draftKey);
+      const draft: unknown = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(draft) && draft.length === questions.length && draft.every((v) => v === null || Number.isInteger(v))) {
+        // A one-off restore after hydration; the server cannot know the draft.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setPicked(draft as (number | null)[]);
+      }
+    } catch {
+      // No draft to restore.
+    }
+  }, [draftKey, questions.length]);
+
+  function pick(next: (number | null)[]) {
+    setPicked(next);
+    try {
+      window.sessionStorage.setItem(draftKey, JSON.stringify(next));
+    } catch {
+      // The draft is a convenience; the quiz works without it.
+    }
+  }
   const form = useRef<HTMLFormElement>(null);
   const scoreRef = useRef<HTMLParagraphElement>(null);
   const moved = useRef(false);
@@ -113,12 +138,17 @@ export function Quiz({ questions }: { questions: QuizQuestion[] }) {
   function check() {
     moved.current = true;
     setChecked(true);
+    try {
+      window.sessionStorage.removeItem(draftKey);
+    } catch {
+      // Nothing to clear.
+    }
     if (id) saveQuiz(id, score, questions.length);
   }
 
   function retry() {
     moved.current = true;
-    setPicked(questions.map(() => null));
+    pick(questions.map(() => null));
     setChecked(false);
   }
 
@@ -146,7 +176,7 @@ export function Quiz({ questions }: { questions: QuizQuestion[] }) {
                     type="radio"
                     name={`q${qi}`}
                     checked={picked[qi] === oi}
-                    onChange={() => setPicked((prev) => prev.map((p, i) => (i === qi ? oi : p)))}
+                    onChange={() => pick(picked.map((p, i) => (i === qi ? oi : p)))}
                   />
                   <span>{option}</span>
                 </label>

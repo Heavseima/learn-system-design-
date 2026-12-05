@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service runs in a container and Postgres runs in another. The connection string says `localhost:5432`, Postgres is published on port 5432, `psql` on the host connects fine, and the service's health endpoint returns 503 with `Connection to localhost:5432 refused`. This is the most common container bug there is, and it takes about two minutes to fix once you can see the network the way Docker builds it.
 
-This lesson gives you that picture: how containers find each other, what publishing a port really does (including the part that surprises people who trust their host firewall), and where data goes when a container is deleted. By the end you will have reproduced the bug, fixed it with a network, and kept data alive across a container replacement. Written against Docker Engine 29.10 on Linux (outputs captured on 29.9 with the default iptables firewall backend), using the order service image from [local environments with Docker Compose](/learn/containers/docker-compose) and `busybox:1.37` where the application does not matter.
+This lesson gives you that picture: how containers find each other, what publishing a port really does (including the part that surprises people who trust their host firewall), and where data goes when a container is deleted. By the end you will have reproduced the bug, fixed it with a network, and kept data alive across a container replacement. Written against, and the outputs captured on, Docker Engine 29.9.3 on Linux with the default iptables firewall backend, using the `orders:1.0.0` image from [local environments with Docker Compose](/learn/containers/docker-compose) and `busybox:1.37` where the application does not matter.
 
 ## What localhost means inside a container
 
@@ -34,7 +34,7 @@ A user-defined bridge, created with `docker network create`, adds Docker's embed
 | `none` | No network at all | No | Batch jobs that must not touch the network |
 | `overlay` | Yes, across hosts | Through published ports or ingress | Swarm services spanning machines |
 
-With `--network host` the container shares the host's network namespace: no isolation, no NAT, and `-p` is ignored with `WARNING: Published ports are discarded when using host network mode`. With `--network none` the container has only a loopback interface. On Docker Desktop, host networking is an opt-in feature from version 4.34, and it means the Desktop VM, not your laptop.
+With `--network host` the container shares the host's network namespace: no isolation, no NAT, and `-p` is ignored with `WARNING: Published ports are discarded when using host network mode`. With `--network none` the container has only a loopback interface. On Docker Desktop, host networking is an opt-in setting from version 4.34; it works at layer 4 (TCP and UDP only) and in both directions between containers and your laptop.
 
 **Overlay networks** stretch the same idea across machines: each host's bridge is joined to the others through VXLAN tunnels, so containers on different hosts share one subnet and one DNS namespace. In Docker they belong to Swarm. Kubernetes solves the same problem with its own pod network, provided by a CNI plugin, which [networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress) picks up from here.
 
@@ -62,10 +62,10 @@ LISTEN 0      4096              [::]:8081          [::]:*
 With no address, Docker publishes on every IPv4 and IPv6 address of the host. With `127.0.0.1:`, only processes on the host can connect. Since Engine 28.0, hosts on the same network segment can no longer reach ports published to loopback, which earlier releases allowed.
 
 <Callout kind="failure">
-On Linux, a published port bypasses `ufw`. Docker's documentation states it directly: container traffic is diverted in the `nat` table before it reaches the `INPUT` chain that `ufw` filters, so "Packets are routed before the firewall rules can be applied." A `ufw deny 5432` does nothing for `-p 5432:5432`, and by default "all external source IPs are allowed to connect" to published ports. Bind to `127.0.0.1` for anything that is not meant to be public, and put any source filtering for published ports in the `DOCKER-USER` iptables chain, which Docker evaluates before its own rules.
+On Linux, a published port bypasses `ufw`. Docker's documentation states it directly: container traffic is diverted in the `nat` table before it reaches the `INPUT` chain that `ufw` filters, so "Packets are routed before the firewall rules can be applied." A `ufw deny 5432` does nothing for `-p 5432:5432`, and the iptables page adds that by default "all external source IPs are allowed to connect to ports that have been published to the Docker host's addresses." Bind to `127.0.0.1` for anything that is not meant to be public, and put any source filtering for published ports in the `DOCKER-USER` iptables chain, which is processed before Docker's own `DOCKER-FORWARD` and `DOCKER` chains.
 </Callout>
 
-Engine 29 adds an opt-in nftables firewall backend (`"firewall-backend": "nftables"` in `daemon.json`); its documentation describes it as experimental and says `DOCKER-USER` rules must be migrated. Check which backend you run with `docker info`, which prints `Firewall Backend: iptables` on a default install.
+Engine 29.0 added an opt-in nftables firewall backend (`"firewall-backend": "nftables"` in `daemon.json`); as of December 2026 its documentation still calls it experimental, and rules in `DOCKER-USER` are ignored under it unless you migrate them. Check which backend you run with `docker info`, which prints `Firewall Backend: iptables` on a default install.
 
 ## Reaching the host and the outside world
 
@@ -120,7 +120,7 @@ Anything that must outlive a container, or that is written heavily, goes in a mo
 | Bind mount | A host path you choose | Yes, it is your directory | Source code in dev, config files | Host uid and permissions apply as they are |
 | `tmpfs` | Host memory | No, gone on stop | Scratch files, `/tmp` with a read-only root | Counts against memory; size it |
 
-A named volume mounted on an empty volume is populated from the image: Docker copies what the image has at that path, including ownership, into the volume on first use. That is why an image that does `RUN mkdir /data && chown 10001:10001 /data` and runs as `USER 10001` can write to a fresh volume at `/data`. Bind mounts get no such help.
+An empty named volume is populated from the image: Docker copies what the image has at the mount path, including ownership, into the volume on first use. That is why an image that does `RUN mkdir /data && chown 10001:10001 /data` and runs as `USER 10001:10001` can write to a fresh volume at `/data`. Bind mounts get no such help.
 
 **Permissions with bind mounts and non-root users.** The kernel checks numeric uids, not names. A container running as uid 10001 writing into a host directory owned by uid 1000 with mode 775 gets `touch: /uploads/a.txt: Permission denied`. Run as root instead and the file appears on your host owned by uid 0, which you then cannot delete without `sudo`. The fixes, from least to most effort: run the container with your own uid (`--user "$(id -u):$(id -g)"`) for dev tooling; make the directory writable by a group the container user is in; or use a named volume and let the image set ownership.
 
@@ -145,13 +145,13 @@ If a service needs a volume to keep working correctly across a redeploy, that is
 
 ## Hands-on
 
-You need Docker Engine on Linux (Docker Desktop works for every step except `ss`, which shows the VM's listeners) and the `orders:dev` image from the [Compose lesson](/learn/containers/docker-compose). About 20 minutes.
+You need Docker Engine on Linux (Docker Desktop works for every step except `ss`, which shows the VM's listeners) and the `orders:1.0.0` image from the [Compose lesson](/learn/containers/docker-compose). About 20 minutes.
 
 1. Reproduce the bug. Start Postgres published on the host's loopback and the order service pointing at `localhost`. Disabling the Redis health indicator keeps the output about the database:
 
 ```bash
 docker run -d --name db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=dev -p 127.0.0.1:5432:5432 postgres:19-alpine
-docker run -d --name app -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/orders -e SPRING_DATASOURCE_USERNAME=orders -e SPRING_DATASOURCE_PASSWORD=dev -e MANAGEMENT_HEALTH_REDIS_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS=always orders:dev
+docker run -d --name app -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/orders -e SPRING_DATASOURCE_USERNAME=orders -e SPRING_DATASOURCE_PASSWORD=dev -e MANAGEMENT_HEALTH_REDIS_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS=always orders:1.0.0
 curl -s -w '\n%{http_code}\n' localhost:8080/actuator/health
 docker logs app 2>&1 | grep refused
 ```
@@ -170,7 +170,7 @@ Give the app 10 seconds to start before the `curl`. Meanwhile `docker exec db pg
 docker rm -f app db
 docker network create orders-net
 docker run -d --name db --network orders-net -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=dev postgres:19-alpine
-docker run -d --name app --network orders-net -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders -e SPRING_DATASOURCE_USERNAME=orders -e SPRING_DATASOURCE_PASSWORD=dev -e MANAGEMENT_HEALTH_REDIS_ENABLED=false orders:dev
+docker run -d --name app --network orders-net -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://db:5432/orders -e SPRING_DATASOURCE_USERNAME=orders -e SPRING_DATASOURCE_PASSWORD=dev -e MANAGEMENT_HEALTH_REDIS_ENABLED=false orders:1.0.0
 curl -s localhost:8080/actuator/health
 ```
 
@@ -182,7 +182,7 @@ curl -s localhost:8080/actuator/health
 
 ```bash
 docker exec app cat /etc/resolv.conf
-docker run --rm --network orders-net alpine:3.23 getent hosts db
+docker run --rm --network orders-net alpine:3.25 getent hosts db
 docker exec db getent hosts app
 ```
 

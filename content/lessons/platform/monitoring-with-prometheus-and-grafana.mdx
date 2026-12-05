@@ -215,7 +215,7 @@ An **alerting rule** is a query that returns series when something is wrong. Eac
           summary: "Orders is spending its 30-day error budget 6 times too fast"
 ```
 
-These alert on the **symptom**, users getting errors, at a rate that will exhaust the budget. CPU, restarts and queue depth belong on the dashboard. The long window makes the alert significant; the short one makes it stop once the problem stops.
+The SRE Workbook's scheme, as the SLO lesson tabulates it, pages on both of these; routing the 6-hour burn to a ticket is this lesson's choice, made so the Alertmanager section has a page and a ticket to route, and a team that wants to be woken for it changes one label. These alert on the **symptom**, users getting errors, at a rate that will exhaust the budget. CPU, restarts and queue depth belong on the dashboard. The long window makes the alert significant; the short one makes it stop once the problem stops.
 
 ### What Alertmanager does with them
 
@@ -432,6 +432,7 @@ docker compose exec prometheus promtool query instant http://localhost:9090 'up'
 ```
 
 ```text
+Checking /etc/prometheus/prometheus.yml
   SUCCESS: 1 rule files found
  SUCCESS: /etc/prometheus/prometheus.yml is valid prometheus config file syntax
 

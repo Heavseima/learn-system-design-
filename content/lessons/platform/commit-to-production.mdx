@@ -31,123 +31,77 @@ with `import org.springframework.beans.factory.annotation.Value;`. The key is th
 
 It goes up as a short-lived branch and a pull request, as in [Git workflows for teams](/learn/cicd/git-workflows). `ci.yml` runs on the pull request; branch protection requires it to pass and one review before merge.
 
-## CI builds once and identifies the image by digest
+## CI builds once and promotes the digest
 
-The repository holds two workflows. In `.github/workflows/ci.yml`, which runs on every pull request and push to `main`:
+`.github/workflows/ci.yml` is the file the CI/CD track built, unchanged: four blocks from [GitHub Actions in practice](/learn/cicd/github-actions), the `image` job's additions from [securing the pipeline](/learn/cicd/pipeline-security), and the `concurrency` block moved into the `build` job as [continuous delivery](/learn/cicd/continuous-delivery) explains. What each job does for this change:
 
-```yaml
-name: ci
+| Job | Runs on | What it produces |
+| --- | --- | --- |
+| `build` | Every pull request and push | `./mvnw -B verify`, test reports, and the tested jar as an artifact |
+| `image` | Pushes only, after `build` | `ghcr.io/acme/orders` from the tested jar, tagged `sha-` plus the short commit and `main`; its digest as a job output |
+| `image`, continued | Same job | Trivy SBOM and a failure on any fixable critical finding, provenance and SBOM attestations, a keyless cosign signature on the digest |
 
-on:
-  pull_request:
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-
-jobs:
-  build:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "25"
-          cache: maven
-      - run: ./mvnw -B verify
-      - run: docker build -t orders:${{ github.sha }} .
-```
-
-The last step only proves the Dockerfile still builds; nothing is pushed from a pull request. The Dockerfile is the one from [writing good Dockerfiles](/learn/containers/writing-dockerfiles), minus its `HEALTHCHECK`, which Kubernetes ignores in favour of probes. In `Dockerfile`, the build stage:
+The `Dockerfile` is the track's too: it copies the jar `build` tested instead of compiling again, so the bytes that passed the tests are the bytes in the image. In the repository root:
 
 ```dockerfile
-# syntax=docker/dockerfile:1
-
-FROM eclipse-temurin:25-jdk-noble@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f AS build
-WORKDIR /src
-COPY mvnw pom.xml ./
-COPY .mvn/ .mvn/
-RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q dependency:go-offline
-COPY src/ src/
-RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
- && cp target/orders-0.0.1-SNAPSHOT.jar application.jar \
- && java -Djarmode=tools -jar application.jar extract --layers --destination /extracted
-```
-
-and the runtime stage, which runs as the numeric user `10001:10001` so the pod's `runAsNonRoot` check can verify it:
-
-```dockerfile
-FROM eclipse-temurin:25-jre-noble@sha256:22979b66470fe2b26bfe2716793388ddcc131cc6965772f1d0383c8154138fdd
-RUN groupadd --system --gid 10001 orders \
- && useradd --system --uid 10001 --gid orders --no-create-home orders
+FROM eclipse-temurin:25-jre
 WORKDIR /app
-COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/dependencies/ ./
-COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/spring-boot-loader/ ./
-COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/snapshot-dependencies/ ./
-COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/application/ ./
+COPY target/*.jar app.jar
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "application.jar"]
+ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
 
-Releasing is pushing a tag. After the merge, the release is cut with `git tag v1.0.1` and `git push origin v1.0.1`, which starts `.github/workflows/deploy.yml`. Its first job builds and pushes once, tagged with the version and the commit SHA, and exports the digest:
+`USER 10001:10001` is numeric so the pod's `runAsNonRoot` check can verify it. [Writing good Dockerfiles](/learn/containers/writing-dockerfiles) covers the multi-stage, layered alternative for repositories where CI does not build the jar first.
+
+Tags are for people; the digest is the identity. A tag can be pushed again, `orders@sha256:...` cannot change, so everything downstream refers to the digest. The scan, attestations and signature all name that digest, and a failed scan fails `image`, so nothing that `needs` it runs. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) covers the tagging scheme.
+
+## Promotion is a pull request to the configuration repository
+
+The continuous delivery lesson ends `ci.yml` with deploy jobs that run `kubectl`. With GitOps, the last job instead calls a reusable workflow that changes one line in `orders-config` and opens a pull request. Replace those three jobs with one, at the end of `ci.yml`:
+
+```yaml
+  production:
+    needs: image
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy.yml
+    permissions: {}
+    with:
+      environment: production
+      digest: ${{ needs.image.outputs.digest }}
+    secrets:
+      CONFIG_REPO_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
+```
+
+Only `main` promotes. A release tag such as `v1.0.1` also runs `image` and adds the `1.0.1` tag, but the `if` keeps it from promoting a second build; production gets the digest built on `main`, which is the one cosign signed with the `ci.yml@refs/heads/main` identity that the admission policy in the pipeline security lesson requires. In `.github/workflows/deploy.yml`:
 
 ```yaml
 name: deploy
 
 on:
-  push:
-    tags: ["v*.*.*"]
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+    secrets:
+      CONFIG_REPO_TOKEN:
+        required: true
 
 permissions: {}
 
 jobs:
-  image:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/orders:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/orders:${{ github.sha }}
-      - name: Scan the pushed image
-        env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/orders@${{ steps.push.outputs.digest }}
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        run: docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD aquasec/trivy:0.77.0 image --timeout 15m --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"
-```
-
-Tags are for people; the digest is the identity. `orders:1.0.1` can be pushed again, `orders@sha256:...` cannot change, so everything downstream refers to the digest. GHCR needs a lowercase owner. The scan runs against exactly the bytes that will deploy, and a HIGH or CRITICAL finding fails the job before promotion. [Artifacts and versioning](/learn/cicd/artifacts-and-versioning) and [image security](/learn/containers/image-security-and-registries) cover both decisions; [pipeline security](/learn/cicd/pipeline-security) adds signing and provenance.
-
-## Promotion is a pull request to the configuration repository
-
-The second job of `deploy.yml` changes one line in `orders-config` and opens a pull request. It holds a token for that repository only and no cluster credentials:
-
-```yaml
   promote:
-    needs: image
     runs-on: ubuntu-24.04
-    permissions: {}
+    concurrency:
+      group: promote-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}@${{ inputs.digest }}
+      ENVIRONMENT: ${{ inputs.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,18 +109,17 @@ The second job of `deploy.yml` changes one line in `orders-config` and opens a p
           token: ${{ secrets.CONFIG_REPO_TOKEN }}
       - env:
           GH_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/orders@${{ needs.image.outputs.digest }}
-          VERSION: ${{ github.ref_name }}
         run: |
-          cd apps/orders/overlays/production
+          short="${GITHUB_SHA::7}"
+          cd "apps/orders/overlays/$ENVIRONMENT"
           kustomize edit set image "orders=$IMAGE"
-          git switch -c "promote-orders-$VERSION"
-          git -c user.name=orders-ci -c user.email=orders-ci@users.noreply.github.com commit -am "orders: promote $VERSION to production"
+          git switch -c "promote-orders-$ENVIRONMENT-$short"
+          git -c user.name=orders-ci -c user.email=orders-ci@users.noreply.github.com commit -am "orders: promote sha-$short to $ENVIRONMENT"
           git push origin HEAD
           gh pr create --fill --base main
 ```
 
-Values reach the script through `env`, not `${{ }}` inside `run`, so a crafted tag name cannot inject shell. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 as of December 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
+The job holds a fine-grained token for `orders-config` only and no cluster credentials; its `GITHUB_TOKEN` has no permissions at all. Values reach the script through `env`, not `${{ }}` inside `run`, so nothing from the event can inject shell. `IMAGE` uses `github.repository`, so the repository must be named `orders` with a lowercase owner, as in the track. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 in its image of late November 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
 
 ```yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -219,23 +172,29 @@ spec:
               containerPort: 8080
 ```
 
-The rest of the same container entry, continuing the file: three probes on the named port, and resource requests and a memory limit.
+The rest of the same container entry, continuing the file: the three probes from [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling), on the named port and with that lesson's timings, and the requests and memory limit from the GitOps base.
 
 ```yaml
           startupProbe:
             httpGet:
               path: /actuator/health/liveness
               port: http
-            failureThreshold: 30
             periodSeconds: 2
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
           resources:
             requests:
               cpu: 100m
@@ -244,9 +203,9 @@ The rest of the same container entry, continuing the file: three probes on the n
               memory: 512Mi
 ```
 
-`maxUnavailable: 0` and `maxSurge: 1` mean the rollout adds one new pod, waits until its readiness probe passes, and only then removes an old one, so capacity never drops below four. A pod that never becomes ready stalls the rollout with the old pods still serving; [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize) walks through the arithmetic and [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) the probe settings.
+`maxUnavailable: 0` and `maxSurge: 1` mean the rollout adds one new pod, waits until its readiness probe passes, and only then removes an old one, so capacity never drops below four. A pod that never becomes ready stalls the rollout with the old pods still serving; [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize) walks through the arithmetic.
 
-The Service carries the label too, because the ServiceMonitor selects Services, not pods. In `apps/orders/base/service.yaml`:
+The Service carries the label too, and names its port, because the ServiceMonitor selects Services, not pods, and refers to ports by name; the GitOps lesson's Service has neither, so this one replaces it. In `apps/orders/base/service.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -397,7 +356,7 @@ Flyway runs at startup, so the first new pod applies the expand step before it r
     { from: "oncall", to: "cfg", label: "git revert" },
   ]}
   steps={[
-    { title: "Happy path", text: "The tag push runs deploy.yml: build, scan, push by digest, then a one-line promotion PR. After merge Argo CD applies the overlay and the rolling update swaps pods one at a time, each gated by its readiness probe.", path: ["dev", "app", "ci", "cfg", "argo", "pods", "reg"] },
+    { title: "Happy path", text: "The merge to main runs ci.yml: test, build and push once, scan, attest and sign the digest, then deploy.yml opens a one-line promotion PR. After merge Argo CD applies the overlay and the rolling update swaps pods one at a time, each gated by its readiness probe.", path: ["dev", "app", "ci", "cfg", "argo", "pods", "reg"] },
     { title: "Watching it", text: "Prometheus scrapes each new pod within 15 s of it appearing. The fast-burn rule needs errors in both the 1-hour and 5-minute windows, for 2 minutes, before it fires.", path: ["prom", "pods"] },
     { title: "Rollback", text: "The page reaches the on-call engineer, who reverts the promotion commit. Argo CD syncs the previous digest and configuration, and a new rolling update restores the old pods.", path: ["prom", "am", "oncall", "cfg", "argo", "pods"] },
   ]}
@@ -417,7 +376,7 @@ spec:
       containers:
         - name: orders
           env:
-            - name: ORDERS_PAGE_MAX_SIZE
+            - name: ORDERS_MAXPAGESIZE
               value: "0"
 ```
 
@@ -437,8 +396,8 @@ Reverting rather than resetting keeps the bad release in the history; the next s
 | Stage | Tool | What can fail | How you find out |
 | --- | --- | --- | --- |
 | Pull request | `ci.yml` | Tests, compile, Dockerfile | Red check on the PR |
-| Release build | `deploy.yml` | Push permission, Trivy finding, scan timeout | Failed job, no promotion PR |
-| Promotion | Config repo PR | Wrong digest, typo in overlay | Review; `kustomize build` in the config repo's CI |
+| Main build | `ci.yml`, `image` job | Push permission, fixable critical finding, signing | Failed job, no promotion PR |
+| Promotion | `deploy.yml`, config repo PR | Wrong digest, typo in overlay | Review; `kustomize build` in the config repo's CI |
 | Sync | Argo CD | Invalid manifest, missing CRD, RBAC | Application `OutOfSync` or sync error |
 | Rollout | Deployment controller | Crash loop, failed readiness, image pull | Rollout stalls; `Degraded` after `progressDeadlineSeconds` (default 600) |
 | Running | Prometheus and Alertmanager | Logic bugs readiness cannot see | Burn-rate page |
@@ -538,7 +497,7 @@ services:
   orders:
     image: orders:1.0.1
     environment:
-      ORDERS_PAGE_MAX_SIZE: ${ORDERS_PAGE_MAX_SIZE:-100}
+      ORDERS_MAXPAGESIZE: ${ORDERS_MAXPAGESIZE:-100}
     ports:
       - "8080:8080"
   prometheus:
@@ -566,7 +525,7 @@ docker inspect "$(docker compose ps -q orders)" --format '{{.Config.User}}'
 4. Ship the bad configuration and send traffic:
 
 ```bash
-ORDERS_PAGE_MAX_SIZE=0 docker compose up -d orders
+ORDERS_MAXPAGESIZE=0 docker compose up -d orders
 curl -s localhost:8080/actuator/health/readiness
 curl -s -o /dev/null -w '%{http_code}\n' 'localhost:8080/orders?size=10'
 while true; do curl -s -o /dev/null 'localhost:8080/orders?size=10'; curl -s -o /dev/null localhost:8080/orders/1; sleep 0.2; done
@@ -592,9 +551,9 @@ The two lines come from two runs of the command, about two minutes apart. There 
 We could not run this tier here: it needs a GitHub account and a Kubernetes cluster. Every file and command was checked against the current GitHub Actions, Argo CD, Prometheus Operator and Kubernetes documentation. Expected outputs below are the documented shapes.
 
 1. Create the local kind cluster from [how Kubernetes works](/learn/kubernetes/kubernetes-architecture), install Argo CD 3.6.4 as in [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd), and install the kube-prometheus-stack Helm chart with release name `kube-prometheus-stack` in namespace `monitoring`.
-2. Create two repositories, `orders` (code, `Dockerfile`, both workflows) and `orders-config` (the `apps/orders` tree and `argocd/orders-production.yaml`), replacing `acme` with your lowercase user name. Add a fine-grained token with contents and pull-request write access to `orders-config` only, as the `CONFIG_REPO_TOKEN` secret of `orders`. Make the package public after the first push, or give the cluster a pull secret.
-3. `kubectl apply -f argocd/orders-production.yaml`. Push a branch with the change, open the PR, merge it after `ci` passes, then `git tag v1.0.1` and `git push origin v1.0.1`.
-4. When `deploy` finishes, merge the promotion PR in `orders-config` and watch: `kubectl -n orders-prod rollout status deployment/orders` ends with `deployment "orders" successfully rolled out`, and `kubectl -n argocd get application orders-production` shows `Synced` and `Healthy`.
+2. Create two repositories, `orders` (code, `Dockerfile`, `ci.yml` and `deploy.yml`) and `orders-config` (the `apps/orders` tree and `argocd/orders-production.yaml`), replacing `acme` with your lowercase user name. Add a fine-grained token with contents and pull-request write access to `orders-config` only, as the `CONFIG_REPO_TOKEN` secret of `orders`. Make the package public after the first push, or give the cluster a pull secret.
+3. `kubectl apply -f argocd/orders-production.yaml`. Push a branch with the change, open the PR, and merge it after `Build and test` passes.
+4. When the `CI` run on `main` finishes, its `production` job has opened a promotion PR in `orders-config`. Merge it and watch: `kubectl -n orders-prod rollout status deployment/orders` ends with `deployment "orders" successfully rolled out`, and `kubectl -n argocd get application orders-production` shows `Synced` and `Healthy`.
 5. Merge a second promotion PR adding `page-size.yaml`, send list traffic through `kubectl -n orders-prod port-forward service/orders 8080:80`, and watch the alert in the Prometheus UI. Revert the commit and watch the rollout restore the previous pods.
 
 ## Common mistakes
@@ -613,8 +572,8 @@ We could not run this tier here: it needs a GitHub account and a Kubernetes clus
 
 ## Checklist
 
-- [ ] Every image is built once per release, tagged with version and commit, and deployed by digest.
-- [ ] The pushed digest is scanned before promotion, and a HIGH or CRITICAL finding stops it.
+- [ ] Every image is built once, from the jar CI tested, tagged with the commit, and deployed by digest.
+- [ ] The pushed digest is scanned, attested and signed before promotion, and a fixable critical finding stops it.
 - [ ] Promotion to production is a reviewed pull request in the configuration repository.
 - [ ] CI has no cluster credentials; its token can write only to the configuration repository.
 - [ ] Deployments use `maxUnavailable: 0`, startup, liveness and readiness probes on Actuator's health groups, and a numeric non-root user.

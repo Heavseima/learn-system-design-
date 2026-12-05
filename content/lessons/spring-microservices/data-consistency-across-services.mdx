@@ -1,8 +1,8 @@
 export const reviewed = "2026-12";
 
-Orders and inventory now have separate databases. Placing an order must eventually reserve stock, and the first version saved the order and then called inventory. Last week a deploy killed an orders pod between the two steps: three orders were committed and their stock was never reserved, and nothing in the logs said so. You are asked to make "order saved" and "inventory told" agree, whatever crashes.
+Orders and inventory now have separate databases. Placing an order must eventually reserve stock. The [service-to-service](/learn/spring-microservices/service-communication) version reserved over HTTP before saving the order, so a failed save stranded stock; a later change moved the call after the save. Last week a deploy killed an orders pod between the two steps: three orders were committed and their stock was never reserved, and nothing in the logs said so. You are asked to make "order saved" and "inventory told" agree, whatever crashes.
 
-By the end you will have the transactional outbox running against real Postgres: the order and its event written in one transaction, a relay that publishes with `FOR UPDATE SKIP LOCKED`, and an idempotent consumer in inventory. You will kill the relay between sending and recording the send, restart it, and read from the tables that the stock was taken once. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3), Spring Modulith 2.2.0, PostgreSQL 19.0 and Java 25.
+By the end you will have the transactional outbox running against real Postgres: the order and its event written in one transaction, a relay that publishes with `FOR UPDATE SKIP LOCKED`, and an idempotent consumer in inventory. You will kill the relay between sending and recording the send, restart it, and read from the tables that the stock was taken once. The hands-on starts two fresh projects that use `JdbcClient` against Postgres, so every SQL statement of the pattern is in view; with the JPA order service from [the persistence track](/learn/spring-data/jpa-and-repositories), the outbox insert goes in the same `@Transactional` service method as `save`. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Jackson 3), Spring Modulith 2.2.0, PostgreSQL 19.0 and Java 25.
 
 This lesson is the Spring implementation. The theory (why two-phase commit is not the answer, saga isolation anomalies) is in [the outbox pattern and sagas](/learn/distributed/outbox-and-sagas) and [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
 
@@ -21,7 +21,7 @@ Separate databases take away three things a monolith gave you for free:
 
 ## The dual write, in Spring code
 
-Here is the version that lost three orders. `@Transactional` makes the inserts atomic, but the HTTP call is not part of the database transaction, whatever annotation sits on the method:
+Here is the dual write in Spring code. `@Transactional` makes the inserts atomic, but the HTTP call is not part of the database transaction, whatever annotation sits on the method:
 
 ```java
 @Transactional
@@ -30,7 +30,7 @@ public long place(String customerId, List<OrderPlaced.Line> lines) {
             .param(customerId)
             .query(Long.class).single();
     inventory.post().uri("/events")
-            .body(new OrderPlaced(id, lines))
+            .body(new OrderPlaced(id, customerId, lines, Instant.now()))
             .retrieve()
             .toBodilessEntity();
     return id;
@@ -71,14 +71,15 @@ create index if not exists outbox_unpublished
     on outbox (created_at) where published_at is null;
 ```
 
-The partial index holds only unpublished rows, so the relay's query stays fast however many published rows accumulate. The event, in `OrderPlaced.java`:
+The partial index holds only unpublished rows, so the relay's query stays fast however many published rows accumulate. The event, in `OrderPlaced.java`, is the same record, field for field, that [the Kafka lesson](/learn/spring-microservices/event-driven-with-kafka) publishes:
 
 ```java
 package com.example.orders;
 
+import java.time.Instant;
 import java.util.List;
 
-public record OrderPlaced(long orderId, List<Line> lines) {
+public record OrderPlaced(long orderId, String customerId, List<Line> lines, Instant placedAt) {
 
     public record Line(String sku, int quantity) {}
 }
@@ -89,6 +90,9 @@ The write, in `OrderPlacement.java`. Both inserts run on the same connection ins
 ```java
 package com.example.orders;
 
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 
@@ -111,10 +115,11 @@ public class OrderPlacement {
 
     @Transactional
     public long place(String customerId, List<OrderPlaced.Line> lines) {
-        long id = db.sql("insert into orders (customer_id, status) values (?, 'PENDING') returning id")
-                .param(customerId)
+        Instant placedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        long id = db.sql("insert into orders (customer_id, status, created_at) values (?, 'PENDING', ?) returning id")
+                .params(customerId, Timestamp.from(placedAt))
                 .query(Long.class).single();
-        String payload = json.writeValueAsString(new OrderPlaced(id, lines));
+        String payload = json.writeValueAsString(new OrderPlaced(id, customerId, lines, placedAt));
         db.sql("insert into outbox (id, aggregate_id, type, payload) values (?, ?, ?, ?::jsonb)")
                 .params(UUID.randomUUID(), id, "OrderPlaced", payload)
                 .update();

@@ -203,7 +203,7 @@ The gateway's routes above use fixed URLs. With several instances of each servic
 
 **Client-side discovery** puts that in a registry. Each instance registers itself with, say, Eureka (Spring Cloud Netflix, 5.1.0 in this train), and callers ask the registry for live instances and load-balance among them with Spring Cloud LoadBalancer, using `lb://orders` as the route URI. It works anywhere, at the price of running and securing a registry and putting a client library in every service.
 
-**Platform DNS** does the same job without a library. On Kubernetes, a Service named `inventory` gets a stable DNS name and virtual IP, and kube-proxy spreads connections across ready pods; readiness probes take unhealthy pods out. The route URI becomes `http://inventory:8081`, and nothing registers anywhere. [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services) covers how.
+**Platform DNS** does the same job without a library. On Kubernetes, a Service named `inventory` gets a stable DNS name and virtual IP, and kube-proxy spreads connections across ready pods; readiness probes take unhealthy pods out. The route URI becomes `http://inventory` (the Service listens on port 80 and forwards to the pod's named port `http`), and nothing registers anywhere. [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services) covers how.
 
 On Kubernetes you usually do not need Eureka: the platform already maintains the registry, and a second one can disagree with it. A registry earns its place on VMs or bare metal without a platform, or when you need client-side policies that DNS cannot express (zone-aware routing, per-instance metadata), and then Spring Cloud Kubernetes discovery can read the Kubernetes API instead of running Eureka.
 

@@ -1,16 +1,11 @@
-import { AppShell, Page } from "@/components/shell/AppShell";
-import { ButtonLink } from "@/components/ui";
+import { AppShell } from "@/components/shell/AppShell";
+import { NotFoundPage } from "@/components/shell/NotFoundPage";
 
+/** Unmatched URLs: no layout below the root has drawn a frame yet, so this one brings its own. */
 export default function NotFound() {
   return (
     <AppShell>
-      <Page title="No sheet at this address" lead="The page you asked for is not in the set. It may have been renamed.">
-        <div>
-          <ButtonLink href="/learn" variant="primary">
-            Open the curriculum
-          </ButtonLink>
-        </div>
-      </Page>
+      <NotFoundPage />
     </AppShell>
   );
 }
