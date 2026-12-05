@@ -88,10 +88,10 @@ One server cannot hold every connection, so connections spread across a fleet. T
     { id: "log", label: "Event log", kind: "database", col: 4, row: 4, note: "kept 24 h" },
   ]}
   edges={[
-    { from: "alice", to: "lb", label: "SSE", via: "v" },
-    { from: "bob", to: "lb", label: "SSE", via: "v" },
-    { from: "lb", to: "c1", label: "stream", via: "v" },
-    { from: "lb", to: "c2", label: "stream", via: "v" },
+    { from: "alice", to: "lb", label: "SSE" },
+    { from: "bob", to: "lb", label: "SSE" },
+    { from: "lb", to: "c1", label: "stream" },
+    { from: "lb", to: "c2", label: "stream" },
     { from: "c1", to: "bus", label: "subscribe" },
     { from: "c2", to: "bus", label: "subscribe" },
     { from: "orders", to: "bus", label: "publish" },

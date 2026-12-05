@@ -85,13 +85,13 @@ Denials and sensitive reads have no business write, so the service writes the ou
   nodes={[
     { id: "svc", label: "Product services", kind: "service", col: 1, row: 1, note: "outbox in same txn" },
     { id: "stream", label: "Audit stream", kind: "queue", col: 2, row: 1, note: "keyed by tenant" },
-    { id: "chain", label: "Chain writer", kind: "worker", col: 3, row: 1, note: "seq + hash" },
-    { id: "archive", label: "WORM archive", kind: "storage", col: 4, row: 1, note: "object lock" },
+    { id: "chain", label: "Chain writer", kind: "worker", col: 3, row: 1 },
+    { id: "archive", label: "Object Lock archive", kind: "storage", col: 5, row: 2 },
     { id: "admin", label: "Customer admin", kind: "client", col: 1, row: 2 },
     { id: "api", label: "Audit API", kind: "service", col: 2, row: 2 },
-    { id: "store", label: "Query store", kind: "database", col: 3, row: 2, note: "90 days hot" },
+    { id: "store", label: "Query store", kind: "database", col: 3, row: 2 },
     { id: "signer", label: "Checkpoint signer", kind: "worker", col: 4, row: 2, note: "key in KMS" },
-    { id: "export", label: "Export worker", kind: "worker", col: 2, row: 3 },
+    { id: "export", label: "Export worker", kind: "worker", col: 3, row: 3 },
   ]}
   edges={[
     { from: "svc", to: "stream", label: "relay", style: "async" },
@@ -102,14 +102,15 @@ Denials and sensitive reads have no business write, so the service writes the ou
     { from: "signer", to: "archive", label: "signed" },
     { from: "admin", to: "api", label: "search", both: true },
     { from: "api", to: "store", label: "read", both: true },
-    { from: "api", to: "export", label: "job" },
-    { from: "export", to: "store", label: "read range" },
+    { from: "api", to: "export", label: "job", via: "v" },
+    { from: "export", to: "store", label: "range" },
+    { from: "export", to: "archive", label: "older segments" },
   ]}
   steps={[
     { title: "Write path", text: "The outbox row commits with the business change. The chain writer, the only consumer of that tenant's partition, assigns the next sequence number and hash and appends to the query store.", path: ["svc", "stream", "chain", "store"] },
     { title: "Anchoring", text: "Every ten minutes the signer reads each tenant's chain head, signs the set with a key held in KMS, and writes it to write-once storage beside the archived segments.", path: ["chain", "store", "signer", "archive"] },
     { title: "Customer search", text: "The API takes the tenant from the admin's token, never from the request, and queries a store whose sort key starts with the tenant id.", path: ["admin", "api", "store"] },
-    { title: "Export", text: "A job writes the requested range, the signed checkpoints that cover it, and a verification tool's inputs to a download link.", path: ["admin", "api", "export", "store"] },
+    { title: "Export", text: "A job reads the requested range from the query store, or from archived segments when it is older than 90 days, adds the signed checkpoints that cover it and a verification tool's inputs, and writes it to a download link.", path: ["admin", "api", "export", "archive"] },
   ]}
   caption="The writer appends, the signer anchors, and nobody who can write to the store can also rewrite the anchors."
 />
@@ -128,7 +129,7 @@ The writer is the single consumer per tenant partition, so assigning `seq` and `
 
 ### Retention, legal hold and erasure
 
-Expiry deletes whole daily partitions and objects past the tenant's retention, never rows. A legal hold sets an object-lock legal hold on that tenant's prefix and marks the tenant in the expiry job, which skips it.
+Expiry deletes whole daily partitions and objects past the tenant's retention, never rows. A legal hold marks the tenant in the expiry job, which skips it, and places an S3 Object Lock legal hold on every archived object under that tenant's prefix and on new ones while it lasts. S3 applies legal holds per object version, not per prefix, so this is a batch job; a hold also keeps an object protected after its retention date passes.
 
 Erasure conflicts with an immutable chain, so personal fields are kept out of the chain's reach: events carry stable pseudonymous ids, and names, emails and IP addresses are encrypted with a per-person key before hashing. Erasure destroys the key: the chain still verifies, and the fields read as removed. Whether a held or regulated record must keep its personal data is a decision for counsel, not the system; the system makes either answer possible. See [privacy and the data lifecycle](/learn/security/privacy-and-data-lifecycle).
 

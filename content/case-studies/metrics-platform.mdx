@@ -109,12 +109,12 @@ Series are sharded by a hash of their labels so that write load spreads evenly a
     { id: "agents", label: "Cluster agents", kind: "worker", col: 2, row: 2, note: "scrape every 15 s" },
     { id: "distrib", label: "Distributors", kind: "gateway", col: 3, row: 2, note: "tenant limits" },
     { id: "alerts", label: "Alert router", kind: "service", col: 5, row: 2 },
-    { id: "ingesters", label: "Ingesters", kind: "database", col: 4, row: 3, note: "WAL, head, RF 3" },
+    { id: "ingesters", label: "Ingesters", kind: "database", col: 4, row: 3 },
     { id: "ruler", label: "Rule evaluators", kind: "worker", col: 5, row: 3 },
     { id: "dash", label: "Dashboards", kind: "client", col: 1, row: 4 },
     { id: "frontend", label: "Query frontend", kind: "gateway", col: 2, row: 4, note: "split, cache, limit" },
     { id: "queriers", label: "Queriers", kind: "service", col: 3, row: 4 },
-    { id: "store", label: "Object storage", kind: "storage", col: 4, row: 4, note: "2 h blocks" },
+    { id: "store", label: "Object storage", kind: "storage", col: 4, row: 4 },
     { id: "compactor", label: "Compactor", kind: "worker", col: 4, row: 5, note: "merge, downsample" },
   ]}
   edges={[

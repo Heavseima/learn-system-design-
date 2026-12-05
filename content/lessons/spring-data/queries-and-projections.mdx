@@ -202,13 +202,13 @@ create index if not exists orders_customer_status_created
     { id: "svc", label: "OrderService", kind: "service", col: 1, row: 2 },
     { id: "pg", label: "Postgres executor", kind: "database", col: 2, row: 2 },
     { id: "idx", label: "Index (cust, status, time)", kind: "storage", col: 3, row: 1, note: "25,000 match" },
-    { id: "heap", label: "orders table", kind: "database", col: 3, row: 3, note: "1,000,000 rows" },
+    { id: "heap", label: "orders table", kind: "database", col: 3, row: 2, note: "1,000,000 rows" },
     { id: "sort", label: "Sort and discard", kind: "worker", col: 2, row: 3, note: "20,021 rows" },
   ]}
   edges={[
     { from: "svc", to: "pg", label: "SQL", both: true },
     { from: "pg", to: "idx", label: "descend, scan", via: "v", both: true },
-    { from: "pg", to: "heap", label: "fetch rows", via: "v", both: true },
+    { from: "pg", to: "heap", label: "fetch", both: true },
     { from: "pg", to: "sort", label: "sort", both: true },
   ]}
   steps={[

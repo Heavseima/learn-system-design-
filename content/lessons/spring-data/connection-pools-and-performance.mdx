@@ -18,7 +18,7 @@ HikariCP, Spring Boot's default pool, opens connections up front and lends them 
     { id: "threads", label: "Request threads", kind: "worker", col: 1, row: 2, note: "200 Tomcat threads" },
     { id: "pool", label: "HikariCP pool", kind: "gateway", col: 2, row: 2, note: "max 10 connections" },
     { id: "db", label: "Postgres", kind: "database", col: 3, row: 2, note: "max_connections 100" },
-    { id: "fraud", label: "Fraud service", kind: "external", col: 1, row: 3, note: "3 s today" },
+    { id: "fraud", label: "Fraud service", kind: "external", col: 1, row: 4, note: "3 s today" },
   ]}
   edges={[
     { from: "threads", to: "pool", label: "borrow", both: true },

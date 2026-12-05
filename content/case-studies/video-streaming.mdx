@@ -90,41 +90,61 @@ renditions/{video_id}/{encode_id}/720p/seg_00042.m4s six-second fMP4 segment
 ## Architecture
 
 <ArchDiagram
-  title="Upload, transcode and delivery"
+  title="Upload and transcode"
   nodes={[
     { id: "creator", label: "Creator app", kind: "client", col: 1, row: 1 },
     { id: "api", label: "Video API", kind: "service", col: 3, row: 1 },
-    { id: "catalog", label: "Catalogue DB", kind: "database", col: 4, row: 1 },
-    { id: "storage", label: "Object storage", kind: "storage", col: 1, row: 3, note: "originals, segments" },
-    { id: "queue", label: "Transcode queue", kind: "queue", col: 2, row: 3 },
-    { id: "workers", label: "Transcode workers", kind: "worker", col: 2, row: 4, note: "spot, leased jobs" },
-    { id: "cdn", label: "CDN edge", kind: "balancer", col: 2, row: 5, note: "98% hit target" },
-    { id: "viewer", label: "Player", kind: "client", col: 3, row: 5 },
-    { id: "events", label: "Playback events", kind: "queue", col: 4, row: 5 },
-    { id: "counter", label: "View aggregator", kind: "worker", col: 5, row: 5 },
+    { id: "catalog", label: "Catalogue DB", kind: "database", col: 5, row: 1 },
+    { id: "storage", label: "Object storage", kind: "storage", col: 1, row: 3 },
+    { id: "queue", label: "Transcode queue", kind: "queue", col: 3, row: 3 },
+    { id: "workers", label: "Transcode workers", kind: "worker", col: 3, row: 4, note: "spot, leased jobs" },
   ]}
   edges={[
     { from: "creator", to: "api", label: "create, sign parts", both: true },
     { from: "api", to: "catalog", label: "rows", both: true },
     { from: "creator", to: "storage", label: "PUT parts" },
     { from: "storage", to: "queue", label: "created", style: "async" },
-    { from: "queue", to: "workers", label: "job" },
+    { from: "queue", to: "workers", label: "job", both: true },
     { from: "workers", to: "storage", label: "segments" },
     { from: "workers", to: "catalog", label: "rendition ready" },
-    { from: "storage", to: "cdn", label: "origin fetch", via: "v" },
-    { from: "viewer", to: "cdn", label: "GET seg" },
+  ]}
+  steps={[
+    { title: "Upload and transcode", text: "The API signs part URLs and the creator uploads straight to object storage. Completion enqueues jobs; workers write segments back to storage and mark each rendition ready in the catalogue.", path: ["creator", "api", "creator", "storage", "queue", "workers", "storage", "workers", "catalog"] },
+    { title: "Worker dies", text: "A spot instance is reclaimed mid-job. Its lease expires, the queue redelivers the job, and a second worker writes the same deterministic keys, so the retry overwrites rather than duplicates.", path: ["queue", "workers", "queue", "workers", "storage"] },
+  ]}
+  caption="The bytes never pass through the API: uploads go straight to storage, and workers read and write storage directly."
+/>
+
+The second drawing is the read side. It shares the API, the catalogue and object storage with the first, and adds the CDN tier and the view pipeline.
+
+<ArchDiagram
+  title="Playback and delivery"
+  nodes={[
+    { id: "api", label: "Video API", kind: "service", col: 2, row: 1 },
+    { id: "catalog", label: "Catalogue DB", kind: "database", col: 3, row: 1 },
+    { id: "cdn", label: "CDN edge", kind: "balancer", col: 1, row: 3 },
+    { id: "viewer", label: "Player", kind: "client", col: 2, row: 3 },
+    { id: "events", label: "Playback events", kind: "queue", col: 3, row: 3 },
+    { id: "counter", label: "View aggregator", kind: "worker", col: 4, row: 3 },
+    { id: "shield", label: "Origin shield", kind: "cache", col: 1, row: 4 },
+    { id: "storage", label: "Object storage", kind: "storage", col: 1, row: 5 },
+  ]}
+  edges={[
     { from: "viewer", to: "api", label: "playback auth", both: true },
+    { from: "api", to: "catalog", label: "rows", both: true },
+    { from: "viewer", to: "cdn", label: "GET seg", both: true },
+    { from: "cdn", to: "shield", label: "miss", both: true },
+    { from: "shield", to: "storage", label: "origin fetch", both: true },
     { from: "viewer", to: "events", label: "beacons", style: "async" },
     { from: "events", to: "counter", label: "batch", style: "async" },
     { from: "counter", to: "catalog", label: "counts", via: "v", style: "async" },
   ]}
   steps={[
-    { title: "Upload and transcode", text: "The API signs part URLs and the creator uploads straight to object storage. Completion enqueues jobs; workers write segments back to storage and mark each rendition ready in the catalogue.", path: ["creator", "api", "creator", "storage", "queue", "workers", "catalog"] },
     { title: "Play, cache hit", text: "The player gets the manifest URL and signed cookies from the API, then fetches playlists and segments from the nearest edge. The API is touched once per playback, not once per segment.", path: ["viewer", "api", "viewer", "cdn"] },
-    { title: "Cache miss", text: "A segment nobody near this edge has watched recently is fetched from object storage once, then served from the edge. Misses are what you pay origin egress for.", path: ["viewer", "cdn", "storage"] },
-    { title: "Worker dies", text: "A spot instance is reclaimed mid-job. Its lease expires, the queue redelivers the job, and a second worker writes the same deterministic keys, so the retry overwrites rather than duplicates.", path: ["queue", "workers", "queue", "workers", "storage"] },
+    { title: "Cache miss", text: "A segment nobody near this edge has watched recently goes to the origin shield, which fetches it from object storage once for all edges. Misses at the shield are what you pay origin egress for.", path: ["viewer", "cdn", "shield", "storage"] },
+    { title: "Count a view", text: "Heartbeats go to a stream, not the database. The aggregator dedupes sessions and writes per-minute totals the catalogue reads.", path: ["viewer", "events", "counter", "catalog"] },
   ]}
-  caption="The bytes never pass through the API: uploads go straight to storage and playback goes straight to the CDN."
+  caption="The edge answers about 98% of segment requests at the target hit ratio; the shield turns the remaining misses into one origin fetch per segment."
 />
 
 The Video API handles small requests only: it creates rows, signs URLs and authorises playback. Uploads bypass it, as in the [object storage lesson](/learn/data/object-storage), which is what lets three or four API instances front a service moving petabytes. Object storage emits an event when the original is complete; the transcode service turns it into jobs on a queue. Players talk to the API once per playback and to the CDN for everything else. Playback heartbeats go to a stream and are counted asynchronously.
@@ -135,7 +155,7 @@ The Video API handles small requests only: it creates rows, signs URLs and autho
 
 A 4 GB upload over a 20 Mbps home uplink takes about 27 minutes (4 x 8,000 Mb / 20 Mb/s = 1,600 s). Over that time a laptop sleeps or a phone changes network, so the upload must survive interruption.
 
-Object storage multipart upload provides the mechanism. As of late 2026, Amazon S3's documented limits are 10,000 parts per upload and part sizes from 5 MiB to 5 GiB (the last part may be smaller). The part size therefore sets the maximum file size: 10,000 parts of 16 MiB is about 156 GiB, comfortably above the 50 GB requirement, while a 16 MiB part is small enough that a dropped connection loses at most a few seconds of work. The client uploads three or four parts in parallel, each to its own presigned URL, sends a checksum per part, and on reconnect calls `GET /uploads/{id}` to learn which parts the store already has (the API calls the store's list-parts operation) and uploads only the rest.
+Object storage multipart upload provides the mechanism. As of late 2026, Amazon S3's documented limits are 10,000 parts per upload, a 48.8 TiB maximum object, and part sizes from 5 MiB to 5 GiB (the last part may be smaller). The part size therefore sets the maximum file size: 10,000 parts of 16 MiB is about 156 GiB, comfortably above the 50 GB requirement, while a 16 MiB part (134 Mb, 20 to 27 seconds when three or four parts share a 20 Mbps uplink) is small enough that a dropped connection loses under half a minute of work. The client uploads three or four parts in parallel, each to its own presigned URL, sends a checksum per part, and on reconnect calls `GET /uploads/{id}` to learn which parts the store already has (the API calls the store's list-parts operation) and uploads only the rest.
 
 | Option | How it resumes | Cost |
 | --- | --- | --- |
@@ -227,7 +247,7 @@ Most videos are watched mostly in their first weeks. Lifecycle rules move each o
 
 **At 10 times the viewers**, egress approaches $20 million a month at the assumed price. In order: negotiate committed pricing and add a second CDN; adopt per-title ladders so simple content uses fewer bits; add a newer codec rung for devices that decode it, since newer codecs reach the same quality at lower bitrates in exchange for slower encoding and only partial device support. Transcoding cost rises with the extra codec, which the estimate shows is affordable.
 
-**At 10 times the uploads**, the transcode fleet grows linearly and becomes worth optimising: hardware encoders for the bulk rungs, and skipping rungs above the source resolution. Storage growth reaches half a petabyte a day, so tiering rules and deletion of unwatched top rungs move from option to necessity.
+**At 10 times the uploads**, the transcode fleet grows linearly and becomes worth optimising: hardware encoders for the bulk rungs, and skipping rungs above the source resolution. Storage growth reaches about 1.3 petabytes a day (10 x 133 TB), so tiering rules and deletion of unwatched top rungs move from option to necessity.
 
 **At 100 times**, the catalogue still fits a sharded relational store by `video_id`; the view pipeline needs more partitions; delivery needs caches placed closer to viewers than a public CDN's regional edges, which is a business negotiation as much as an engineering one. See [cost as a design constraint](/learn/reliability/cost-engineering) for how to frame those choices.
 

@@ -52,7 +52,7 @@ spec:
               containerPort: 8080
           readinessProbe:
             httpGet:
-              path: /orders
+              path: /actuator/health/readiness
               port: http
             periodSeconds: 5
           resources:
@@ -72,7 +72,7 @@ Field by field:
 - `spec.template` is a Pod spec. Its `metadata.labels` must match the selector; the API server rejects a Deployment whose template would not be selected by its own selector.
 - `image` with an explicit version, and `imagePullPolicy: IfNotPresent`, so the kubelet uses the image you loaded instead of trying a registry.
 - `ports` names port 8080 `http`. The name is documentation and lets probes and Services refer to the port without repeating the number.
-- `readinessProbe` asks the kubelet to `GET /orders` every 5 seconds; until it gets a 2xx or 3xx, the Pod is not ready and receives no Service traffic. A real service points this at Spring Boot Actuator's readiness endpoint, as [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) shows.
+- `readinessProbe` asks the kubelet to `GET /actuator/health/readiness`, the Actuator endpoint you added to the image, every 5 seconds; until it gets a 2xx or 3xx, the Pod is not ready and receives no Service traffic. [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) adds liveness and startup probes and tunes the timings.
 - `resources.requests` is what the scheduler reserves on a node: a quarter of a CPU and 512 MiB. The memory `limit` makes the kernel kill the container if it exceeds 512 MiB. No CPU limit, so the JVM can burst during startup.
 
 **Scaling** is a change to `replicas`. `kubectl scale deployment orders --replicas=5` writes the new number; the ReplicaSet controller creates two Pods and the scheduler places them. Scaling down deletes Pods, and the controller prefers to delete Pods that are not yet ready or that share a node with others.

@@ -92,16 +92,16 @@ Once data is split, any operation that spans shards gets slower, weaker or both.
 <ArchDiagram
   title="Routing, scatter and a shard split"
   nodes={[
-    { id: "app", label: "App", kind: "client", col: 1, row: 2 },
-    { id: "router", label: "Query router", kind: "gateway", col: 2, row: 2, note: "caches shard map" },
+    { id: "app", label: "App", kind: "client", col: 1, row: 3 },
+    { id: "router", label: "Query router", kind: "gateway", col: 2, row: 3, note: "caches shard map" },
     { id: "sa", label: "Shard A: 00 to 7F", kind: "database", col: 4, row: 1 },
     { id: "sb", label: "Shard B: 80 to FF", kind: "database", col: 4, row: 3 },
     { id: "sc", label: "Shard C: C0 to FF (new)", kind: "database", col: 4, row: 5 },
   ]}
   edges={[
     { from: "app", to: "router", label: "query", both: true },
-    { from: "router", to: "sa", label: "key in 00-7F" },
-    { from: "router", to: "sb", label: "key in 80-FF", via: "v" },
+    { from: "router", to: "sa", label: "key in 00-7F", via: "v" },
+    { from: "router", to: "sb", label: "key in 80-FF" },
     { from: "sb", to: "sc", label: "copy, catch up", style: "async" },
     { from: "router", to: "sc", label: "after switch", via: "v" },
   ]}

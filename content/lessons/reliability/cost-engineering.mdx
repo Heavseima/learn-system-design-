@@ -51,10 +51,10 @@ The large line items are predictable. The surprises come from the ones that scal
   title="Where a request's cost accrues"
   nodes={[
     { id: "users", label: "Users", kind: "client", col: 1, row: 2 },
-    { id: "cdn", label: "CDN", kind: "balancer", col: 2, row: 2, note: "egress per GB" },
+    { id: "cdn", label: "CDN: egress per GB", kind: "balancer", col: 2, row: 2 },
     { id: "objects", label: "Object storage", kind: "storage", col: 2, row: 3, note: "per GB-month" },
-    { id: "api", label: "Document API", kind: "service", col: 3, row: 2, note: "instance-hours" },
-    { id: "model", label: "Model API", kind: "model", col: 3, row: 1, note: "per token" },
+    { id: "api", label: "API: instance-hours", kind: "service", col: 3, row: 2 },
+    { id: "model", label: "Model API: per token", kind: "model", col: 3, row: 1 },
     { id: "logs", label: "Logs and traces", kind: "storage", col: 3, row: 3, note: "per GB ingested" },
     { id: "db", label: "Postgres primary", kind: "database", col: 4, row: 2, note: "provisioned size" },
     { id: "standby", label: "Standby, zone B", kind: "database", col: 5, row: 2, note: "cross-zone per GB" },

@@ -28,12 +28,12 @@ Inside the config file layer there is a second ordering. A file outside the jar 
   title="Resolving orders.max-page-size at startup"
   nodes={[
     { id: "record", label: "OrderProperties", kind: "client", col: 1, row: 1 },
-    { id: "binder", label: "Binder", kind: "service", col: 2, row: 1, note: "@DefaultValue last" },
+    { id: "binder", label: "Binder", kind: "service", col: 2, row: 1 },
     { id: "env", label: "Environment", kind: "gateway", col: 3, row: 1 },
     { id: "args", label: "Command-line args", kind: "storage", col: 4, row: 1 },
     { id: "vars", label: "OS environment", kind: "storage", col: 5, row: 1 },
-    { id: "profile", label: "application-dev.properties", kind: "storage", col: 5, row: 2 },
-    { id: "app", label: "application.properties", kind: "storage", col: 5, row: 3 },
+    { id: "profile", label: "dev profile file", kind: "storage", col: 5, row: 2 },
+    { id: "app", label: "Base file", kind: "storage", col: 5, row: 3, note: "application.properties" },
     { id: "validator", label: "Bean Validation", kind: "service", col: 2, row: 2, note: "@Validated" },
     { id: "fail", label: "Startup fails", kind: "external", col: 3, row: 2 },
   ]}
@@ -45,7 +45,7 @@ Inside the config file layer there is a second ordering. A file outside the jar 
     { from: "vars", to: "profile", label: "miss", both: true },
     { from: "profile", to: "app", label: "miss", both: true },
     { from: "binder", to: "validator", label: "check" },
-    { from: "validator", to: "record", label: "valid", via: "v" },
+    { from: "validator", to: "record", label: "valid" },
     { from: "validator", to: "fail", label: "invalid" },
   ]}
   steps={[
@@ -232,7 +232,7 @@ Never log a secret to prove it loaded. Log that it is present, or its length. Th
 
 ## Hands-on
 
-Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers). You need JDK 25 and `curl`.
+Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers), the next lesson in this track; if you are reading in order, do its hands-on first (about 20 minutes). Keep these changes: the lessons after it build on them. You need JDK 25 and `curl`.
 
 1. Add the validation starter to `pom.xml`, create `OrderProperties.java`, `OrderConfig.java` and `DevDataLoader.java`, make the two edits to `OrderController.java`, and write `application.properties` and `application-dev.properties` from the sections above.
 
@@ -376,7 +376,7 @@ The `Origin` line names the source that won, which is the first thing to read wh
       why: "A configtree import is config data, in the same layer as application.properties, so an environment variable with the same name wins. Rotating only the file leaves the old key live, which is why one channel per secret is the rule.",
     },
     {
-      q: "Integration tests pass in staging, but in production orders are lost on restart. The code has @Profile(\"prod\") on JpaOrderRepository and @Profile(\"!prod\") on InMemoryOrderRepository. What is the real problem?",
+      q: "Integration tests pass in staging, but the first production deploy fails on a mapping error in the repository. The code has @Profile(\"prod\") on JpaOrderRepository and @Profile(\"!prod\") on InMemoryOrderRepository. What is the real problem?",
       options: ["Profiles are evaluated in the wrong order", "The tests never ran the production wiring, so a profile-driven behaviour difference was never exercised", "@Profile cannot be negated", "The prod profile file is missing"],
       answer: 1,
       why: "Negated profiles are legal; that is the trap. Staging ran a different repository from production. Keep one implementation per environment-independent role and vary only values.",
