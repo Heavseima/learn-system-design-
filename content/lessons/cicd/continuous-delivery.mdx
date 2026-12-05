@@ -127,7 +127,7 @@ The workflow extends `ci.yml` from [GitHub Actions in practice](/learn/cicd/gith
       digest: ${{ needs.image.outputs.digest }}
 ```
 
-All three call one reusable workflow, so the deploy mechanism is identical by construction. `needs` chains them: staging starts only if test succeeded, and production only if staging did. On a pull request `image` is skipped, so the deploys are skipped with it; the `if` keeps release-tag pushes from deploying a second time.
+All three call one reusable workflow, so the deploy mechanism is identical by construction. `needs` chains them: staging starts only if test succeeded, and production only if staging did. On a pull request or a release-tag push `image` is skipped, so the deploys are skipped with it; the `if` states the rule outright, so only `main` deploys even if someone later widens `image`'s condition.
 
 One change higher up in `ci.yml`: move the workflow-level `concurrency` block into the `build` job. A run waiting hours for the production approval is still in progress, so with a workflow-level group every later merge to `main` would wait behind it, and all but the newest would be cancelled.
 

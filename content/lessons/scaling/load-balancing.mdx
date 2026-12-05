@@ -230,6 +230,6 @@ Test the empty-pool case on purpose: in staging, make the database unreachable a
 
 - [Load balancers](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers), Envoy documentation. Round robin, least request with power of two choices, ring hash and Maglev, with the trade-offs of each.
 - [The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/postscripts/tpds2001.pdf) (Michael Mitzenmacher, IEEE TPDS 2001). The result behind sampling two backends instead of one.
-- [Implementing health checks](https://aws.amazon.com/builders-library/implementing-health-checks/), Amazon Builders' Library. Shallow against deep checks, and why fail-open exists.
+- [Implementing health checks](https://builder.aws.com/content/3Ev53O39izHCtWLzp4XU6t8PC1O/implementing-health-checks), Amazon Builders' Library. Shallow against deep checks, and why fail-open exists.
 - [Maglev: A Fast and Reliable Software Network Load Balancer](https://www.usenix.org/conference/nsdi16/technical-sessions/presentation/eisenbud) (Eisenbud et al., NSDI 2016). How Google balances at layer 4 with consistent hashing and connection tracking.
 - [Liveness, readiness and startup probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/), Kubernetes documentation. What each probe does when it fails.

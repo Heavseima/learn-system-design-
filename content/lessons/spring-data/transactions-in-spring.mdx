@@ -46,7 +46,7 @@ Put `@Transactional` on service methods: one service call is one unit of work, a
 - **Hibernate loads entities read-only** (Spring calls `setDefaultReadOnly(true)` on the session), so it keeps no snapshot for dirty checking, which saves memory on large reads.
 - **The connection is marked read-only**, and the Postgres driver turns that into a read-only transaction. A write fails in the database: an insert attempted inside a read-only method gives `ERROR: cannot execute nextval() in a read-only transaction`.
 
-Routing read-only transactions to a replica is something you build on top of this flag; Spring does not do it for you.
+Routing read-only transactions to a replica is something you build on top of this flag; Spring does not do it for you. Spring Framework does ship the piece to build it with, `LazyConnectionDataSourceProxy` and its read-only `DataSource`, which [connection pools and performance](/learn/spring-data/connection-pools-and-performance) wires up.
 
 ## Propagation: joining or suspending
 

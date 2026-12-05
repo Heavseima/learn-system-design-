@@ -86,7 +86,7 @@ Each attempt gets only the time remaining before the deadline, and the loop give
 
 ### Cap retries with a budget, not just a count
 
-A per-call limit of three attempts still triples load when everything is failing, which is exactly when the dependency can least afford it. A **retry budget** caps retries as a share of traffic. The SRE book's chapter on handling overload describes a per-client budget: retry only while retries are under 10% of requests, which it says holds the worst case to about 1.1 times normal load instead of nearly 3 times. Envoy implements the same idea per cluster; as of late 2026 its `retry_budget` defaults to allowing retries up to 20% of active requests, with a floor of 3 concurrent retries.
+A per-call limit of three attempts still triples load when everything is failing, which is exactly when the dependency can least afford it. A **retry budget** caps retries as a share of traffic. The SRE book's chapter on handling overload describes a per-client budget: retry only while retries are under 10% of requests, which it says cuts the growth in load from just below 3 times to about 1.1 times when most requests are failing. Envoy implements the same idea per cluster; its API reference (checked December 2026) gives `retry_budget` defaults of 20% of active plus pending requests for concurrent retries, never fewer than 3.
 
 ## How retries become a storm
 

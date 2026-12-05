@@ -240,7 +240,7 @@ spec:
         url: https://rekor.sigstore.dev
 ```
 
-The subject is the certificate identity GitHub Actions gets from Sigstore: the workflow file and the ref it ran on. The same workflow on a feature branch has a different subject and fails the policy, and so does a release-tag build (`@refs/tags/v1.0.0`); that is deliberate here, because production is promoted by the digest built on `main`. [Image security and registries](/learn/containers/image-security-and-registries) covers registry-side controls such as immutable tags and retention.
+The subject is the certificate identity GitHub Actions gets from Sigstore: the workflow file and the ref it ran on. The same workflow on a feature branch has a different subject and fails the policy, and so would an image built on a tag push (`@refs/tags/v1.0.0`). The track's release job never builds one: it points `1.0.0` at the digest `main` built and signed, so the release tag and production name one image with one signature. [Image security and registries](/learn/containers/image-security-and-registries) covers registry-side controls such as immutable tags and retention.
 
 ## Hands-on
 

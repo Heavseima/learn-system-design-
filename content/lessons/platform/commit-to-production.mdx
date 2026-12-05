@@ -33,13 +33,14 @@ It goes up as a short-lived branch and a pull request, as in [Git workflows for 
 
 ## CI builds once and promotes the digest
 
-`.github/workflows/ci.yml` is the file the CI/CD track built, except for its deploy jobs (next section): four blocks from [GitHub Actions in practice](/learn/cicd/github-actions), the `image` job's additions from [securing the pipeline](/learn/cicd/pipeline-security), and the `concurrency` block moved into the `build` job as [continuous delivery](/learn/cicd/continuous-delivery) explains. What each job does for this change:
+`.github/workflows/ci.yml` is the file the CI/CD track built, except for its deploy jobs (next section): five blocks from [GitHub Actions in practice](/learn/cicd/github-actions), the `image` job's additions from [securing the pipeline](/learn/cicd/pipeline-security), and the `concurrency` block moved into the `build` job as [continuous delivery](/learn/cicd/continuous-delivery) explains. What each job does for this change:
 
 | Job | Runs on | What it produces |
 | --- | --- | --- |
 | `build` | Every pull request and push | `./mvnw -B verify`, test reports, and the tested jar as an artifact |
-| `image` | Pushes only, after `build` | `ghcr.io/acme/orders` from the tested jar, tagged `sha-` plus the short commit and `main`; its digest as a job output |
+| `image` | Pushes to `main` only, after `build` | `ghcr.io/acme/orders` from the tested jar, tagged `sha-` plus the short commit and `main`; its digest as a job output |
 | `image`, continued | Same job | Trivy SBOM and a failure on any fixable critical finding, provenance and SBOM attestations, a keyless cosign signature on the digest |
+| `release` | Release tags such as `v1.0.1` | No build: `1.0.1` pointed at the digest `main` built |
 
 The `Dockerfile` is the track's too: it copies the jar `build` tested instead of compiling again, so the bytes that passed the tests are the bytes in the image. In the repository root:
 
@@ -73,7 +74,7 @@ The continuous delivery lesson ends `ci.yml` with three deploy jobs that run `ku
       CONFIG_REPO_TOKEN: ${{ secrets.CONFIG_REPO_TOKEN }}
 ```
 
-Only `main` promotes. A release tag such as `v1.0.1` also runs `image`, but the `if` keeps that second build out of production, which gets the digest built on `main`: the one signed with the `ci.yml@refs/heads/main` identity that the pipeline security lesson's admission policy requires. In `.github/workflows/deploy.yml`:
+Only `main` promotes: production gets the digest built on `main`, signed with the `ci.yml@refs/heads/main` identity that the pipeline security lesson's admission policy requires. A release tag builds nothing and names that same digest. In `.github/workflows/deploy.yml`:
 
 ```yaml
 name: deploy
