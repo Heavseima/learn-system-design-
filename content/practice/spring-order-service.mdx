@@ -61,7 +61,7 @@ Written against Spring Boot 4.2.0 (Spring Framework 7.1, Hibernate ORM 7.4, Flyw
   nodes={[
     { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
     { id: "controller", label: "OrderController", kind: "service", col: 2, row: 2, note: "HTTP only" },
-    { id: "advice", label: "ApiExceptionHandler", kind: "gateway", col: 2, row: 3, note: "ProblemDetail" },
+    { id: "advice", label: "Exception advice", kind: "gateway", col: 2, row: 3, note: "ProblemDetail" },
     { id: "service", label: "OrderService", kind: "service", col: 3, row: 2, note: "@Transactional" },
     { id: "entity", label: "Order entity", kind: "worker", col: 3, row: 1, note: "cancel rule" },
     { id: "db", label: "Postgres", kind: "database", col: 4, row: 2, note: "Flyway V1" },
@@ -78,7 +78,7 @@ Written against Spring Boot 4.2.0 (Spring Framework 7.1, Hibernate ORM 7.4, Flyw
   steps={[
     { title: "Create", text: "Bean Validation passes, the service saves a new Order in one transaction, and the controller answers 201 with a Location built from the generated id.", path: ["client", "controller", "service", "db", "service", "controller", "client"] },
     { title: "Cancel twice", text: "The second cancel loads a CANCELLED order; the entity refuses, the exception unwinds and rolls back the transaction, and the advice turns it into a 409 problem.", path: ["client", "controller", "service", "entity", "service", "controller", "advice", "controller", "client"] },
-    { title: "Database down", text: "Actuator's database indicator fails its query, so /actuator/health answers 503 DOWN and a load balancer stops sending traffic.", path: ["actuator", "db"] },
+    { title: "Database down", text: "Actuator's database indicator fails its query, so /actuator/health answers 503 DOWN. The readiness group leaves the database out by default, so the probes stay UP and no pod is pulled at once.", path: ["actuator", "db"] },
   ]}
   caption="The controller translates HTTP, the entity owns the rule, the advice owns the error format, and Flyway owns the schema."
 />

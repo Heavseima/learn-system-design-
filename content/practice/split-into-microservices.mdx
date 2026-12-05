@@ -63,14 +63,14 @@ Written against Spring Boot 4.2.0 (Spring Framework 7.1, Flyway 12.11, Testconta
     { id: "ordersdb", label: "orders DB", kind: "database", col: 2, row: 3, note: "orders + outbox" },
     { id: "relay", label: "Outbox relay", kind: "worker", col: 3, row: 3, note: "every 500 ms" },
     { id: "inventory", label: "inventory", kind: "service", col: 4, row: 2 },
-    { id: "invdb", label: "inventory DB", kind: "database", col: 4, row: 3, note: "stock, reservations" },
+    { id: "invdb", label: "inventory DB", kind: "database", col: 5, row: 2, note: "stock, reservations" },
   ]}
   edges={[
     { from: "client", to: "orders", label: "POST", both: true },
     { from: "orders", to: "inventory", label: "PUT reservation", both: true },
     { from: "orders", to: "ordersdb", label: "one tx", both: true },
     { from: "relay", to: "ordersdb", label: "poll", both: true },
-    { from: "relay", to: "inventory", label: "OrderPlaced", via: "v", style: "async" },
+    { from: "relay", to: "inventory", label: "OrderPlaced", style: "async" },
     { from: "inventory", to: "invdb", label: "SQL", both: true },
   ]}
   steps={[

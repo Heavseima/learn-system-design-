@@ -1,6 +1,6 @@
 export const reviewed = "2026-12";
 
-Checked in December 2026 against Docker Engine 29.9 and Docker Compose 5.7, by running each Docker command or its `--help` on a real install, and against the kubectl 1.37 reference on kubernetes.io for every `kubectl` command. Each row says what the command does and the one sharp edge that catches people. Names follow the order service used across the DevOps path: an image `orders:1.0.0`, a container or Deployment `orders`, namespace `orders`. Where a row says "destroys", that data does not come back.
+Checked in December 2026 against Docker Engine 29.9 and Docker Compose 5.7, by running each Docker command or its `--help` on a real install, and against the kubectl 1.37 reference on kubernetes.io for every `kubectl` command. Each row says what the command does and the one sharp edge that catches people. Names follow the order service used across the DevOps path: an image `orders:1.0.0`, a container or Deployment `orders` labelled `app: orders`, namespace `orders`, and the track's kind cluster (context `kind-kind`). Where a row says "destroys", that data does not come back.
 
 ## Building and inspecting images
 
@@ -94,8 +94,8 @@ Taught in [writing Dockerfiles](/learn/containers/writing-dockerfiles) and [imag
 | `ARG`, `ENV` | Secrets in either, visible in `docker history` and `inspect` | Runtime env from the orchestrator, or secret mounts at build time |
 | `WORKDIR` | `RUN cd /app` instead, which lasts one instruction | `WORKDIR /app` |
 | `EXPOSE` | Believing it publishes a port | It documents; `-p` or a Service publishes |
-| `USER` | Missing, so the process runs as root | A numeric non-root UID |
-| `ENTRYPOINT`, `CMD` | Shell form, so `sh` is PID 1 and `SIGTERM` never reaches the app | Exec form: `ENTRYPOINT ["java", "-jar", "/app/app.jar"]` |
+| `USER` | Missing, so the process runs as root | A numeric non-root user: `USER 10001:10001` |
+| `ENTRYPOINT`, `CMD` | Shell form: on Debian and Ubuntu bases `sh` stays PID 1 and `SIGTERM` never reaches the app | Exec form: `ENTRYPOINT ["java", "-jar", "/app/app.jar"]` |
 | `HEALTHCHECK` | Expecting Kubernetes to use it | Kubernetes ignores it; define probes |
 
 ## kubectl: view, describe, logs, exec, debug
@@ -106,14 +106,14 @@ Taught in [Kubernetes architecture](/learn/kubernetes/kubernetes-architecture) a
 | --- | --- | --- |
 | `kubectl get pods -o wide` | Pods with node and IP | Shows the current namespace only; `-A` for all |
 | `kubectl get pods -w` | Watches changes | Prints rows as they change, not a refreshed table |
-| `kubectl describe pod orders-7d9f...` | Spec, status, conditions and recent events | Events expire (one hour by default on the API server) |
+| `kubectl describe pod orders-7d9f...` | Spec, status, conditions and recent events | Events expire: the API server's `--event-ttl` defaults to one hour |
 | `kubectl events --for pod/orders-7d9f... --types=Warning` | Events for one object | Same expiry |
 | `kubectl logs deploy/orders` | Logs of one pod of the Deployment | Picks one pod; `--all-pods` or `-l app=orders` for more |
 | `kubectl logs -l app=orders --prefix --tail 50` | Logs from all matching pods, labelled | With a selector the default tail is 10 lines and at most 5 streams with `-f` |
 | `kubectl logs orders-7d9f... --previous` | Logs of the container instance that crashed | The only way to see why a `CrashLoopBackOff` died |
-| `kubectl exec -it orders-7d9f... -c app -- sh` | Shell in a running container | Needs a shell in the image |
-| `kubectl debug -it orders-7d9f... --image=busybox:1.37 --target=app` | Adds an ephemeral container sharing the app's process namespace | Ephemeral containers cannot be removed; the pod keeps them until it is deleted |
-| `kubectl debug orders-7d9f... -it --copy-to=orders-debug --container=app -- sh` | Copies the pod with a changed command | The copy is not behind the Service; delete it after |
+| `kubectl exec -it orders-7d9f... -c orders -- sh` | Shell in a running container | Needs a shell in the image |
+| `kubectl debug -it orders-7d9f... --image=busybox:1.37 --target=orders` | Adds an ephemeral container sharing the app's process namespace | Ephemeral containers cannot be removed; the pod keeps them until it is deleted |
+| `kubectl debug orders-7d9f... -it --copy-to=orders-debug --container=orders -- sh` | Copies the pod with a changed command | The copy is not behind the Service; delete it after |
 | `kubectl port-forward svc/orders 8080:80` | Forwards a local port to one pod behind the Service | Picks one pod and ends when that pod terminates; no load balancing |
 
 ## kubectl: apply, diff, rollouts, scaling
@@ -137,7 +137,7 @@ Taught in [pods, deployments and services](/learn/kubernetes/pods-deployments-se
 | Command | What it does | Sharp edge |
 | --- | --- | --- |
 | `kubectl config get-contexts` | Lists contexts; `*` marks the current | Check it before anything destructive |
-| `kubectl config use-context kind-dev` | Switches cluster and user | Changes every terminal using that kubeconfig |
+| `kubectl config use-context kind-kind` | Switches cluster and user | Changes every terminal using that kubeconfig |
 | `kubectl config set-context --current --namespace=orders` | Sets the default namespace for this context | Saved in kubeconfig, so it persists |
 | `kubectl get deploy orders -o yaml` | Full object, including status and defaults | Not suitable to re-apply as is (status, managed fields) |
 | `kubectl get pods -o name` | Prints `pod/name` only | Handy for loops |

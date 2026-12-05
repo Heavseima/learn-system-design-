@@ -32,14 +32,14 @@ Spring Security is a set of servlet filters that run before `DispatcherServlet`.
   title="Spring Security on the servlet request path"
   nodes={[
     { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
-    { id: "proxy", label: "DelegatingFilterProxy", kind: "gateway", col: 2, row: 2, note: "a Tomcat filter" },
-    { id: "chain", label: "FilterChainProxy", kind: "gateway", col: 3, row: 2, note: "first match wins" },
-    { id: "context", label: "SecurityContextHolder", kind: "cache", col: 2, row: 1, note: "ThreadLocal" },
-    { id: "authn", label: "BasicAuthentication Filter", kind: "service", col: 3, row: 1 },
+    { id: "proxy", label: "Delegating FilterProxy", kind: "gateway", col: 2, row: 2, note: "a Tomcat filter" },
+    { id: "chain", label: "FilterChain Proxy", kind: "gateway", col: 3, row: 2, note: "first match wins" },
+    { id: "context", label: "Security Context Holder", kind: "cache", col: 2, row: 1, note: "ThreadLocal" },
+    { id: "authn", label: "BasicAuth Filter", kind: "service", col: 3, row: 1 },
     { id: "manager", label: "ProviderManager", kind: "service", col: 4, row: 1 },
-    { id: "provider", label: "DaoAuthentication Provider", kind: "service", col: 5, row: 1, note: "users + encoder" },
-    { id: "etf", label: "ExceptionTranslation Filter", kind: "service", col: 4, row: 2, note: "401 or 403" },
-    { id: "authz", label: "AuthorizationFilter", kind: "service", col: 5, row: 2, note: "URL rules" },
+    { id: "provider", label: "DaoAuth Provider", kind: "service", col: 5, row: 1, note: "users + encoder" },
+    { id: "etf", label: "Exception Translation Filter", kind: "service", col: 4, row: 2, note: "401 or 403" },
+    { id: "authz", label: "Authorization Filter", kind: "service", col: 5, row: 2, note: "URL rules" },
     { id: "app", label: "OrderController", kind: "service", col: 5, row: 3 },
   ]}
   edges={[

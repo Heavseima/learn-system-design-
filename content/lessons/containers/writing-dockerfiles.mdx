@@ -1,10 +1,10 @@
 export const reviewed = "2026-12";
 
-The order service needs an image for the pipeline. The first Dockerfile anyone writes works: copy the project in, run Maven, start the jar. On this lesson's test machine it also produced a 777 MB image that runs as root, took 2 minutes 37 seconds to rebuild after a one-line change because it downloaded every Maven dependency again, and took 10 seconds to stop on every deploy.
+The order service needs an image for the pipeline. The first Dockerfile anyone writes works: copy the project in, run Maven, start the jar. On this lesson's test machine it also produced a 786 MB image that runs as root, took 65 seconds to rebuild after a one-line change because it downloaded every Maven dependency again, and took 10 seconds to stop on every deploy.
 
-By the end you will have replaced it with a multi-stage Dockerfile that builds the same service into a smaller image, runs as a non-root user, stops in under half a second, and rebuilds a source change in about a third of the time by reusing cached layers. You will measure each of those claims yourself. Written against Docker Engine 29.9 with BuildKit 0.35 and Dockerfile syntax 1.29, Eclipse Temurin 25.0.5 images, Spring Boot 4.2 and Java 25.
+By the end you will have replaced it with a multi-stage Dockerfile that builds the same service into a smaller image, runs as a non-root user, stops in under half a second, and rebuilds a source change in about a third of the time by reusing cached layers. You will measure each of those claims yourself. Written against Docker Engine 29.9.3 (with its built-in BuildKit 0.34) and Dockerfile syntax 1.29, Eclipse Temurin 25.0.5 images on Ubuntu 26.04, Spring Boot 4.2 and Java 25; sizes and times are from one machine on 6 December 2026.
 
-The application is the order service from [Building REST controllers](/learn/spring-core/rest-controllers): its source and Maven wrapper are all you need.
+The application is the order service from [Building REST controllers](/learn/spring-core/rest-controllers), with `spring-boot-starter-actuator` added to `pom.xml` so it serves `/actuator/health/liveness` and `/actuator/health/readiness`: its source and Maven wrapper are all you need.
 
 ## The build is a stack of cached layers
 
@@ -38,7 +38,7 @@ The build stage, at the top of `Dockerfile`:
 ```dockerfile
 # syntax=docker/dockerfile:1
 
-FROM eclipse-temurin:25-jdk-noble@sha256:e1a6ad3d4280bd8c0e501c240b51c85534caf2322a2ae9156fc64ed263f3892f AS build
+FROM eclipse-temurin:25-jdk@sha256:eb239215d8ac266fa3bee3a79b24274dcfb53ce7e762d24d2147685435b1aaec AS build
 WORKDIR /src
 COPY mvnw pom.xml ./
 COPY .mvn/ .mvn/
@@ -49,14 +49,14 @@ RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
  && java -Djarmode=tools -jar application.jar extract --layers --destination /extracted
 ```
 
-The first line pins the Dockerfile syntax to the latest 1.x frontend, which BuildKit fetches at build time. The base image is pinned by tag and by digest: the tag says what you meant, the digest says exactly which bytes. `dependency:go-offline` resolves the dependency tree from `pom.xml` alone, so its layer stays cached until the POM changes. `--mount=type=cache` keeps Maven's repository in a cache owned by the builder rather than in a layer: it survives between builds, is never part of the image, and makes even a POM change download only what is new.
+The first line pins the Dockerfile syntax to the latest 1.x frontend, which BuildKit fetches at build time. The base image is pinned by tag and by digest: the tag says what you meant, the digest says exactly which bytes. These digests are where `25-jdk` and `25-jre` pointed on 6 December 2026; take today's from `docker buildx imagetools inspect eclipse-temurin:25-jre`. `dependency:go-offline` resolves the dependency tree from `pom.xml` alone, so its layer stays cached until the POM changes. `--mount=type=cache` keeps Maven's repository in a cache owned by the builder rather than in a layer: it survives between builds, is never part of the image, and makes even a POM change download only what is new.
 
 The last `RUN` uses Spring Boot's `jarmode=tools` to split the fat jar into four directories ordered by how often they change: `dependencies`, `spring-boot-loader`, `snapshot-dependencies` and `application`. [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers) covers the layer index, buildpacks and AOT caches in depth.
 
 The runtime stage, continuing `Dockerfile`:
 
 ```dockerfile
-FROM eclipse-temurin:25-jre-noble@sha256:22979b66470fe2b26bfe2716793388ddcc131cc6965772f1d0383c8154138fdd
+FROM eclipse-temurin:25-jre@sha256:9d77fb5aea608a432ba5d27f56955e785b8f7f2f646672f702d1c662d4de556c
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl \
  && rm -rf /var/lib/apt/lists/* \
@@ -70,20 +70,20 @@ COPY --from=build --chown=root:orders --chmod=u=rwX,g=rX,o= /extracted/applicati
 USER 10001:10001
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=2s --start-period=30s --retries=3 \
-  CMD curl -fsS -o /dev/null http://localhost:8080/orders?size=1 || exit 1
+  CMD curl -fsS -o /dev/null http://localhost:8080/actuator/health/readiness || exit 1
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "application.jar"]
 ```
 
 What each line buys:
 
-- **A JRE, not a JDK.** The runtime needs no compiler. The JRE base is 442 MB on disk against 561 MB for the JDK.
+- **A JRE, not a JDK.** The runtime needs no compiler. The JRE base is 480 MB on disk against 593 MB for the JDK.
 - **A dedicated user with a fixed UID.** `USER 10001:10001` is numeric so Kubernetes' `runAsNonRoot` can verify it without reading `/etc/passwd`.
 - **`COPY --chown` and `--chmod`.** Files are owned by root and readable by the `orders` group only, so the service can read its jars and cannot overwrite them; the image check in the hands-on shows `Permission denied`. Setting ownership in the `COPY` matters: a later `RUN chown -R` would copy every file into a second layer and ship both. Symbolic `--chmod` needs Dockerfile syntax 1.14 or later.
-- **Four `COPY` instructions.** Each is a layer, ordered by how often it changes. A code change replaces a 28.7 kB layer and leaves the 20 MB dependency layer alone, so a registry push and every node's pull move kilobytes.
+- **Four `COPY` instructions.** Each is a layer, ordered by how often it changes. A code change replaces a 28.7 kB layer and leaves the 22.2 MB dependency layer alone, so a registry push and every node's pull move kilobytes.
 - **Exec-form `ENTRYPOINT`.** The JSON array runs `java` directly as PID 1, so `docker stop`'s `SIGTERM` reaches the JVM and Spring Boot's graceful shutdown runs. [How containers work](/learn/containers/how-containers-work) explains why a shell in between loses the signal.
 - **`-XX:MaxRAMPercentage=75`.** The heap follows the container's memory limit and leaves a quarter for non-heap memory.
 
-`HEALTHCHECK` makes Docker run the command every 10 s and mark the container `healthy` or `unhealthy`; the `start-period` gives Spring time to start before failures count. Exit 0 is healthy, 1 unhealthy, and 2 is reserved, hence `|| exit 1`. The JRE image has no HTTP client, so the runtime stage installs `curl`, which cost 5 MB here. Docker and Compose act on it; Kubernetes ignores it and uses its own probes, covered in [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
+`HEALTHCHECK` makes Docker run the command every 10 s and mark the container `healthy` or `unhealthy`; the `start-period` gives Spring time to start before failures count. Exit 0 is healthy, 1 unhealthy, and 2 is reserved, hence `|| exit 1`. It probes readiness, so the container turns `healthy` only once Spring says it can take traffic. The JRE image has no HTTP client, so the runtime stage installs `curl`, an 11.5 MB layer here. Docker and Compose act on it; Kubernetes ignores it and uses its own probes, covered in [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
 
 ## What rebuilds, and why
 
@@ -95,7 +95,7 @@ What each line buys:
     { id: "deps", label: "go-offline", kind: "worker", col: 3, row: 1, note: "cache mount ~/.m2" },
     { id: "src", label: "COPY src/", kind: "service", col: 2, row: 3 },
     { id: "pkg", label: "package and extract", kind: "worker", col: 3, row: 3 },
-    { id: "ldeps", label: "dependencies layer", kind: "storage", col: 4, row: 3, note: "20 MB" },
+    { id: "ldeps", label: "dependencies layer", kind: "storage", col: 4, row: 3, note: "22.2 MB" },
     { id: "lapp", label: "application layer", kind: "storage", col: 4, row: 4, note: "28.7 kB" },
     { id: "image", label: "Runtime image", kind: "service", col: 5, row: 3, note: "JRE, USER 10001" },
   ]}
@@ -111,9 +111,9 @@ What each line buys:
     { from: "lapp", to: "image", label: "layer" },
   ]}
   steps={[
-    { title: "First build", text: "Every step runs. go-offline fills the cache mount with the dependency tree, package compiles and extracts, and the runtime stage gets four COPY layers. 1 min 31 s here, against 1 min 59 s for the naive file.", path: ["ctx", "pom", "deps", "pkg", "ldeps", "image"] },
-    { title: "Source change", text: "COPY src/ misses, so package reruns with a warm Maven cache. In the runtime stage only the last COPY produces a new layer; the dependency layers are reused byte for byte. 32 s, against 2 min 37 s for the naive file.", path: ["ctx", "src", "pkg", "lapp", "image"] },
-    { title: "Dependency change", text: "The new pom.xml misses the cache, so go-offline and everything after it reruns. The cache mount already holds most jars, so only the new ones download: go-offline took 15.8 s and the whole build 62 s.", path: ["ctx", "pom", "deps", "pkg", "ldeps", "image"] },
+    { title: "First build", text: "Every step runs. go-offline fills the cache mount with the dependency tree, package compiles and extracts, and the runtime stage gets four COPY layers. It costs about what the naive file's first build does (1 min 58 s here); the gain is in every build after it.", path: ["ctx", "pom", "deps", "pkg", "ldeps", "image"] },
+    { title: "Source change", text: "COPY src/ misses, so package reruns with a warm Maven cache. In the runtime stage only the last COPY produces a new layer; the dependency layers are reused byte for byte. 24 s, against 65 s for the naive file.", path: ["ctx", "src", "pkg", "lapp", "image"] },
+    { title: "Dependency change", text: "The new pom.xml misses the cache, so go-offline and everything after it reruns. The cache mount already holds most jars, so only the new ones download: go-offline took 5.5 s and the whole build 14 s here.", path: ["ctx", "pom", "deps", "pkg", "ldeps", "image"] },
   ]}
   caption="Order layers by how often they change. A source edit should never reach the dependency layer."
 />
@@ -143,7 +143,7 @@ RUN --mount=type=cache,target=/root/.m2 \
 ```
 
 ```bash
-docker build --secret id=maven-settings,src=$HOME/.m2/settings.xml -t orders:1 .
+docker build --secret id=maven-settings,src=$HOME/.m2/settings.xml -t orders:1.0.0 .
 ```
 
 The secret appears at `/run/secrets/<id>` in that one step. In a test build that passed a token both ways, `docker history` showed the `ARG` value in plain text, `docker image save` of the image contained the build argument's value once and the secret's zero times, and BuildKit warned `SecretsUsedInArgOrEnv: Do not use ARG or ENV instructions for sensitive data`.
@@ -159,16 +159,16 @@ An `ARG` declared before the first `FROM` can be used in `FROM` lines, and nowhe
 
 ## Choosing a base image
 
-All four runtime images below were built from the same build stage, with the same layered jar and a non-root user, and all four start the order service. Disk usage is the unpacked size `docker images` reports; content size is the compressed bytes a node pulls.
+All four runtime images below were built from the same build stage and layered jar, with `USER 10001:10001` and no `curl`, and all four start the order service. Disk usage is the unpacked size `docker images` reports; content size is the compressed bytes a node pulls.
 
 | Runtime base | Disk | Content | Shell and package manager | Trade-off |
 | --- | --- | --- | --- | --- |
-| `eclipse-temurin:25-jdk-noble` | 599 MB | 162 MB | Yes | Ships a compiler you never use in production |
-| `eclipse-temurin:25-jre-noble` | 480 MB | 126 MB | Yes | Ubuntu with glibc; easy to debug; more packages to patch |
-| `eclipse-temurin:25-jre-alpine` | 355 MB | 97.6 MB | Yes (`apk`) | musl libc instead of glibc; native libraries built for glibc may fail or behave differently |
-| `gcr.io/distroless/java25-debian13` | 347 MB | 92.9 MB | No | Smallest attack surface; no shell for `docker exec`, so no in-image health check either |
+| `eclipse-temurin:25-jdk` | 633 MB | 172 MB | Yes | Ships a compiler you never use in production |
+| `eclipse-temurin:25-jre` | 520 MB | 139 MB | Yes | Ubuntu 26.04 with glibc; easy to debug; more packages to patch |
+| `eclipse-temurin:25-jre-alpine` | 359 MB | 99.4 MB | Yes (`apk`) | musl libc instead of glibc; native libraries built for glibc may fail or behave differently |
+| `gcr.io/distroless/java25-debian13` | 351 MB | 94.7 MB | No | Smallest attack surface; no shell for `docker exec`, so no in-image health check either |
 
-For comparison, the naive image was 777 MB and 235 MB. Alpine's saving comes from musl, which Temurin's Alpine builds are compiled against, so the JVM itself is fine; the risk is a dependency with a bundled glibc native library, such as some compression, crypto or database drivers. Distroless leaves out the shell entirely: `docker exec ... sh` fails with `exec: "sh": executable file not found in $PATH`, which is a security feature and a debugging cost.
+For comparison, the naive image was 786 MB and 239 MB. These are one day's measurements; every tag is rebuilt as its packages are patched. Alpine's saving comes from musl, which Temurin's Alpine builds are compiled against, so the JVM itself is fine; the risk is a dependency with a bundled glibc native library, such as some compression, crypto or database drivers. Distroless leaves out the shell entirely: `docker exec ... sh` fails with `exec: "sh": executable file not found in $PATH`, which is a security feature and a debugging cost.
 
 The same pattern for a different stack: a Go service compiled into a static binary needs no runtime at all. In `Dockerfile` of a Go module:
 
@@ -192,7 +192,7 @@ Built from a 15-line HTTP service with Go 1.27.4, the final image is 15 MB on di
 
 ## Reproducible images and linting
 
-`latest` is a tag like any other: whatever was pushed last. `FROM eclipse-temurin:latest` gives a different JDK whenever the maintainers move it, so the same commit builds a different image next month. Pin a version tag that means something (`25-jre-noble`) and a digest, and let a dependency bot such as Renovate or Dependabot open a pull request when the digest moves, so updates are deliberate and reviewed. For your own images, tag with something traceable, such as the commit SHA; [image security and registries](/learn/containers/image-security-and-registries) covers tagging, scanning and signing.
+`latest` is a tag like any other: whatever was pushed last. `FROM eclipse-temurin:latest` gives a different JDK whenever the maintainers move it, so the same commit builds a different image next month. Pin a version tag that means something (`25-jre`, or `25.0.5.1_2-jre-resolute` for one exact build) and a digest, and let a dependency bot such as Renovate or Dependabot open a pull request when the digest moves, so updates are deliberate and reviewed. For your own images, tag with something traceable, such as the commit SHA; [image security and registries](/learn/containers/image-security-and-registries) covers tagging, scanning and signing.
 
 Pinning covers the inputs you name. `apt-get install curl` still installs whatever version the archive has that day; Spring Boot's Maven plugin already writes jar entries with a fixed timestamp (they show as `Feb 1 1980`), which is why a comment-only change produced an identical application layer.
 
@@ -214,35 +214,35 @@ sed -i 's/Math.clamp(size, 1, 100)/Math.clamp(size, 1, 50)/' src/main/java/com/e
 time docker build -f Dockerfile.naive -t orders:naive .
 ```
 
-The second build shows `COPY . .` and the `RUN` executing again, with Maven downloading the same dependencies: 1 min 59 s, then 2 min 37 s here.
+The second build shows `COPY . .` and the `RUN` executing again, with Maven downloading the same dependencies: 1 min 58 s, then 65 s here. `naive` is a throwaway tag for the comparison; real builds get semantic versions from step 2 on.
 
 2. Create `.dockerignore` and `Dockerfile` (both stages, in order) from the sections above, and build:
 
 ```bash
-time docker build -t orders:1 .
+time docker build -t orders:1.0.0 .
 ```
 
 3. Make another source change and rebuild with plain progress output, so every step reports `CACHED` or its run time:
 
 ```bash
 sed -i 's/Math.clamp(size, 1, 50)/Math.clamp(size, 1, 100)/' src/main/java/com/example/orders/OrderController.java
-time docker build --progress=plain -t orders:2 . 2>&1 | grep -E 'CACHED|DONE [0-9]+\.[0-9]s|real'
+time docker build --progress=plain -t orders:1.0.1 . 2>&1 | grep -E 'CACHED|DONE [0-9]+\.[0-9]s|real'
 ```
 
-Every step up to `go-offline` says `CACHED`; `package` runs (26.3 s here); in the runtime stage only the last `COPY` runs. Total: 32 s.
+Every step up to `go-offline` says `CACHED`; `package` runs (14.1 s here); in the runtime stage only the last `COPY` runs. Total: 24 s.
 
 4. Prove that only the application layer changed:
 
 ```bash
-diff <(docker image inspect orders:1 --format '{{json .RootFS.Layers}}' | tr ',' '\n') <(docker image inspect orders:2 --format '{{json .RootFS.Layers}}' | tr ',' '\n')
-docker history --format '{{.Size}}\t{{.CreatedBy}}' orders:2 | head -9
+diff <(docker image inspect orders:1.0.0 --format '{{json .RootFS.Layers}}' | tr ',' '\n') <(docker image inspect orders:1.0.1 --format '{{json .RootFS.Layers}}' | tr ',' '\n')
+docker history --format '{{.Size}}\t{{.CreatedBy}}' orders:1.0.1 | head -9
 ```
 
 ```text
-11c11
-< "sha256:08e0a1a0e3ef4cc0c4e0563ffc50ece2020973e006b552e5f2422b12f1fbc1af"]
+12c12
+< "sha256:c0477eb05ca5fcd474788add63d074ba49edf68386deb7739e8171a101478238"]
 ---
-> "sha256:b435aff6bfcbdf1fd8c54d3f26c35aeb75a3f1fb045b2f0ea0148f238e3c3ca8"]
+> "sha256:ff46300199cde4688434e2723043d478e6948fd0d28085555c314c785cad49ae"]
 0B	ENTRYPOINT ["java" "-XX:MaxRAMPercentage=75"…
 0B	HEALTHCHECK {Test:[CMD-SHELL curl -fsS -o /d…
 0B	EXPOSE 8080/tcp
@@ -250,26 +250,26 @@ docker history --format '{{.Size}}\t{{.CreatedBy}}' orders:2 | head -9
 28.7kB	COPY --chown=root:orders --chmod=u=rwX,g=rX,…
 4.1kB	COPY --chown=root:orders --chmod=u=rwX,g=rX,…
 4.1kB	COPY --chown=root:orders --chmod=u=rwX,g=rX,…
-20MB	COPY --chown=root:orders --chmod=u=rwX,g=rX,…
+22.2MB	COPY --chown=root:orders --chmod=u=rwX,g=rX,…
 8.19kB	WORKDIR /app
 ```
 
-5. Add a dependency (`spring-boot-starter-validation` inside `<dependencies>` in `pom.xml`) and rebuild with `time docker build -t orders:3 .`. `go-offline` reruns but downloads only the new artifacts, because the cache mount kept the rest (62 s in total here).
+5. Add a dependency (`spring-boot-starter-validation` inside `<dependencies>` in `pom.xml`) and rebuild with `time docker build -t orders:1.1.0 .`. `go-offline` reruns but downloads only the new artifacts, because the cache mount kept the rest (14 s in total here).
 
 6. Compare sizes, then check the user, the file permissions, health and stop behaviour:
 
 ```bash
 docker images orders
-docker run --rm --entrypoint sh orders:3 -c 'id; touch /app/x'
-docker run -d --name orders -p 8080:8080 --memory 512m orders:3
+docker run --rm --entrypoint sh orders:1.1.0 -c 'id; touch /app/x'
+docker run -d --name orders -p 8080:8080 --memory 512m orders:1.1.0
 ```
 
 ```text
 IMAGE          ID             DISK USAGE   CONTENT SIZE   EXTRA
-orders:1       ee41b976faf8        485MB          127MB
-orders:2       b7e532b1dbbf        485MB          127MB
-orders:3       09a0c0742941        488MB          128MB
-orders:naive   28956ac9210d        777MB          235MB
+orders:1.0.0   af50dde6989c        533MB          142MB
+orders:1.0.1   b279ea058598        533MB          142MB
+orders:1.1.0   b7dcc3a950b9        537MB          143MB
+orders:naive   066975b83f2c        786MB          239MB
 uid=10001(orders) gid=10001(orders) groups=10001(orders)
 touch: cannot touch '/app/x': Permission denied
 ```
@@ -285,7 +285,7 @@ time docker stop naive
 docker inspect -f '{{.State.ExitCode}}' orders naive
 ```
 
-The multi-stage image stops in 0.45 s with exit code 143 and logs `Graceful shutdown complete`. The naive one takes 10.2 s and exits 137: its shell-form `CMD` made `/bin/sh -c` PID 1, `SIGTERM` never reached Java, and Docker sent `SIGKILL` after the grace period. Clean up with `docker rm -f orders naive` and `docker image rm orders:1 orders:2 orders:3 orders:naive`.
+The multi-stage image stops in 0.2 to 0.3 s (five runs here) with exit code 143 and logs `Graceful shutdown complete`. The naive one takes just over 10 s and exits 137: its shell-form `CMD` made `/bin/sh -c` PID 1, `SIGTERM` never reached Java, and Docker sent `SIGKILL` after the grace period. Clean up with `docker rm -f orders naive` and `docker image rm orders:1.0.0 orders:1.0.1 orders:1.1.0 orders:naive`.
 
 ## Common mistakes
 
@@ -354,7 +354,7 @@ A secret deleted in a later layer is still in the image. Layers are additive: an
       why: "Build arguments used by RUN are recorded in the image history and in max-mode provenance. A secret mount exposes the value to one RUN without recording it anywhere.",
     },
     {
-      q: "A service moves from eclipse-temurin:25-jre-noble to the Alpine JRE to save space. It starts, but a request that compresses data fails with an UnsatisfiedLinkError. What is the likely cause?",
+      q: "A service moves from eclipse-temurin:25-jre to the Alpine JRE to save space. It starts, but a request that compresses data fails with an UnsatisfiedLinkError. What is the likely cause?",
       options: [
         "Alpine's JRE is a different Java version",
         "A dependency bundles a native library built against glibc, and Alpine uses musl",
@@ -367,8 +367,8 @@ A secret deleted in a later layer is still in the image. Layers are additive: an
     {
       q: "With the multi-stage Dockerfile from this lesson, a developer changes only a log message in OrderService.java. How much new data does each node pull on the next deploy?",
       options: [
-        "The whole image, about 127 MB compressed",
-        "The 20 MB dependency layer and the application layer",
+        "The whole image, about 140 MB compressed",
+        "The 22 MB dependency layer and the application layer",
         "Only the small application layer, tens of kilobytes",
         "Nothing, because the tag did not change",
       ],

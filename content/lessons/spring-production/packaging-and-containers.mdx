@@ -232,8 +232,27 @@ The request finished with a 200, `docker stop` returned in about a second, and e
 **Shutdown timeout longer than the grace period.** Symptom: during deploys, a few requests fail with connection resets, and pods show exit code 137. Fix: keep `timeout-per-shutdown-phase` comfortably below `terminationGracePeriodSeconds`.
 
 <Callout kind="production">
-Scan the image you ship, not the source tree. Trivy, Grype and Docker Scout read the OS packages and the jars inside the layers and report known CVEs: `trivy image orders:1.0.0` with Trivy installed. Most findings in a fresh image come from the base OS, which is the argument for a minimal runtime base and for rebuilding on a schedule even when your code has not changed.
+Scan the image you ship, not the source tree. Trivy, Grype and Docker Scout read the OS packages and the jars inside the layers and report known CVEs. Most findings in a fresh image come from the base OS, which is the argument for a minimal runtime base and for rebuilding on a schedule even when your code has not changed.
 </Callout>
+
+To try it without installing anything, run Trivy from its official image against the image you built. The first run downloads the vulnerability databases, about 1 GB with the Java one, and in review it hit Trivy's default 5-minute timeout, hence the flag:
+
+```bash
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$HOME/.cache/trivy:/root/.cache/trivy" aquasec/trivy:0.77.0 image --timeout 10m --scanners vuln orders:1.0.0
+```
+
+The report starts with one row per target, then a table per target listing each package, CVE, severity, installed and fixed version. A review scan of this lesson's image in December 2026 (Trivy 0.77.0; the counts change daily as advisories are published) gave this shape (abridged to four of its rows):
+
+```text
+orders:1.0.0 (ubuntu 26.04)                 ubuntu     118
+app/application.jar                         jar          0
+app/lib/jackson-databind-3.1.8.jar          jar          0
+usr/bin/pebble                              gobinary     1
+
+Total: 118 (UNKNOWN: 0, LOW: 5, MEDIUM: 113, HIGH: 0, CRITICAL: 0)
+```
+
+All 118 OS findings were in Ubuntu packages of the base image, many already with a fixed version published, and none in the application's jars: for those, a rebuild on a newer base tag is the fix, not a code change.
 
 ## Checklist
 
