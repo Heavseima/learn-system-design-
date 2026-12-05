@@ -47,7 +47,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <main id="main" className={styles.main}>
+      {/* tabIndex -1 so the skip link moves focus here, not only the scroll position. */}
+      <main id="main" className={styles.main} tabIndex={-1}>
         {children}
       </main>
       <footer className={styles.footer}>

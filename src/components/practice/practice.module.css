@@ -86,3 +86,6 @@
   .padField .padInput { min-height: 14lh; }
   .nudge { padding: var(--space-sm) var(--space-md); }
 }
+@media (pointer: coarse) {
+  .summary { min-height: 44px; }
+}

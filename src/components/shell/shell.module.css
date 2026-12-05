@@ -52,3 +52,8 @@
 @media (max-width: 40rem) {
   .pageTitle { font-size: var(--text-2xl); }
 }
+@media (pointer: coarse) {
+  .wordmark { display: inline-flex; align-items: center; min-height: 44px; }
+  .menuButton { min-height: 44px; }
+  .pageMeta a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+}

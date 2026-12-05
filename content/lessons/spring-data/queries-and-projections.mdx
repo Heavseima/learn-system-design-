@@ -1,10 +1,10 @@
 export const reviewed = "2026-12";
 
-The support team wants a screen that lists one customer's orders by status, newest first, twenty at a time, and it has to stay fast for the customers with a hundred thousand orders. The order service's `GET /orders` will not do. On Postgres it loads full entities, issues one extra query per order for its line items and two counts of the whole table on every call, and sorts by nothing at all, so the same order can appear on two pages.
+The support team wants a screen that lists one customer's orders by status, newest first, twenty at a time, and it has to stay fast for the customers with a hundred thousand orders. The order service's `GET /orders` will not do. It filters by nothing, loads full entities with their line items, counts the whole table on every call, and pages by offset, so page 1,000 makes Postgres read and discard 20,000 rows first.
 
-By the end you will have `GET /orders?customerId=c-2&status=PAID` running against a million rows in Postgres: a record projection that selects five columns, keyset pagination with an opaque cursor, the SQL Hibernate sends in your log, and an `EXPLAIN` that shows why it stays at a fraction of a millisecond on page 1,000. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), PostgreSQL 19.0 with the pgjdbc 42.7 driver, and Java 25.
+By the end you will have `GET /orders?customerId=c-2&status=PAID` running against a million rows in Postgres: a record projection that selects four columns, keyset pagination with an opaque cursor, the SQL Hibernate sends in your log, and an `EXPLAIN` that shows why it stays at a fraction of a millisecond on page 1,000. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), PostgreSQL 18 with the pgjdbc 42.7 driver, and Java 25.
 
-The lesson starts from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). The hands-on opens with the minimum JPA setup it needs (the `Order` entity, line items, the Postgres datasource); [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories) explains that setup properly.
+It continues the service as [database migrations](/learn/spring-data/database-migrations) left it: `Order` with its `LineItem` entities, the fetch-joined list from [relationships and fetching](/learn/spring-data/relationships-and-fetching), and a schema at Flyway version 3.
 
 ## Choosing the query tool: climb only as far as you need
 
@@ -20,12 +20,13 @@ Spring Data gives you five ways to ask the database a question, and each step up
 
 Derived methods are parsed once, at startup. Spring Data splits the name at `By`, resolves each property against the entity, and builds a JPQL query, so a typo fails the boot instead of the first request: `findFirstByCustomerOrderByCreatedAtDesc` stops the application with `No property 'customer' found for type 'Order'`.
 
-Open the repository with the imports for every method this lesson adds. In `OrderRepository.java`, which replaces the REST lesson's interface:
+Replace the top of `OrderRepository.java`, down to the opening brace, so it imports what every method in this lesson needs and extends `JpaSpecificationExecutor`. The methods from earlier lessons stay; add the new ones after them:
 
 ```java
 package com.example.orders;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -33,6 +34,8 @@ import org.springframework.data.domain.Limit;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Slice;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Modifying;
@@ -40,7 +43,11 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.transaction.annotation.Transactional;
 
 public interface OrderRepository extends JpaRepository<Order, Long>, JpaSpecificationExecutor<Order> {
+```
 
+The first new method is a derived one:
+
+```java
     Optional<Order> findFirstByCustomerIdOrderByCreatedAtDesc(String customerId);
 ```
 
@@ -101,11 +108,13 @@ public class OrderReports {
 
     public List<DailyRevenue> dailyRevenue(String customerId, int days) {
         return jdbc.sql("""
-                select (created_at at time zone 'UTC')::date as day,
-                       count(*) as orders, sum(total) as revenue
-                from orders
-                where customer_id = :customerId and status <> 'CANCELLED'
-                  and created_at >= now() - make_interval(days => :days)
+                select (o.created_at at time zone 'UTC')::date as day,
+                       count(distinct o.id) as orders,
+                       sum(li.quantity * li.unit_price) as revenue
+                from orders o
+                join order_line_items li on li.order_id = o.id
+                where o.customer_id = :customerId and o.status <> 'CANCELLED'
+                  and o.created_at >= now() - make_interval(days => :days)
                 group by 1
                 order by 1 desc""")
                 .param("customerId", customerId)
@@ -120,7 +129,7 @@ public class OrderReports {
 
 ## Projections: select what the screen shows
 
-A list endpoint that loads entities pays three times. Every row becomes a managed object, and Hibernate keeps a second copy of its state (the snapshot it compares at flush to find changes) until the transaction ends. Every column is read, including those the screen ignores. And every association is a query waiting to happen: the REST lesson's list endpoint logs one `select ... from line_items where order_id=?` per order on the page. [Relationships and fetching](/learn/spring-data/relationships-and-fetching) covers that N+1 pattern; for a read-only list, the cheaper fix is not to load entities at all.
+A list endpoint that loads entities pays three times. Every row becomes a managed object, and Hibernate keeps a snapshot of its state to compare at flush. Every column is read, including those the screen ignores. And every association must be fetched: [relationships and fetching](/learn/spring-data/relationships-and-fetching) brought the list down to three statements with a fetch join, but it still reads every line item of every order on the page. For a read-only list, the cheaper fix is not to load entities at all.
 
 An interface projection declares getters for the columns you want. In `OrderView.java`:
 
@@ -144,16 +153,14 @@ Add a derived method returning it to `OrderRepository.java`:
 
 Spring Data reads the getter names and narrows the select, so the log shows `select o1_0.id,o1_0.status,o1_0.created_at from orders o1_0 where o1_0.customer_id=? order by o1_0.created_at desc fetch first ? rows only`. Each result is a JDK proxy backed by a tuple.
 
-A record projection does the same with a plain immutable type you can return, cache or test without a proxy. In `OrderSummary.java`:
+A record projection does the same with a plain immutable type you can return, cache or test without a proxy. The total is a sum over line items, so the list leaves it to the detail view. In `OrderSummary.java`:
 
 ```java
 package com.example.orders;
 
-import java.math.BigDecimal;
 import java.time.Instant;
 
-public record OrderSummary(long id, String customerId, Order.Status status,
-                           BigDecimal total, Instant createdAt) {}
+public record OrderSummary(long id, String customerId, Order.Status status, Instant createdAt) {}
 ```
 
 For a derived query Spring Data reads the record's canonical constructor and generates the `select new ...` for you; in a hand-written `@Query` you write the constructor expression yourself, as the keyset section does.
@@ -177,13 +184,13 @@ For a derived query Spring Data reads the record's canonical constructor and gen
 Called with `PageRequest.of(2, 20, Sort.by(desc("createdAt"), desc("id")))`, the `Page` version logs two statements:
 
 ```text
-select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.total,o1_0.created_at from orders o1_0 where o1_0.customer_id=? order by o1_0.created_at desc,o1_0.id desc offset ? rows fetch first ? rows only
+select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.created_at from orders o1_0 where o1_0.customer_id=? order by o1_0.created_at desc,o1_0.id desc offset ? rows fetch first ? rows only
 select count(o1_0.id) from orders o1_0 where o1_0.customer_id=?
 ```
 
 The count lets `Page` report `totalElements`. For a customer with 100,000 orders it visits 100,000 index entries on every request, usually to draw a "page 1 of 5,000" nobody clicks. `Slice` runs only the first statement, asking for one row more than the page size; if that row comes back, `hasNext()` is true. Return `Slice` unless the client shows a total.
 
-Look at the sort, too. The REST lesson's list logs `select ... from orders o1_0 offset ? rows fetch first ? rows only`, with no `order by`, so Postgres returns rows in whatever order the plan produces and pages can skip or repeat rows. Sorting by `createdAt` alone fails the same way when two orders share a timestamp. Always end the sort with a unique column: `created_at desc, id desc`.
+Look at the sort, too. The existing list sorts by `id`, which is unique, so its pages are stable. Sort by `createdAt` alone and two orders sharing a timestamp come back in whatever order the plan produces, so pages can skip or repeat them. Always end the sort with a unique column: `created_at desc, id desc`.
 
 ## Keyset pagination with a compound cursor
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { BarList, LabShell, LineChart } from "@/components/lab";
+import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Figure, Notice, NumberField, Segmented, Select, Slider, Stat, Stats } from "@/components/ui";
 import {
   cost,
@@ -186,14 +186,14 @@ export default function LlmCostLab() {
         own measured speeds before you quote a figure.
       </Notice>
 
-      <div aria-live="polite">
+      <LiveRegion>
         <Stats>
           <Stat label="Cost per request" value={dollars(combined.perRequest)} note={`${dollars(combined.perRequest * 1000)} per 1,000`} />
           <Stat label="Per day" value={dollars(combined.perDay)} note={`${grouped(requestsPerDay)} requests`} />
           <Stat label="Per month" value={dollars(combined.perMonth)} note="30.44 days" />
           <Stat label="Saved by the levers" value={`${Math.round(savedShare * 100)}`} unit="%" note={`${dollars(result.together)} a day of ${dollars(baseline.perDay)}`} />
         </Stats>
-      </div>
+      </LiveRegion>
 
       <Figure title="Where the tokens go, and where the money goes" number="Fig. 1" grid caption="Top: tokens in one model call after the output cap. Bottom: dollars per request averaged over all traffic, after every lever. Same width, so a thin slice of tokens can be a thick slice of money.">
         <TokenStrip id={patternId} tokens={callTokens} money={money} />
@@ -235,14 +235,14 @@ export default function LlmCostLab() {
         <h2 id="latency-title" className={styles.sectionTitle}>
           Latency
         </h2>
-        <div aria-live="polite">
+        <LiveRegion>
           <Stats>
             <Stat label="Main, streamed: text appears" value={seconds(mainLatency.streamedFirstToken)} unit="s" />
             <Stat label="Main, unstreamed" value={seconds(mainLatency.unstreamed)} unit="s" note={`${grouped(billedOutput)} tok at ${n(main.tokensPerSecond)} tok/s`} />
             <Stat label="Smaller, streamed" value={seconds(routedLatency.streamedFirstToken)} unit="s" />
             <Stat label="Smaller, unstreamed" value={seconds(routedLatency.unstreamed)} unit="s" />
           </Stats>
-        </div>
+        </LiveRegion>
         <Figure title="Response time against output length" number="Fig. 2">
           <LineChart
             title="Seconds until the user sees the answer, a model"

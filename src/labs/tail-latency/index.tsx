@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState } from "react";
-import { LabShell, LineChart } from "@/components/lab";
+import { LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Figure, Segmented, Select, Slider, Stat, Stats, table } from "@/components/ui";
 import {
   callsFor,
@@ -189,17 +189,19 @@ export default function TailLatencyLab() {
         </>
       }
     >
-      <Stats>
-        <Stat label="Request p99" value={ms(quantile(run.all, 0.99))} unit="ms" note={`exact ${ms(exactP99)} ms; one backend ${ms(p99)} ms`} />
-        <Stat label="With a slow call" value={pct(run.slowShare)} note={`1 − 0.99^${n} = ${pct(share)}`} />
-        <Stat
-          label="Hedged p99"
-          value={run.hedged ? ms(quantile(run.hedged, 0.99)) : "Off"}
-          unit={run.hedged ? "ms" : undefined}
-          note={run.hedged && exactHedged !== null ? `exact ${ms(exactHedged)} ms, +${pct(run.extraLoad)} calls` : "turn hedging on to compare"}
-        />
-        <Stat label={`Fastest ${k} of ${n}, p99`} value={ms(quantile(run.kOfN, 0.99))} unit="ms" note={`exact ${ms(exactK)} ms`} />
-      </Stats>
+      <LiveRegion>
+        <Stats>
+          <Stat label="Request p99" value={ms(quantile(run.all, 0.99))} unit="ms" note={`exact ${ms(exactP99)} ms; one backend ${ms(p99)} ms`} />
+          <Stat label="With a slow call" value={pct(run.slowShare)} note={`1 − 0.99^${n} = ${pct(share)}`} />
+          <Stat
+            label="Hedged p99"
+            value={run.hedged ? ms(quantile(run.hedged, 0.99)) : "Off"}
+            unit={run.hedged ? "ms" : undefined}
+            note={run.hedged && exactHedged !== null ? `exact ${ms(exactHedged)} ms, +${pct(run.extraLoad)} calls` : "turn hedging on to compare"}
+          />
+          <Stat label={`Fastest ${k} of ${n}, p99`} value={ms(quantile(run.kOfN, 0.99))} unit="ms" note={`exact ${ms(exactK)} ms`} />
+        </Stats>
+      </LiveRegion>
       <Figure
         title={`One request at the ${show === "p50" ? "median" : "p99"}, fanned out to ${n} backend${n > 1 ? "s" : ""}`}
         number="Fig. 1"

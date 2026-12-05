@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState, type ReactNode } from "react";
-import { BarList, LabShell, LineChart } from "@/components/lab";
+import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Select, Slider, Stat, Stats } from "@/components/ui";
 import { ALGORITHMS, simulate, stateSize, traffic, WINDOWS, type Algorithm, type Decision, type Pattern, type RunResult } from "./model";
 import styles from "./rate-limiter.module.css";
@@ -181,12 +181,14 @@ export default function RateLimiterLab() {
         </>
       }
     >
-      <Stats>
-        <Stat label="Allowed" value={run.allowed} unit="req" note={`of ${run.decisions.length} offered`} />
-        <Stat label="Rejected" value={run.rejected} unit="req" />
-        <Stat label={`Most in any ${windowS} s`} value={run.maxInWindow.count} unit="req" note={`limit ${limit}, ${(run.maxInWindow.count / limit).toFixed(1)}× the limit`} />
-        <Stat label="Longest added delay" value={Math.round(run.maxDelay)} unit="ms" note={algorithm === "leaky-bucket" ? "time spent queued" : "this limiter never queues"} />
-      </Stats>
+      <LiveRegion>
+        <Stats>
+          <Stat label="Allowed" value={run.allowed} unit="req" note={`of ${run.decisions.length} offered`} />
+          <Stat label="Rejected" value={run.rejected} unit="req" />
+          <Stat label={`Most in any ${windowS} s`} value={run.maxInWindow.count} unit="req" note={`limit ${limit}, ${(run.maxInWindow.count / limit).toFixed(1)}× the limit`} />
+          <Stat label="Longest added delay" value={Math.round(run.maxDelay)} unit="ms" note={algorithm === "leaky-bucket" ? "time spent queued" : "this limiter never queues"} />
+        </Stats>
+      </LiveRegion>
       <Figure title={`${name}: each square is one request`} number="Fig. 1" grid caption="Filled squares were allowed, outlined squares were rejected. Dashed lines are window boundaries. The heavy bracket marks the window-long interval in which the most requests reached the backend.">
         <Timeline run={run} windowMs={windowMs} limit={limit} />
       </Figure>

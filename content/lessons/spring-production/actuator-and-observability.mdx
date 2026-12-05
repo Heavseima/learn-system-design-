@@ -20,7 +20,7 @@ The tempting line is `include=*`. On this lesson's service that publishes `beans
 | `env`, `configprops`, `beans`, `mappings`, `threaddump` | Debugging internals | No, or admins only |
 | `heapdump`, `shutdown` | Memory dump, stop the app | Never on a reachable port |
 
-Two controls work together. `management.server.port=8081` moves Actuator to a separate port that the ingress never routes, so only the cluster network reaches it. And if Spring Security is on the classpath, as it is after [Spring Security fundamentals](/learn/spring-production/spring-security-fundamentals), give management endpoints their own filter chain. In `ManagementSecurityConfig.java`:
+Two controls are available. `management.server.port=8081` moves Actuator to a separate port that the ingress never routes. This path keeps Actuator on 8080 instead, because the Kubernetes lessons probe `/actuator/health/liveness` and `/actuator/health/readiness` on the main port; the ingress should still route only `/orders`. The control that always applies: if Spring Security is on the classpath, as it is after [Spring Security fundamentals](/learn/spring-production/spring-security-fundamentals), give management endpoints their own filter chain. In `ManagementSecurityConfig.java`:
 
 ```java
 package com.example.orders;
@@ -50,7 +50,7 @@ class ManagementSecurityConfig {
 }
 ```
 
-`EndpointRequest` (in Boot 4's `org.springframework.boot.security.autoconfigure` package) builds a matcher from the configured base path, so the rule survives a move to another path or port. `@Order(1)` puts this chain first, since only the first matching chain runs. Tested against the previous lesson's users: `health` and `prometheus` answered 200 to anyone, `loggers` gave 401 without credentials, 403 to alice and 200 to bob.
+`EndpointRequest` (in Boot 4's `org.springframework.boot.security.autoconfigure` package) builds a matcher from the configured base path, so the rule survives a move to another path or port. `@Order(1)` puts this chain first, since only the first matching chain runs. Tested against the in-memory users from Spring Security fundamentals: `health` and `prometheus` answered 200 to anyone, `loggers` gave 401 without credentials, 403 to alice and 200 to bob. If your service is on the token setup from [JWT and OAuth 2](/learn/spring-production/jwt-and-oauth2), there are no passwords to check: replace `.httpBasic(Customizer.withDefaults())` with `.oauth2ResourceServer(rs -> rs.jwt(Customizer.withDefaults()))`, and the `JwtAuthenticationConverter` bean maps `ROLE_ADMIN` for this chain too. In review, that variant answered 200 on the health paths and `prometheus`, and 401 with a `Bearer` challenge on `loggers`.
 
 ## Health groups for Kubernetes probes
 
@@ -62,10 +62,9 @@ Kubernetes asks two different questions, and Boot 4.2 answers each at its own pa
 
 ```properties
 management.endpoint.health.group.readiness.include=readinessState
-management.endpoint.health.probes.add-additional-paths=true
 ```
 
-The first line is the default made explicit; to add a check, append its name (`db`, `redis`, or your own `HealthIndicator` bean) after careful thought. The second also serves the groups at `/livez` and `/readyz` on the main port, useful when the management port is not reachable by the kubelet. [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) wires these paths into a Deployment.
+This line is the default made explicit; to add a check, append its name (`db`, `redis`, or your own `HealthIndicator` bean) after careful thought. Boot can also serve the groups at `/livez` and `/readyz` (`management.endpoint.health.probes.add-additional-paths=true`), but every lesson on this site probes the `/actuator/health/...` paths on port 8080, so leave it off. [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) wires these paths into a Deployment.
 
 ## Metrics with Micrometer
 
@@ -87,7 +86,7 @@ Every distinct combination of tag values is a separate time series in Prometheus
 
 Spring Framework, Spring Security and Micrometer all instrument through the Observation API. An observation is "this operation happened, with these key values, taking this long", and registered handlers decide what to make of it: the metrics handler records a timer, the tracing handler opens a span. You instrument once and get both.
 
-Replace the start of `OrderService.java` with this version, which adds a counter, an observation and a log line:
+Replace the start of `OrderService.java` with this version, which adds a counter, an observation and a log line. If you added `@PreAuthorize` to `delete` in the security lessons, keep its import (`org.springframework.security.access.prepost.PreAuthorize`) alongside these, or the build fails with `cannot find symbol`:
 
 ```java
 package com.example.orders;
@@ -206,7 +205,7 @@ For log shippers, Boot writes structured JSON with one property, `logging.struct
 
 ## Hands-on
 
-Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, `curl` and, for the last steps, Docker. If you added Spring Security in the previous lessons, add `ManagementSecurityConfig` from the first section as well.
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, `curl` and, for the last steps, Docker. If you added Spring Security in the previous lessons, add `ManagementSecurityConfig` from the first section as well (with the `oauth2ResourceServer` line if you are on tokens).
 
 1. Add Actuator and the Prometheus registry to `pom.xml`, inside `<dependencies>`:
 

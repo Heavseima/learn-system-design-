@@ -99,7 +99,7 @@ Two details make the signal reach Java at all. The image's `ENTRYPOINT` must use
 
 Kubernetes gives configuration to a container two ways, and Spring Boot reads both. **Environment variables** from a ConfigMap (`envFrom`) map through relaxed binding: `MANAGEMENT_TRACING_SAMPLING_PROBABILITY` sets `management.tracing.sampling.probability`. **Mounted files** from a ConfigMap or Secret become a directory with one file per key; `spring.config.import=optional:configtree:/etc/orders/` turns each file name into a property name and its content into the value, so a file `orders.export-time` containing `12s` sets `orders.export-time`. Secrets are better mounted than put in environment variables: environment variables show up in crash dumps, `/proc` and the `env` endpoint if someone exposes it. Keep secrets out of the image and out of Git entirely; [Secrets, keys and encryption](/learn/security/secrets-and-encryption) covers where they should live.
 
-**Memory.** The JVM sizes its default maximum heap from the container's memory limit: 25% of it. In a container limited to 512 MiB, `java -XX:+PrintFlagsFinal` reported `MaxHeapSize = 134217728` (128 MiB); with `-XX:MaxRAMPercentage=75.0` it reported `402653184` (384 MiB). The rest of the limit holds metaspace, thread stacks, direct buffers and the code cache. Set the memory request equal to the limit, so the pod is never placed on a node that cannot hold it, and treat `OOMKilled` in `kubectl describe pod` as a sizing signal, not bad luck.
+**Memory.** The JVM sizes its default maximum heap from the container's memory limit: 25% of it. In a container limited to 512 MiB, `java -XX:+PrintFlagsFinal` reported `MaxHeapSize = 134217728` (128 MiB); with `-XX:MaxRAMPercentage=75` it reported `402653184` (384 MiB). The rest of the limit holds metaspace, thread stacks, direct buffers and the code cache. Set the memory request equal to the limit, so the pod is never placed on a node that cannot hold it, and treat `OOMKilled` in `kubectl describe pod` as a sizing signal, not bad luck.
 
 **CPU.** A CPU limit is enforced by the kernel's CFS quota: a container limited to 1.5 CPUs that uses its quota early in a 100 ms period is throttled for the rest of it, which shows up as latency spikes during startup and garbage collection rather than as high CPU. The JVM also reads the limit: with `--cpus=1.5`, `java -XshowSettings:system` reported `Effective CPU Count: 2`, which sizes GC and common-pool threads. Many teams set a CPU request and no CPU limit for JVM services; if policy requires a limit, set it well above the request and watch `container_cpu_cfs_throttled_periods_total`.
 
@@ -109,14 +109,14 @@ Kubernetes gives configuration to a container two ways, and Spring Boot reads bo
 
 With `spring-boot-starter-opentelemetry` on the classpath, Spring Boot 4 starts a trace for each incoming request, propagates it on outgoing calls made through the auto-configured `RestClient.Builder` (or `KafkaTemplate` with observation enabled), and exports spans over OTLP to the endpoint in `management.opentelemetry.tracing.export.otlp.endpoint` (the Boot 3 name, `management.otlp.tracing.endpoint`, is deprecated). The default sampling probability is 0.1; the configuration above samples everything, which suits a demo, not production traffic.
 
-The trace id also goes into every log line. A request into orders that called inventory produced these two lines, the second logged by the receiving side; it printed the `traceparent` header it was sent:
+The trace id also goes into every log line. To check propagation, a scratch build of orders added a throwaway `EchoCheck` controller whose `outer` endpoint called an `inner` endpoint through a `RestClient` from the auto-configured builder; `inner` logged the `traceparent` header it received:
 
 ```text
 INFO 1 --- [orders] [nio-8080-exec-1] [3d53537fe187ef22bb1b3001c7fb1959-d352e220c126783b] c.e.orders.EchoCheck : outer
 INFO 1 --- [orders] [nio-8080-exec-2] [3d53537fe187ef22bb1b3001c7fb1959-06950fe334f4828b] c.e.orders.EchoCheck : inner traceparent=00-3d53537fe187ef22bb1b3001c7fb1959-9f34df861b82df24-03
 ```
 
-Same trace id, different span ids. In inventory, which has the same starter, that id appears in its logs too, so searching your log store for one trace id returns every line from every service that handled the request. A client created with `RestClient.create()` or `new RestTemplate()` bypasses the instrumentation and the trail stops there. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) covers the Actuator side in depth.
+Same trace id, different span ids. Inventory, with the same starter, would log that id too, so searching your log store for one trace id returns every line from every service that handled the request. A client created with `RestClient.create()` or `new RestTemplate()` bypasses the instrumentation and the trail stops there. [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability) covers the Actuator side in depth.
 
 The service's dashboard, in the order you look at it during an incident:
 
@@ -347,14 +347,14 @@ docker logs orders
 ```
 
 ```text
-18:33:16.068Z INFO 1 --- [orders] [           main] c.e.orders.OrdersApplication : Started OrdersApplication in 8.508 seconds
-18:33:18.881Z INFO 1 --- [orders] [nio-8080-exec-1] c.e.orders.ExportController : Export started, will take PT12S
-18:33:20.934Z INFO 1 --- [orders] [ionShutdownHook] o.s.boot.tomcat.GracefulShutdown : Commencing graceful shutdown. Waiting for active requests to complete
-18:33:30.882Z INFO 1 --- [orders] [nio-8080-exec-1] c.e.orders.ExportController : Export finished
-18:33:30.957Z INFO 1 --- [orders] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown : Graceful shutdown complete
+19:26:42.857Z INFO 1 --- [orders] [           main] c.e.orders.OrdersApplication : Started OrdersApplication in 3.566 seconds
+19:26:51.053Z INFO 1 --- [orders] [nio-8080-exec-4] [915c5a83829ef014d52cd7d5a74c9d47-c09972777eccc28d] c.e.orders.ExportController : Export started, will take PT12S
+19:26:53.075Z INFO 1 --- [orders] [ionShutdownHook] o.s.boot.tomcat.GracefulShutdown : Commencing graceful shutdown. Waiting for active requests to complete
+19:27:03.053Z INFO 1 --- [orders] [nio-8080-exec-4] [915c5a83829ef014d52cd7d5a74c9d47-c09972777eccc28d] c.e.orders.ExportController : Export finished
+19:27:03.103Z INFO 1 --- [orders] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown : Graceful shutdown complete
 ```
 
-Lines trimmed of the date and the empty trace-id column. Repeat step 5 with `docker stop -t 5 orders`: Docker sends SIGKILL after 5 seconds, curl reports `Empty reply from server`, and there is no "Graceful shutdown complete". That is what a too-short `terminationGracePeriodSeconds` does. Clean up with `docker rm -f orders`.
+Lines trimmed of the date and the empty trace-id brackets; the export's lines carry its trace and span id. Repeat step 5 with `docker stop -t 5 orders`: Docker sends SIGKILL after 5 seconds, curl reports `(52) Empty reply from server`, the container's exit code is 137, and there is no "Graceful shutdown complete". That is what a too-short `terminationGracePeriodSeconds` does. Clean up with `docker rm -f orders`.
 
 7. With a local kind cluster (created in [How Kubernetes works](/learn/kubernetes/kubernetes-architecture)), load the image and apply the manifests:
 
@@ -377,7 +377,7 @@ kubectl get pods -l app=orders
 
 **No preStop delay.** Symptom: a handful of 502 or connection-refused errors at the ingress on every deploy, even with graceful shutdown on. Fix: `preStop` sleep of 5 to 10 seconds, and a grace period that covers it.
 
-**Heap at the JVM default.** Symptom: `OutOfMemoryError: Java heap space` in a pod whose memory graph sits at a quarter of its limit. Fix: `-XX:MaxRAMPercentage=75.0` or similar, and a limit sized from measured usage.
+**Heap at the JVM default.** Symptom: `OutOfMemoryError: Java heap space` in a pod whose memory graph sits at a quarter of its limit. Fix: `-XX:MaxRAMPercentage=75` or similar, and a limit sized from measured usage.
 
 **A tight CPU limit.** Symptom: p99 latency spikes with CPU usage well under the limit, and a rising throttled-periods counter. Fix: raise or remove the CPU limit, keep the request.
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState } from "react";
-import { BarList, LabShell, LineChart } from "@/components/lab";
+import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Select, Slider, Stat, Stats } from "@/components/ui";
 import { assign, compare, keyPositions, nodeName, RING, sweep, type Token } from "./model";
 import styles from "./consistent-hashing.module.css";
@@ -157,14 +157,14 @@ export default function ConsistentHashingLab() {
       ]}
       model="Keys and tokens are placed by MurmurHash3 on a 32-bit ring and every key is the same size and equally popular, so load means key count. It leaves out replication to the next nodes clockwise, weighted nodes, hot keys and the cost of actually copying data."
     >
-      <div aria-live="polite" className={styles.block}>
+      <LiveRegion className={styles.block}>
         <Stats>
           <Stat label="Moved on the ring" value={pct(ringShare)} note={`${grouped(change.movedRing)} keys; new or lost share ${pct(change.expectedRingShare)}`} />
           <Stat label="Moved with hash mod N" value={pct(modShare)} note={`${grouped(change.movedModulo)} keys, ${prev.length} to ${nodes.length} nodes`} />
           <Stat label="Busiest over mean" value={`${s.peakToMean.toFixed(2)}×`} note={`max ${s.max}, mean ${s.mean.toFixed(0)} keys`} />
           <Stat label="Spread (sd over mean)" value={pct(s.cv)} />
         </Stats>
-      </div>
+      </LiveRegion>
 
       <Figure title="The ring" number={`Last change: ${describeChange || "none"}`} grid caption="Short ticks are tokens (virtual nodes). The heavy arcs and long ticks are the stretches of ring the highlighted node owns: each key belongs to the first token clockwise from it. Filled dots are keys that changed owner in the last change; outlined dots stayed put.">
         <div className={styles.ringWrap} tabIndex={0} role="group" aria-label="Ring drawing, scrolls sideways on narrow screens">

@@ -104,3 +104,8 @@
 .table .numCell { font-family: var(--font-outlier); font-weight: 500; font-variant-numeric: tabular-nums; text-align: end; white-space: nowrap; }
 
 @media (pointer: coarse) { .button::after { inset: -4px 0; } }
+@media (pointer: coarse) {
+  .button, .small, .input, .select { min-height: 44px; }
+  .range { height: 44px; }
+  .segment span { min-height: 42px; }
+}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useMemo, useState } from "react";
-import { LabShell, LineChart } from "@/components/lab";
+import { LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Figure, Segmented, Slider, Stat, Stats } from "@/components/ui";
 import { arrivalsInWindow, averageLatency, DEFAULTS, idealHitRatio, POLICIES, rankBins, runAll, stampede, type CacheInputs, type Outcome, type Policy, type RankBin, type StampedeInputs } from "./model";
 import styles from "./cache.module.css";
@@ -191,14 +191,14 @@ export default function CacheLab() {
       ]}
       model="An illustrative simulation, not a benchmark: each read independently picks a key from a fixed Zipf distribution, every entry is the same size, expiry is checked when a key is read, and latency follows the lesson's average formula. The stampede assumes evenly spaced reads, a rebuild that always takes exactly T, and a lock in the cache that lets only one refresh run for stale while revalidate."
     >
-      <div aria-live="polite" className={styles.block}>
+      <LiveRegion className={styles.block}>
         <Stats>
           <Stat label={`Hit ratio, ${policyLabel(sim.policy)}`} value={pct(h)} note={`after warm-up; ${pct(current.overall)} over the whole run`} />
           <Stat label="Average read latency" value={latency.toFixed(1)} unit="ms" note={`${sim.tCacheMs} + ${(1 - h).toFixed(3)} × ${sim.tDbMs}`} />
           <Stat label="Reads on the database" value={pct(1 - h)} note={`${grouped((1 - h) * sim.rate)} of ${sim.rate} req/s`} />
           <Stat label="Ceiling, top keys held" value={pct(ideal)} note={sim.ttlS ? "without the TTL" : "best possible at this size"} />
         </Stats>
-      </div>
+      </LiveRegion>
 
       <Figure title="What the cache holds at the end of the run" number="Fig. 1" grid caption="Outlined bars are how many reads each band of keys receives. Filled bars are how much of that band the cache holds. A good policy fills the left and leaves the right empty.">
         <Holdings bins={bins} policy={sim.policy} capacity={sim.capacity} />
@@ -219,14 +219,14 @@ export default function CacheLab() {
         <h2 id="storm-title" className={styles.sectionTitle}>
           When the hot key expires
         </h2>
-        <div aria-live="polite" className={styles.block}>
+        <LiveRegion className={styles.block}>
           <Stats>
             <Stat label="Reads in the rebuild window" value={grouped(windowReads)} note={`${grouped(storm.readsPerSec)} req/s × ${storm.rebuildMs / 1000} s`} />
             <Stat label="No protection" value={grouped(stormResults[0].rebuilds)} unit="rebuilds" />
             <Stat label="Coalescing" value={grouped(stormResults[1].rebuilds)} unit="rebuilds" note={`${grouped(stormResults[1].waited)} reads wait`} />
             <Stat label="Stale while revalidate" value={grouped(stormResults[2].rebuilds)} unit="rebuild" note="no reads wait" />
           </Stats>
-        </div>
+        </LiveRegion>
         <Figure title="Every read of the hot key after it expires" number="Fig. 2" grid>
           <Timeline inputs={storm} results={stormResults} />
           <ul className={styles.legend}>

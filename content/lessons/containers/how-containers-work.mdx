@@ -230,7 +230,7 @@ PID   USER     TIME  COMMAND
 
 ## Hands-on
 
-You need Docker Engine 29 on Linux. On Docker Desktop for Mac or Windows the containers run inside a Linux VM, so steps 2 and 4 (the host's view) need `docker run -it --privileged --pid=host alpine:3.25` to get a shell on that VM; the rest works unchanged.
+You need Docker Engine 29 on Linux. On Docker Desktop for Mac or Windows the containers run inside a Linux VM, so steps 2 and 4 (the host's view) need a shell in that VM's namespaces: `docker run -it --rm --privileged --pid=host alpine:3.25 nsenter -t 1 -m -u -n -i sh`, with the PID from `docker inspect` typed in by hand and `dmesg` if the VM has no `journalctl`. That route was not tested for this lesson; the rest works unchanged.
 
 1. Start the container from the first section, with its memory and CPU limits, and keep its host PID in `$PID`. Check it is running with `docker ps --filter name=demo`.
 
@@ -255,33 +255,38 @@ Dec 06 01:09:18 franklin kernel: Memory cgroup out of memory: Killed process 583
 
 The kernel line shows `UID:0`: root inside the container is root to the host.
 
-5. Read an image's layers. Inspect `alpine:3.25` with the three commands from the images section, then compare with a larger image:
+5. Read an image's layers. Inspect `alpine:3.25` with the three commands from the images section, then compare with the base image the order service uses in the next lesson:
 
 ```bash
 docker history alpine:3.25
-docker image inspect eclipse-temurin:25-jre-noble --format '{{len .RootFS.Layers}} layers'
-docker history --format '{{.Size}}\t{{.CreatedBy}}' eclipse-temurin:25-jre-noble
+docker image inspect eclipse-temurin:25-jre --format '{{len .RootFS.Layers}} layers'
+docker history --format '{{.Size}}\t{{.CreatedBy}}' eclipse-temurin:25-jre
 ```
 
 ```text
 IMAGE          CREATED        CREATED BY                                      SIZE      COMMENT
 694479177966   41 hours ago   CMD ["/bin/sh"]                                 0B        buildkit.dockerfile.v0
 <missing>      41 hours ago   ADD alpine-minirootfs-3.25.0-x86_64.tar.gz /…   9.12MB    buildkit.dockerfile.v0
-5 layers
+6 layers
 0B	ENTRYPOINT ["/__cacert_entrypoint.sh"]
 12.3kB	COPY --chmod=755 entrypoint.sh /__cacert_ent…
 4.1kB	RUN /bin/sh -c set -eux;     echo "Verifying…
 201MB	RUN /bin/sh -c set -eux;     ARCH="$(dpkg --…
 0B	ENV JAVA_VERSION=jdk-25.0.5.1+2
-43.2MB	RUN /bin/sh -c set -eux;     apt-get update;…
+39.6MB	RUN /bin/sh -c set -eux;     apt-get update;…
 0B	ENV LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_AL…
 0B	ENV PATH=/opt/java/openjdk/bin:/usr/local/sb…
 0B	ENV JAVA_HOME=/opt/java/openjdk
-0B	/bin/sh -c #(nop)  CMD ["/bin/bash"]
-87.7MB	/bin/sh -c #(nop) ADD file:99999b0090aa60eb3…
+12.3kB	umoci raw add-layer --image /home/buildd/roc…
+0B	umoci config --image /home/buildd/rockcraft-…
+0B	umoci config --image /home/buildd/rockcraft-…
+0B	umoci config --image /home/buildd/rockcraft-…
+0B	umoci config --image /home/buildd/rockcraft-…
+0B	umoci config --image /home/buildd/rockcraft-…
+117MB	umoci raw add-layer --image /home/buildd/roc…
 ```
 
-Five rows have a size, and those are the five layers: Ubuntu's 87.7 MB base, 43.2 MB of packages, the 201 MB JDK runtime and two small files. Rows of 0B (`ENV`, `CMD`, `ENTRYPOINT`) only change the config. `<missing>` means that step was built elsewhere, so no local image ID exists for it.
+Six rows have a size, and those are the six layers: the 117 MB Ubuntu 26.04 base and a small layer on it, 39.6 MB of packages, the 201 MB JDK runtime and two small files. The `umoci` rows are the Ubuntu base, built with Canonical's own tooling rather than a Dockerfile. Rows of 0B (`ENV`, `ENTRYPOINT`, `umoci config`) only change the config. `<missing>` means that step was built elsewhere, so no local image ID exists for it. Sizes are from 6 December 2026; the tag is rebuilt for every JDK and Ubuntu update.
 
 6. Write to the container's filesystem and watch the writable layer, then compare stop times with and without an init:
 

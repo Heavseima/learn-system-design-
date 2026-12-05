@@ -253,6 +253,8 @@ curl -s localhost:8080/actuator/conditions | grep -o '"JacksonAutoConfiguration#
 }
 ```
 
+Treat this project as a sandbox. [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers) generates a fresh one for the order service; if you reuse this one instead, delete `JsonConfig.java` and the `indent-output` line first, or every request and response in the later lessons uses snake case and `customerId` arrives as null.
+
 ## Common mistakes
 
 **Replacing a bean when a customizer would do.** Symptom: properties under `spring.jackson.*` (or `spring.datasource.hikari.*` after a hand-built `DataSource`) stop having any effect, with no error. The report shows the auto-configured method under negative matches. Fix: use the customizer or property, or accept that you now own every setting.

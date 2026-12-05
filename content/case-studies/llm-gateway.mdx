@@ -108,37 +108,50 @@ The usage record is the source of truth for cost: request id, tenant, key, route
 ## Architecture
 
 <ArchDiagram
-  title="A multi-tenant LLM gateway"
+  title="The request path through the gateway"
   nodes={[
     { id: "teams", label: "Team services", kind: "client", col: 1, row: 3 },
-    { id: "gw", label: "Gateway replicas", kind: "gateway", col: 3, row: 3, note: "stateless, 3 zones" },
-    { id: "limits", label: "Limit store", kind: "cache", col: 3, row: 1, note: "token buckets" },
-    { id: "secrets", label: "Secret store", kind: "storage", col: 4, row: 1 },
-    { id: "provA", label: "Provider A", kind: "model", col: 5, row: 2 },
-    { id: "provB", label: "Provider B", kind: "model", col: 5, row: 4 },
-    { id: "stream", label: "Usage stream", kind: "queue", col: 3, row: 5 },
-    { id: "content", label: "Content store", kind: "storage", col: 2, row: 5, note: "redacted, 30 days" },
-    { id: "agg", label: "Usage aggregator", kind: "worker", col: 4, row: 5 },
-    { id: "wh", label: "Usage warehouse", kind: "database", col: 5, row: 5 },
+    { id: "gw", label: "Gateway replicas", kind: "gateway", col: 3, row: 3 },
+    { id: "limits", label: "Limit store, token buckets", kind: "cache", col: 3, row: 1 },
+    { id: "provA", label: "Provider A", kind: "model", col: 5, row: 3 },
+    { id: "provB", label: "Provider B", kind: "model", col: 5, row: 5 },
   ]}
   edges={[
     { from: "teams", to: "gw", label: "tenant key", both: true },
     { from: "gw", to: "limits", label: "reserve, reconcile", both: true },
-    { from: "gw", to: "secrets", label: "load keys" },
     { from: "gw", to: "provA", label: "primary", both: true },
-    { from: "gw", to: "provB", label: "fallback", both: true },
-    { from: "gw", to: "stream", label: "usage record", style: "async" },
-    { from: "stream", to: "content", label: "content", style: "async" },
-    { from: "stream", to: "agg", label: "consume", style: "async" },
-    { from: "agg", to: "wh", label: "write" },
+    { from: "gw", to: "provB", label: "fallback", via: "v", both: true },
   ]}
   steps={[
-    { title: "Streamed call", text: "The replica authenticates the key from memory, reserves estimated tokens in one script call, opens a stream to the primary target and forwards chunks as they arrive. At the end it reconciles the reservation with the provider's reported usage.", path: ["teams", "gw", "limits", "gw", "provA", "gw", "teams", "gw", "limits"] },
-    { title: "Usage written", text: "After the call the replica publishes one usage record. The aggregator prices it with the price-table version in force and writes the warehouse; content, if the route logs it, goes redacted to its own store.", path: ["gw", "stream", "agg", "wh"] },
+    { title: "Streamed call", text: "The replica authenticates the key from memory, reserves estimated tokens in one script call, opens a stream to the primary target with the provider key it loaded from the secret store, and forwards chunks as they arrive. At the end it reconciles the reservation with the provider's reported usage.", path: ["teams", "gw", "limits", "gw", "provA", "gw", "teams", "gw", "limits"] },
     { title: "Provider fails", text: "Provider A times out before the first token and its breaker opens. The replica sends the same request, with the fallback target's prompt variant, to provider B; the caller sees only the delay.", path: ["teams", "gw", "provA", "gw", "provB", "gw", "teams"] },
     { title: "Limit store down", text: "The script call times out after 5 ms. Interactive routes fail open to a local per-replica bucket holding a share of the tenant's limit; batch routes fail closed with a 503.", path: ["teams", "gw", "limits", "gw", "provA", "gw", "teams"] },
   ]}
-  caption="Only the limit-store round trip is on the request path; usage, pricing and content logging all happen after the response."
+  caption="Only the limit-store round trip is added to the request path; the replicas are stateless and run in three zones."
+/>
+
+After the response, the replica publishes one usage record. Everything downstream of it is off the request path:
+
+<ArchDiagram
+  title="The usage path after the response"
+  nodes={[
+    { id: "gw", label: "Gateway replicas", kind: "gateway", col: 1, row: 1 },
+    { id: "stream", label: "Usage stream", kind: "queue", col: 2, row: 1 },
+    { id: "agg", label: "Usage aggregator", kind: "worker", col: 3, row: 1, note: "price-table version" },
+    { id: "wh", label: "Usage warehouse", kind: "database", col: 4, row: 1 },
+    { id: "content", label: "Content store", kind: "storage", col: 2, row: 2, note: "redacted, 30 days" },
+  ]}
+  edges={[
+    { from: "gw", to: "stream", label: "record", style: "async" },
+    { from: "stream", to: "agg", label: "consume", style: "async" },
+    { from: "agg", to: "wh", label: "write" },
+    { from: "stream", to: "content", label: "content", style: "async" },
+  ]}
+  steps={[
+    { title: "Usage written", text: "The aggregator prices each record with the price-table version in force at request time and writes the warehouse, which finance reconciles against provider invoices.", path: ["gw", "stream", "agg", "wh"] },
+    { title: "Content logged", text: "Only on routes that opt in: redacted content goes to its own store, encrypted per tenant and deleted after 30 days.", path: ["gw", "stream", "content"] },
+  ]}
+  caption="Usage, pricing and content logging all happen after the response, so a slow warehouse never slows a model call."
 />
 
 A request is handled in this order: authenticate the tenant key against the in-memory key table; resolve the route; estimate tokens and reserve them; check the budget; pick a healthy target; apply redaction if the route requires it; call the provider with the key held in memory; forward the stream; reconcile; publish the usage record. Replicas hold no request state beyond open connections, so any replica serves any request, which is what lets them scale and deploy as [stateless services](/learn/scaling/stateless-services).

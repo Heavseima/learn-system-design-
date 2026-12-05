@@ -28,3 +28,6 @@ button, input, select, textarea { font: inherit; }
 [data-slot]:has(> img) { isolation: isolate; background: var(--color-ink); outline: 1px solid color-mix(in oklab, var(--color-ink) 8%, transparent); outline-offset: -1px; }
 [data-slot] > img { z-index: 0; filter: grayscale(1) contrast(1.3) brightness(0.9); mix-blend-mode: multiply; }
 [data-slot]:has(> img)::before { content: ""; position: absolute; inset: 0; z-index: 1; background: var(--color-paper-3); mix-blend-mode: lighten; pointer-events: none; }
+
+/* The skip link target takes focus programmatically; a ring round the whole page would only be noise. */
+main:focus { outline: none; }

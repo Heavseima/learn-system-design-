@@ -303,7 +303,7 @@ Trace context comes for free if you build from Boot's `RestClient.Builder`. Each
 
 ## Hands-on
 
-You need JDK 25 and `curl`, and the order service from [REST controllers](/learn/spring-core/rest-controllers). Run each server in its own terminal.
+You need JDK 25 and `curl`, and the order service from [REST controllers](/learn/spring-core/rest-controllers). Run each server in its own terminal. If your copy carries the security configuration from the earlier lessons in this track, its `anyRequest().denyAll()` closes the new `/quotes` endpoint: add `.requestMatchers("/quotes/**").hasAuthority("SCOPE_orders.read")` above it and send a token with each `curl`, or follow along in a copy without security.
 
 1. In the order service, add the two dependencies above to `pom.xml`, and `spring-boot-starter-restclient` if the project does not have it. Create `PricingConfig.java` (the first version), `PricingException.java`, `Price.java` and `PricingClient.java` (both blocks) from the sections above, and add the Resilience4j properties block to `application.properties`. Do not add the timeout properties yet.
 
@@ -450,7 +450,7 @@ curl -sS -w "\n%{http_code} %{time_total}s\n" localhost:8080/quotes/MUG-3
 503 0.014447s
 ```
 
-The first quote took 2.5 to 3 s across runs: two attempts that each hit the 1 s read timeout, plus a jittered wait. Those were the breaker's fourth and fifth failures in six calls, so it opened, and the third attempt was rejected without a network call. The order service log (timestamps trimmed):
+The first quote took 2.5 to 3 s across runs: two attempts that each hit the 1 s read timeout, plus a jittered wait. Counting step 6, those were the breaker's second and third failures in five recorded calls: 60%, over the 50% threshold now that the five-call minimum is met. So it opened, and the third attempt was rejected without a network call. The order service log (timestamps trimmed):
 
 ```text
 INFO  PricingClient : calling pricing for BOOK-1

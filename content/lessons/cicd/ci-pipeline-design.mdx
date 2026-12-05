@@ -88,7 +88,7 @@ The pipeline should get the same result as a developer's machine and as last wee
 
 - **The build tool.** The Maven wrapper's `.mvn/wrapper/maven-wrapper.properties` names an exact Maven version (`apache-maven-3.10.2` in a project generated today), downloaded on first use. Nobody's installed Maven matters.
 - **The JDK.** `<java.version>25</java.version>` sets the language level; CI installs the same major version explicitly.
-- **Base images.** `FROM eclipse-temurin:25-jre-noble` floats to new patch releases; pin by digest (`@sha256:...`) where you need exact repeatability, with a bot proposing updates.
+- **Base images.** `FROM eclipse-temurin:25-jre` floats to new patch releases, and in 2026 it moved from Ubuntu 24.04 to 26.04; pin by digest (`@sha256:...`) where you need exact repeatability, with a bot proposing updates.
 - **Hermetic steps.** A step that fetches "latest" of anything from the network, or reads the clock, gives a different answer tomorrow. Maven 3.10 sets a fixed `project.build.outputTimestamp` by default, and two clean builds of the order service jar produced byte-identical files when this lesson was tested.
 
 The pipeline definition lives in the repository next to the code, is changed by pull request and is reviewed like code. A change that slows the build or removes a check is a code change, and gets the same scrutiny.
@@ -151,10 +151,10 @@ class OrderTest {
 2. Add the `Dockerfile`, which packages the jar the pipeline already built and tested:
 
 ```dockerfile
-FROM eclipse-temurin:25-jre-noble
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 COPY target/*.jar app.jar
-USER ubuntu
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
@@ -192,11 +192,11 @@ stage() {
 stage compile "${MVN[@]}" test-compile
 stage test    "${MVN[@]}" test
 stage package "${MVN[@]}" -DskipTests package
-stage image   docker build -q -t "${IMAGE:-orders:ci}" .
+stage image   docker build -q -t "${IMAGE:-orders:1.0.0}" .
 echo "total    $SECONDS s"
 ```
 
-Each Maven call re-runs the earlier lifecycle phases, but incremental compilation makes the repeats cheap; separate calls are what let the script report each stage. Pull the `eclipse-temurin:25-jre-noble` image once beforehand (`docker pull eclipse-temurin:25-jre-noble`) so the first timing is not dominated by it.
+Each Maven call re-runs the earlier lifecycle phases, but incremental compilation makes the repeats cheap; separate calls are what let the script report each stage. Pull the `eclipse-temurin:25-jre` image once beforehand (`docker pull eclipse-temurin:25-jre`) so the first timing is not dominated by it.
 
 4. Run it as a fresh runner would, with no dependency cache:
 

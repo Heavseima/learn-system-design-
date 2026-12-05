@@ -65,7 +65,9 @@ export default function MarketingLayout({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      <main id="main">{children}</main>
+      <main id="main" tabIndex={-1}>
+        {children}
+      </main>
 
       <footer className={styles.footer}>
         <div className={`container ${styles.footerInner}`}>

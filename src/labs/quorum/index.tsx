@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { BarList, LabShell } from "@/components/lab";
+import { BarList, LabShell, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Select, Slider, Stat, Stats, table } from "@/components/ui";
 import { atLeast, meanKthFastest, overlaps, staleRate, trial, type QuorumConfig, type ReplicaStatus, type Trial } from "./model";
 import styles from "./quorum.module.css";
@@ -198,16 +198,18 @@ export default function QuorumLab() {
         </>
       }
     >
-      <Stats>
-        <Stat label="Overlap" value={`${r} + ${w} ${overlap ? ">" : "≤"} ${n}`} note={overlap ? "every read meets the last write" : "a read can miss the last write"} />
-        <Stat label="Write" value={run.writeOk ? "Acked" : "Failed"} note={run.writeOk ? `waited for ${w} of ${run.acks} reachable, ${ms(run.writeDoneAt)}` : `${run.acks} reachable, ${w} needed`} />
-        <Stat
-          label="Read returned"
-          value={run.readOk ? `v${run.readVersion}` : "Failed"}
-          note={run.readOk ? `${run.stale ? "stale" : run.writeOk ? "latest" : "write had failed"}, ${ms((run.readDoneAt ?? 0) - run.readSentAt)}` : `${run.replies} answered, ${r} needed`}
-        />
-        <Stat label="Stale reads" value={(stale.stale * 100).toFixed(1)} unit="%" note={`of ${stale.counted} trials that wrote and read`} />
-      </Stats>
+      <LiveRegion>
+        <Stats>
+          <Stat label="Overlap" value={`${r} + ${w} ${overlap ? ">" : "≤"} ${n}`} note={overlap ? "every read meets the last write" : "a read can miss the last write"} />
+          <Stat label="Write" value={run.writeOk ? "Acked" : "Failed"} note={run.writeOk ? `waited for ${w} of ${run.acks} reachable, ${ms(run.writeDoneAt)}` : `${run.acks} reachable, ${w} needed`} />
+          <Stat
+            label="Read returned"
+            value={run.readOk ? `v${run.readVersion}` : "Failed"}
+            note={run.readOk ? `${run.stale ? "stale" : run.writeOk ? "latest" : "write had failed"}, ${ms((run.readDoneAt ?? 0) - run.readSentAt)}` : `${run.replies} answered, ${r} needed`}
+          />
+          <Stat label="Stale reads" value={(stale.stale * 100).toFixed(1)} unit="%" note={`of ${stale.counted} trials that wrote and read`} />
+        </Stats>
+      </LiveRegion>
       <Figure title="One write, then one read" number="Fig. 1" grid caption="Squares mark when each replica applied the write: filled squares are the W acknowledgements the client waited for, outlined ones applied later. Circles mark read replies with the version returned: filled circles are the R replies the read used. The box beside each replica is the version it holds when the read returns, filled for the new v2.">
         <Lanes run={run} n={n} r={r} w={w} />
       </Figure>

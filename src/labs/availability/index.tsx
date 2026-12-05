@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { BarList, LabShell, LineChart } from "@/components/lab";
+import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Field, Figure, Notice, NumberField, Segmented, Select, Slider, Stat, Stats, TextInput, table } from "@/components/ui";
 import { ChainDrawing } from "./ChainDrawing";
 import {
@@ -204,7 +204,7 @@ export default function AvailabilityLab() {
         </Notice>
       ) : (
         <>
-          <div aria-live="polite">
+          <LiveRegion>
             <Stats>
               <Stat label="Composite availability" value={formatPercent(chain.composite)} unit="%" note={`${chain.nines.toFixed(2)} nines, a model`} />
               {PERIODS.map((period) => {
@@ -212,7 +212,7 @@ export default function AvailabilityLab() {
                 return <Stat key={period} label={`Downtime ${PERIOD_LABEL[period]}`} value={d.value} unit={d.unit} />;
               })}
             </Stats>
-          </div>
+          </LiveRegion>
 
           <pre className={styles.formula} aria-label="Working">
             {`Parallel: 1 − (1 − a)^n.  Series: multiply.\n${blockFormula}\nComposite = ${chain.blocks.map((b) => num(b, 12)).join(" × ")} = ${num(chain.composite, 8)}\nDowntime a year = (1 − ${num(chain.composite, 8)}) × 8,766 h = ${durationText(chain.downtime.year)}`}
@@ -287,7 +287,7 @@ export default function AvailabilityLab() {
           <Slider id="spent" label="Budget already spent" value={spentPct} min={0} max={100} step={1} display={`${spentPct}%`} onChange={setSpentPct} />
         </div>
 
-        <div aria-live="polite">
+        <LiveRegion>
           <Stats>
             <Stat label="Allowed bad minutes" value={budget.allowedBadMinutes.toFixed(1)} unit="min" note={`in ${windowDays} days`} />
             <Stat label="Allowed bad requests" value={grouped(budget.allowedBadRequests)} unit="req" note={`of ${grouped(budget.totalRequests)}`} />
@@ -295,7 +295,7 @@ export default function AvailabilityLab() {
             <Stat label="A full budget lasts" value={formatDuration(budget.exhaustFullSeconds).value} unit={formatDuration(budget.exhaustFullSeconds).unit} />
             <Stat label="What is left runs out in" value={formatDuration(budget.exhaustRemainingSeconds).value} unit={formatDuration(budget.exhaustRemainingSeconds).unit} />
           </Stats>
-        </div>
+        </LiveRegion>
 
         <pre className={styles.formula} aria-label="Working">
           {`Budget = (1 − ${num(sloFraction)}) × ${windowDays} d × 1,440 min/d = ${budget.allowedBadMinutes.toFixed(2)} min\nBad requests = ${num(1 - sloFraction)} × ${rps} req/s × ${grouped(budget.windowSeconds)} s = ${grouped(budget.allowedBadRequests)}\nBurn rate = ${num(errorPct / 100)} / ${num(1 - sloFraction)} = ${budget.burnRate.toFixed(2)}\nFull budget lasts ${windowDays} d / ${budget.burnRate.toFixed(2)} = ${durationText(budget.exhaustFullSeconds)}; ${100 - spentPct}% left lasts ${durationText(budget.exhaustRemainingSeconds)}`}

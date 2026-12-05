@@ -140,7 +140,7 @@ What each choice buys:
 - **`USER node`.** The official Node images ship a `node` user with uid 1000. The application files stay owned by root, so the process can read its code but not rewrite it.
 - **Alpine base.** Most of the image size is the base. The Debian-based `node:26` is several times larger than `node:26-alpine`; check yours with `docker image ls`. Alpine uses musl instead of glibc, which matters only if you add native modules.
 - **`wget` for the health check.** Alpine's BusyBox includes it, so no extra package is installed. `wget` exits non-zero on a 503, so an unhealthy dependency makes the container unhealthy.
-- **Exec form `CMD`.** With the JSON array form, `node` is PID 1 and receives `SIGTERM` directly. The shell form would wrap it in `/bin/sh -c`, which does not forward the signal, and Docker would kill the container after its 10 second grace period.
+- **Exec form `CMD`.** With the JSON array form, `node` is PID 1 and receives `SIGTERM` directly. The shell form runs `/bin/sh -c`. BusyBox `sh` happens to replace itself with `node` when the command is one simple command, but as soon as it is more (`node server.js; echo done`, or a wrapper script without `exec`), `sh` stays PID 1, does not forward the signal, and Docker kills the container after its 10 second grace period. Exec form does not depend on that.
 
 ### The Compose file
 
@@ -283,7 +283,7 @@ time docker compose stop app
 docker compose ps -a app
 ```
 
-`ps` lists all three as `healthy`, `id -u` prints `1000`, and the image is under the size limit: Docker 29's `docker image ls` prints a `DISK USAGE` column (about 270 MB here, most of it the `node:26-alpine` base at about 250 MB) and a much smaller compressed `CONTENT SIZE`. Neither `history` nor `env` contains the password. The container exits within about a second of the signal; the command itself may take a little longer on a busy machine, so the proof is the final `ps -a`, which shows `Exited (0)`. A shell-form `CMD` would show `Exited (137)` after the full 10 seconds. For the reasoning behind each line, see [writing good Dockerfiles](/learn/containers/writing-dockerfiles) and [local environments with Docker Compose](/learn/containers/docker-compose).
+`ps` lists all three as `healthy`, `id -u` prints `1000`, and the image is under the size limit: Docker 29's `docker image ls` prints a `DISK USAGE` column (about 270 MB here, most of it the `node:26-alpine` base at about 250 MB) and a much smaller compressed `CONTENT SIZE`. Neither `history` nor `env` contains the password. The container exits within about a second of the signal; the command itself may take a little longer on a busy machine, so the proof is the final `ps -a`, which shows `Exited (0)`. A shell that stays PID 1 shows `Exited (137)` after the full 10 seconds. For the reasoning behind each line, see [writing good Dockerfiles](/learn/containers/writing-dockerfiles) and [local environments with Docker Compose](/learn/containers/docker-compose).
 
 ### Where reasonable engineers differ
 

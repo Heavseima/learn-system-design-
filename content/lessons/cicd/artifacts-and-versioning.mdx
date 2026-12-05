@@ -10,7 +10,7 @@ The pipeline has one job that turns source into an artifact. Every later stage (
 
 Rebuilding per environment breaks this in ways that look harmless:
 
-- **Floating inputs.** `FROM eclipse-temurin:25-jre-noble` and a version range in a build file resolve to whatever is newest at build time. Two builds an hour apart can differ.
+- **Floating inputs.** `FROM eclipse-temurin:25-jre` and a version range in a build file resolve to whatever is newest at build time. Two builds an hour apart can differ.
 - **Environment-specific builds.** A Maven profile or Docker build argument per environment means production runs a combination nobody tested.
 - **Lost traceability.** If production was built separately, a passing staging run proves nothing about it.
 
@@ -19,7 +19,7 @@ The fix is a rule: configuration that differs per environment lives in the envir
 <ArchDiagram
   title="One image promoted through environments"
   nodes={[
-    { id: "git", label: "Git tag v1.4.0", kind: "client", col: 1, row: 2 },
+    { id: "git", label: "Git tag v1.0.0", kind: "client", col: 1, row: 2 },
     { id: "ci", label: "CI build", kind: "worker", col: 2, row: 2, note: "runs once" },
     { id: "registry", label: "Registry", kind: "storage", col: 3, row: 2, note: "sha256:6f12c0d7" },
     { id: "staging", label: "Staging", kind: "service", col: 4, row: 1, note: "tag staging" },
@@ -44,10 +44,10 @@ The fix is a rule: configuration that differs per environment lives in the envir
 
 A container image is a manifest (JSON listing a config and layers), and its **digest** is the SHA-256 of that manifest. Change one byte in one layer and the digest changes. A **tag** is a name the registry maps to a digest, and anyone with push rights can move it. `latest` is just a tag that `docker` uses when you give none; it means "whatever was pushed last under this name", not "newest release".
 
-So humans and pipelines use tags to find an image, and deployments record the digest to pin it: `localhost:5000/orders@sha256:6f12...` can only ever mean one image. The hands-on shows three tags pushed for one build, all answering with the same digest, and then `main` moving to a new digest while `1.4.0` stays where it was.
+So humans and pipelines use tags to find an image, and deployments record the digest to pin it: `localhost:5000/orders@sha256:6f12...` can only ever mean one image. The hands-on shows three tags pushed for one build, all answering with the same digest, and then `main` moving to a new digest while `1.0.0` stays where it was.
 
 <Callout kind="production">
-Some registries, Amazon ECR and Google Artifact Registry among them, can make tags immutable. Turn that on for release tags so `1.4.0` cannot be overwritten, and deploy by digest anyway.
+Some registries, Amazon ECR and Google Artifact Registry among them, can make tags immutable. Turn that on for release tags so `1.0.0` cannot be overwritten, and deploy by digest anyway.
 </Callout>
 
 ## Choosing a versioning scheme
@@ -56,16 +56,16 @@ A version is a promise to whoever reads it. Pick the scheme by who that is.
 
 | Scheme | Example | What it communicates | Use it when |
 | --- | --- | --- | --- |
-| Semantic versioning | `1.4.0` | MAJOR breaks the public API, MINOR adds compatible features, PATCH fixes bugs compatibly | Others depend on your interface: libraries, public APIs, client SDKs |
+| Semantic versioning | `1.0.0` | MAJOR breaks the public API, MINOR adds compatible features, PATCH fixes bugs compatibly | Others depend on your interface: libraries, public APIs, client SDKs |
 | Calendar versioning | `2026.12.1` | When it was released, and how old a deployment is | Applications released on a schedule, where age matters more than compatibility |
 | Commit SHA | `sha-c3199e0` | Exactly which source it came from | Every build of a continuously deployed service |
-| `git describe` | `1.4.0-1-gcda1c42` | Nearest release tag, commits since, and the commit | Builds between releases, readable and traceable |
+| `git describe` | `1.0.0-1-gcda1c42` | Nearest release tag, commits since, and the commit | Builds between releases, readable and traceable |
 
-Semantic Versioning 2.0.0 is precise about its rules: once `1.4.0` is released its contents must not change, any change needs a new version, and versions below `1.0.0` make no compatibility promise at all. For an internal service deployed many times a day, nobody consumes the MAJOR.MINOR promise; the commit SHA tag is what operators need, and a semver tag is added when the team cuts a release. The order service uses both.
+Semantic Versioning 2.0.0 is precise about its rules: once `1.0.0` is released its contents must not change, any change needs a new version, and versions below `1.0.0` make no compatibility promise at all. For an internal service deployed many times a day, nobody consumes the MAJOR.MINOR promise; the commit SHA tag is what operators need, and a semver tag is added when the team cuts a release. The order service uses both.
 
 ## Generating the version from Git and stamping it into the build
 
-The version should come from Git, not from a file someone forgets to edit. In CI, `git describe --tags --always --dirty` gives the nearest annotated tag (`v1.4.0`), or `v1.4.0-1-gcda1c42` one commit later (tag, commits since, `g` plus the short hash), or a bare hash if there are no tags. `--dirty` appends `-dirty` if the working tree has uncommitted changes, which in CI means the build modified tracked files. CI checkouts are often shallow: in GitHub Actions, set `fetch-depth: 0` on `actions/checkout` or `git describe` finds no tags.
+The version should come from Git, not from a file someone forgets to edit. In CI, `git describe --tags --always --dirty` gives the nearest annotated tag (`v1.0.0`), or `v1.0.0-1-gcda1c42` one commit later (tag, commits since, `g` plus the short hash), or a bare hash if there are no tags. `--dirty` appends `-dirty` if the working tree has uncommitted changes, which in CI means the build modified tracked files. CI checkouts are often shallow: in GitHub Actions, set `fetch-depth: 0` on `actions/checkout` or `git describe` finds no tags.
 
 To feed that into Maven, make the version a property. In `pom.xml`, change the project's `<version>` and add a default to `<properties>`:
 
@@ -77,7 +77,7 @@ To feed that into Maven, make the version a property. In `pom.xml`, change the p
 		<revision>0.0.0-SNAPSHOT</revision>
 ```
 
-`${revision}` is one of the property names Maven supports for CI-friendly versions, so `-Drevision=1.4.0` on the command line sets `project.version`, and with it the jar name, for the whole build. A local build without the flag gets `0.0.0-SNAPSHOT`.
+`${revision}` is one of the property names Maven supports for CI-friendly versions, so `-Drevision=1.0.0` on the command line sets `project.version`, and with it the jar name, for the whole build. A local build without the flag gets `0.0.0-SNAPSHOT`.
 
 Next, ask the Spring Boot plugin to record it. Replace the `spring-boot-maven-plugin` entry in `pom.xml` with:
 
@@ -107,7 +107,7 @@ This needs `spring-boot-starter-actuator`; generate with `dependencies=web,actua
 
 ## Changelogs, retention and promotion
 
-**Changelogs.** Release notes are the commits between two tags: `git log --oneline v1.3.0..v1.4.0`. That list is only useful if commit messages are (see [Git workflows for teams](/learn/cicd/git-workflows)). Teams using the Conventional Commits format (`feat:`, `fix:`, `feat!:` for breaking) let a tool group the list and propose the next semantic version.
+**Changelogs.** Release notes are the commits between two tags: `git log --oneline v1.0.0..v1.1.0`. That list is only useful if commit messages are (see [Git workflows for teams](/learn/cicd/git-workflows)). Teams using the Conventional Commits format (`feat:`, `fix:`, `feat!:` for breaking) let a tool group the list and propose the next semantic version.
 
 **Retention.** Every push to `main` creates an image, so registries fill up. A workable policy: keep release tags for as long as you might need to roll back or audit (often the supported lifetime plus a margin), keep `sha-` tags for a few weeks, delete untagged manifests, and never delete a digest that is currently deployed. Express it as the registry's lifecycle or cleanup policy, not a script someone runs by hand; on the self-hosted `registry` image, deleting a manifest only marks it, and disk is reclaimed by its garbage collector.
 
@@ -124,10 +124,10 @@ Start from the order service ([REST controllers lesson](/learn/spring-core/rest-
 1. Make the three edits from the versioning section: `${revision}` and its default in `pom.xml`, the `build-info` execution, and the exposure line in `application.properties`. Then add the `Dockerfile`, which copies the tested jar rather than building again:
 
 ```dockerfile
-FROM eclipse-temurin:25-jre-noble
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 COPY target/*.jar app.jar
-USER ubuntu
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
 ```
@@ -138,28 +138,28 @@ ENTRYPOINT ["java", "-jar", "app.jar"]
 git init -b main
 git add .
 git commit -m "Order service with build info"
-git tag -a v1.4.0 -m "Release 1.4.0"
+git tag -a v1.0.0 -m "Release 1.0.0"
 VERSION=$(git describe --tags --always --dirty)
 ./mvnw -B -q -Drevision="${VERSION#v}" -Dproject.build.outputTimestamp="$(git log -1 --format=%cI)" verify
 docker build -q -t "orders:${VERSION#v}" .
 ```
 
-`${VERSION#v}` strips the leading `v`, so the jar is `target/orders-1.4.0.jar` and the image `orders:1.4.0`.
+`${VERSION#v}` strips the leading `v`, so the jar is `target/orders-1.0.0.jar` and the image `orders:1.0.0`.
 
 3. Start a local registry and push one image under three tags:
 
 ```bash
 docker run -d --name registry -p 5000:5000 registry:3
-docker tag orders:1.4.0 localhost:5000/orders:1.4.0
-docker tag orders:1.4.0 "localhost:5000/orders:sha-$(git rev-parse --short=7 HEAD)"
-docker tag orders:1.4.0 localhost:5000/orders:main
+docker tag orders:1.0.0 localhost:5000/orders:1.0.0
+docker tag orders:1.0.0 "localhost:5000/orders:sha-$(git rev-parse --short=7 HEAD)"
+docker tag orders:1.0.0 localhost:5000/orders:main
 docker push --all-tags localhost:5000/orders
 ```
 
 The last lines of the push output give the digest per tag. Your digest and hash will differ; the point is that they match:
 
 ```text
-1.4.0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
+1.0.0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
 main: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
 sha-c3199e0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
 ```
@@ -167,7 +167,7 @@ sha-c3199e0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6
 4. Ask the registry itself what a tag points to. The `Accept` header asks for an image index or manifest; the registry returns the digest in a header:
 
 ```bash
-curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json' -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:5000/v2/orders/manifests/1.4.0
+curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json' -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:5000/v2/orders/manifests/1.0.0
 ```
 
 Among the headers you should see `Docker-Content-Digest: sha256:6f12c0d7...`, the same value.
@@ -180,7 +180,7 @@ curl localhost:8080/actuator/info
 ```
 
 ```text
-{"build":{"artifact":"orders","name":"orders","time":"2026-12-05T18:21:47Z","version":"1.4.0","group":"com.example"}}
+{"build":{"artifact":"orders","name":"orders","time":"2026-12-05T18:21:47Z","version":"1.0.0","group":"com.example"}}
 ```
 
 `time` is your commit time in UTC. Run `docker rm -f orders` when done.
@@ -197,7 +197,7 @@ docker tag "orders:${VERSION#v}" localhost:5000/orders:main
 docker push localhost:5000/orders:main
 ```
 
-`VERSION` is now `v1.4.0-1-g` plus a hash, and the push reports a new digest for `main`. Repeat the `curl -sI` from step 4 for `1.4.0` and for `main`: `1.4.0` still answers `sha256:6f12...`, while `main` answers the new digest (`sha256:ec60879d...` in our run). The tag moved; the release did not.
+`VERSION` is now `v1.0.0-1-g` plus a hash, and the push reports a new digest for `main`. Repeat the `curl -sI` from step 4 for `1.0.0` and for `main`: `1.0.0` still answers `sha256:6f12...`, while `main` answers the new digest (`sha256:ec60879d...` in our run). The tag moved; the release did not.
 
 7. Promote the new build to production by digest, then roll back, with no build in between. Use the digest your `main` push printed:
 
@@ -271,7 +271,7 @@ Every layer reports `Layer already exists`, and each push ends with `prod: diges
         "Docker guarantees reproducible images from the same Dockerfile",
       ],
       answer: 1,
-      why: "A floating base tag such as 25-jre-noble, or any network fetch during the build, can resolve differently later. Build once and promote the digest.",
+      why: "A floating base tag such as 25-jre, or any network fetch during the build, can resolve differently later. Build once and promote the digest.",
     },
     {
       q: "You add the build-info goal and deploy. /actuator/info returns 404. What is missing?",

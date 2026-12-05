@@ -1,7 +1,7 @@
 "use client";
 
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { LabShell, LineChart } from "@/components/lab";
+import { LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Slider, Stat, Stats } from "@/components/ui";
 import { deadShare, expectedAttempts, mgcWait, mmcWait, quantile, simulate, snapshotAt, type Policy, type QueueConfig, type QueueRun } from "./model";
 import styles from "./queue.module.css";
@@ -288,14 +288,16 @@ export default function QueueLab() {
         </>
       }
     >
-      <Stats>
-        <Stat label="Utilisation, ρ" value={rho.toFixed(2)} note={`λ / cμ = ${lambda} / (${consumers} × ${+mu.toFixed(2)})${failPct > 0 ? `, ${rhoEff.toFixed(2)} with retries` : ""}${rho >= 1 ? ", overloaded" : ""}`} />
-        <Stat label="Mean wait" value={fmtMs(meanWait)} unit="ms" note={`simulated; theory ${fmtMs(theoryMs)} ms, ${theoryName}`} />
-        <Stat label="p99 wait" value={fmtMs(p99)} unit="ms" note="simulated" />
-        <Stat label="Throughput" value={throughput.toFixed(1)} unit="msg/s" note={policy === "backpressure" ? `producer blocked ${(run.blockedShare * 100).toFixed(0)}% of the time` : `${run.completed} completed`} />
-        <Stat label="Dropped" value={run.dropped} unit="msg" note={`of ${run.offered} offered`} />
-        <Stat label="Dead-lettered" value={run.dead} unit="msg" />
-      </Stats>
+      <LiveRegion>
+        <Stats>
+          <Stat label="Utilisation, ρ" value={rho.toFixed(2)} note={`λ / cμ = ${lambda} / (${consumers} × ${+mu.toFixed(2)})${failPct > 0 ? `, ${rhoEff.toFixed(2)} with retries` : ""}${rho >= 1 ? ", overloaded" : ""}`} />
+          <Stat label="Mean wait" value={fmtMs(meanWait)} unit="ms" note={`simulated; theory ${fmtMs(theoryMs)} ms, ${theoryName}`} />
+          <Stat label="p99 wait" value={fmtMs(p99)} unit="ms" note="simulated" />
+          <Stat label="Throughput" value={throughput.toFixed(1)} unit="msg/s" note={policy === "backpressure" ? `producer blocked ${(run.blockedShare * 100).toFixed(0)}% of the time` : `${run.completed} completed`} />
+          <Stat label="Dropped" value={run.dropped} unit="msg" note={`of ${run.offered} offered`} />
+          <Stat label="Dead-lettered" value={run.dead} unit="msg" />
+        </Stats>
+      </LiveRegion>
       <Figure title="Producer, queue and consumers" number="Fig. 1" grid>
         <QueueStage key={stageKey} run={run} config={config} />
       </Figure>

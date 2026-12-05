@@ -5,6 +5,7 @@ import { Notice } from "@/components/ui";
 import styles from "./lab.module.css";
 
 export { BarList, LineChart } from "./chart";
+export { LiveRegion } from "./LiveRegion";
 export type { BarItem, LineChartProps, Series } from "./chart";
 
 /**

@@ -401,7 +401,7 @@ An error body is read by people outside your team. Three habits keep it safe:
 
 ## Hands-on
 
-Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers). You need JDK 25 and `curl`.
+Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers), with the changes from [configuration and profiles](/learn/spring-core/configuration-and-profiles) if you made them. The new `OrderController.java` replaces yours, so the controller no longer injects `OrderProperties`: a constraint's limit must be a compile-time constant, so the page-size cap is now `@Max(100)` in code and `orders.max-page-size` only feeds the startup log. If operations must tune the cap without a release, keep `OrderProperties` in the controller and throw a 400 when `size` exceeds it instead. You need JDK 25 and `curl`.
 
 1. Add the validation starter to `pom.xml`. Replace `CreateOrderRequest.java` and `OrderController.java` (its three blocks in order), and add `Sku.java`, `OrderNotFoundException.java`, `IllegalOrderStateException.java` and `ApiExceptionHandler.java` (its four blocks in order) from the sections above. Add the `cancel` method to `OrderService.java`.
 

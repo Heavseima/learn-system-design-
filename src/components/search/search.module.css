@@ -2,7 +2,7 @@
 /* Trigger: a quiet, square control in the bar with its shortcut written out. */
 .trigger {
   display: inline-flex; align-items: center; gap: var(--space-sm); min-height: 32px; padding: 0 var(--space-sm);
-  border: var(--rule-hair) solid var(--color-rule-2); border-radius: 0; background: transparent; color: var(--color-ink);
+  border: var(--rule-hair) solid var(--color-rule); border-radius: 0; background: transparent; color: var(--color-ink);
   font-family: var(--font-body); font-size: var(--text-xs); font-weight: 500; white-space: nowrap; cursor: pointer;
   transition: background-color var(--dur-micro) var(--ease-out), transform var(--dur-micro) var(--ease-out);
 }
@@ -63,4 +63,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .trigger, .close { transition: none; }
+}
+@media (pointer: coarse) {
+  .trigger, .close { min-height: 44px; }
 }

@@ -200,7 +200,7 @@ One gap remains. A crash after the commit and before `convertAndSend` loses the 
 
 ## Message listeners: acknowledgement, concurrency, retries, dead letters
 
-The listener model is the same across Spring's RabbitMQ, Kafka, JMS and SQS support: a container owns consumer threads, pulls messages, calls your method, and acknowledges when it returns. [Event-driven services with Kafka](/learn/spring-microservices/event-driven-with-kafka) applies it to Kafka in depth; here the broker is RabbitMQ, through `spring-boot-starter-rabbitmq` (Boot 4's name for the old AMQP starter).
+The listener model is the same across Spring's RabbitMQ, Kafka, JMS and SQS support: a container owns consumer threads, pulls messages, calls your method, and acknowledges when it returns. [Event-driven services with Kafka](/learn/spring-microservices/event-driven-with-kafka) applies it to Kafka in depth; here the broker is RabbitMQ, through `spring-boot-starter-rabbitmq`. In Boot 4.0 and 4.1 the RabbitMQ starter was still `spring-boot-starter-amqp`; in 4.2 that name now brings generic AMQP 1.0 support without `spring-rabbit`, so a project upgraded with the old starter loses `RabbitTemplate` and `@RabbitListener` support (checked against the 4.2.0 POMs on Maven Central).
 
 Declare the queues and a JSON converter in `MessagingConfig.java`. `RabbitAdmin` creates declared queues on the broker at startup:
 
@@ -355,7 +355,7 @@ class SchedulingConfig {
 
 ## Hands-on
 
-Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, Docker and `curl`. Run the service as a jar so you can kill it precisely.
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, Docker and `curl`. Run the service as a jar so you can kill it precisely. The `curl` commands send no credentials; if your copy has the security configuration from the earlier lessons, add `-H "Authorization: Bearer $TOKEN"` (or `-u alice:alice-pw`) to each one.
 
 1. Add `AsyncConfig.java`, `ConfirmationService.java` and the `OrderService.java` changes from the first section. Build and start:
 

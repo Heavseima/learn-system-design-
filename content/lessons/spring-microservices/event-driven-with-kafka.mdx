@@ -1,6 +1,6 @@
 export const reviewed = "2026-12";
 
-The order service now has a neighbour. Inventory must reserve stock for every order placed, and the team does not want checkout to fail because inventory is being deployed. The decision is made: orders publishes an `OrderPlaced` event to Kafka and inventory consumes it in its own time. Your job is to make that work, and to make it fail well: a consumer that throws must not lose the event, block the topic for an hour or retry forever.
+The order service now has a neighbour. Inventory must reserve stock for every order placed, and the team does not want checkout to fail because inventory is being deployed. The decision is made: orders publishes an `OrderPlaced` event to Kafka and inventory consumes it in its own time. Your job: make it work, and make it fail well.
 
 By the end you will have orders publishing to a real single-node Kafka broker in Docker, inventory consuming with three threads, and a broken consumer whose retries and dead-lettered records you can watch in the logs and on the topic. Written against Spring Boot 4.2 (Spring for Apache Kafka 4.2, Jackson 3.1), Apache Kafka 4.4 (broker image and client) and Java 25. It starts from [the order service](/learn/spring-core/rest-controllers) and adds a minimal inventory service beside it.
 
@@ -27,7 +27,7 @@ docker run -d --name kafka -p 9092:9092 \
   apache/kafka:4.4.0
 ```
 
-`KAFKA_ADVERTISED_LISTENERS` is the address the broker tells clients to reconnect to after their first contact. Get it wrong and the first connection succeeds and every later one fails. The replication-factor settings drop Kafka's internal topics from three copies to one, because there is one broker.
+`KAFKA_ADVERTISED_LISTENERS` is the address clients reconnect to after their first contact. The replication-factor settings drop Kafka's internal topics from three copies to one, because there is one broker.
 
 ## Publishing with KafkaTemplate
 
@@ -100,7 +100,7 @@ public class OrderEvents {
 
 **The key is the order id.** The default partitioner hashes the key, so every event about order 42 goes to the same partition and is consumed in the order it was written. Key by the aggregate whose events must stay ordered; a null key spreads records across partitions with no ordering between them.
 
-**`send` is asynchronous.** It appends to an in-memory batch and returns a `CompletableFuture`; the producer thread sends the batch after `linger.ms` (5 ms by default since Kafka 4.0). If you ignore the future, a broker outage shows up as nothing at all. The callback is where you learn the record's partition and offset, or that it never arrived.
+**`send` is asynchronous.** It appends to an in-memory batch and returns a `CompletableFuture`; the producer thread sends the batch after `linger.ms` (5 ms by default since Kafka 4.0). Ignore the future and a broker outage shows up as nothing at all.
 
 **Durability is on by default.** Since Kafka 3.0 the producer defaults to `acks=all` and `enable.idempotence=true`, still true in the 4.4 client: the leader waits for all in-sync replicas, and the broker discards a retried batch it has already written, so producer retries do not create duplicates. You see it in the log as `ProducerId set to 0 with epoch 0`. Setting `acks=1` or `max.in.flight.requests.per.connection` above 5 silently turns idempotence off.
 

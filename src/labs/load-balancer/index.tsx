@@ -1,7 +1,7 @@
 "use client";
 
 import { useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { BarList, LabShell, LineChart } from "@/components/lab";
+import { BarList, LabShell, LineChart, LiveRegion } from "@/components/lab";
 import { Button, Figure, Segmented, Select, Slider, Stat, Stats } from "@/components/ui";
 import { ALGORITHMS, compareAll, DEFAULTS, FRAMES, queueSeries, simulate, WORKERS, type Algorithm, type Frame, type LbInputs } from "./model";
 import styles from "./load-balancer.module.css";
@@ -211,14 +211,14 @@ export default function LoadBalancerLab() {
       ]}
       model="An illustrative simulation, not a benchmark: Poisson arrivals, lognormal service times, four workers and an unbounded first-in, first-out queue per server, a balancer that sees every server's live connection count instantly and never retries, and a dead server that refuses requests immediately. It leaves out network time, timeouts, retries, connection reuse and slow start."
     >
-      <div aria-live="polite" className={styles.block}>
+      <LiveRegion className={styles.block}>
         <Stats>
           <Stat label="p50 latency" value={ms(result.p50Ms)} />
           <Stat label="p99 latency" value={ms(result.p99Ms)} />
           <Stat label="Largest queue" value={result.maxQueue} unit="requests" />
           <Stat label="Failed" value={result.failed} unit={`of ${sim.requests}`} note={sim.serverDown ? `${result.sentToDead} sent to the dead server, ${result.lostInFlight} lost in flight` : "No server down"} />
         </Stats>
-      </div>
+      </LiveRegion>
 
       <div ref={stageRef} className={styles.block}>
         <Figure

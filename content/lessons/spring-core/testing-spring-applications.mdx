@@ -295,9 +295,14 @@ To find out how many contexts your suite starts, run `./mvnw test -Dlogging.leve
 
 An embedded database accepts SQL that Postgres rejects, and the reverse. Once the order service stores orders in Postgres ([JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories) gets it there), test against Postgres. Testcontainers starts a container in Docker for the test and removes it afterwards; Spring Boot's `@ServiceConnection` reads the container's host, port and credentials and defines the connection details bean that the `DataSource` auto-configuration uses, overriding any `spring.datasource.*` properties.
 
-That project needs, in `pom.xml` next to its JPA starter and Postgres driver:
+That project needs, in `pom.xml` next to its JPA starter and Postgres driver, the JPA test starter (in Boot 4 each slice lives in its own module, so `@DataJpaTest` does not compile without it) and the Testcontainers modules:
 
 ```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-jpa-test</artifactId>
+    <scope>test</scope>
+</dependency>
 <dependency>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-testcontainers</artifactId>
@@ -331,12 +336,12 @@ class TestcontainersConfiguration {
     @Bean
     @ServiceConnection
     PostgreSQLContainer postgres() {
-        return new PostgreSQLContainer("postgres:19");
+        return new PostgreSQLContainer("postgres:18");
     }
 }
 ```
 
-Pin the image to the major version production runs (PostgreSQL 19 was released in November 2026); `latest` changes under you. Any test that imports this configuration gets the container. A repository slice, in `PostgresSmokeTest.java`:
+Pin the image to the major version production runs, here the PostgreSQL 18 that the persistence lessons use (19 was released in November 2026); `latest` changes under you. Any test that imports this configuration gets the container. A repository slice, in `PostgresSmokeTest.java`:
 
 ```java
 package com.example.orders;
@@ -359,16 +364,16 @@ class PostgresSmokeTest {
     @Test
     void runsAgainstARealPostgres() {
         String version = jdbc.sql("select version()").query(String.class).single();
-        assertThat(version).startsWith("PostgreSQL 19");
+        assertThat(version).startsWith("PostgreSQL 18");
     }
 }
 ```
 
-`@DataJpaTest` would normally swap in an embedded database, but its default in Boot 4.2 (`Replace.NON_TEST`) leaves a connection defined by the test, such as this `@ServiceConnection`, in place, so no `@AutoConfigureTestDatabase` override is needed. The run logs `Container postgres:19 started` and the JDBC URL with a random host port.
+`@DataJpaTest` would normally swap in an embedded database, but its default in Boot 4.2 (`Replace.NON_TEST`) leaves a connection defined by the test, such as this `@ServiceConnection`, in place, so no `@AutoConfigureTestDatabase` override is needed. The run logs `Container postgres:18 started` and the JDBC URL with a random host port.
 
 ## Hands-on
 
-Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers). You need JDK 25. Docker is not needed: the Testcontainers section above is for the project that has Postgres.
+Start from the order service as [validation and error handling](/learn/spring-core/validation-and-error-handling) left it; the tests also pass on the plain [REST lesson](/learn/spring-core/rest-controllers) project. You need JDK 25. Docker is not needed: the Testcontainers section above is for the project that has Postgres.
 
 1. Create `OrderBuilder.java`, `OrderServiceTest.java`, `OrderControllerTest.java` (its two blocks in order) and `OrdersApiIntegrationTest.java` under `src/test/java/com/example/orders/`. The generated `OrdersApplicationTests.java` stays.
 
