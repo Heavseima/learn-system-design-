@@ -163,10 +163,10 @@ export const tracks: Track[] = [
       "What the framework does for you and how to build, configure and test a service with it.",
     lessons: [
       { slug: "how-spring-boot-works", title: "How Spring Boot works", summary: "Explain what the container, auto-configuration and starters do, so the framework stops being magic.", minutes: 15, level: "core" },
+      { slug: "rest-controllers", title: "Building REST APIs with Spring MVC", summary: "Write controllers, map requests to DTOs and return correct status codes and bodies.", minutes: 17, level: "core" },
       { slug: "project-setup-and-structure", title: "Project setup and structure", summary: "Create a project with Maven or Gradle and lay out packages so the codebase stays navigable as it grows.", minutes: 14, level: "core" },
       { slug: "dependency-injection", title: "Beans and dependency injection", summary: "Wire components with constructor injection and reason about scopes, lifecycle and configuration classes.", minutes: 16, level: "core" },
       { slug: "configuration-and-profiles", title: "Configuration, profiles and secrets", summary: "Bind typed configuration, switch behaviour per environment and keep secrets out of the repository.", minutes: 14, level: "core" },
-      { slug: "rest-controllers", title: "Building REST APIs with Spring MVC", summary: "Write controllers, map requests to DTOs and return correct status codes and bodies.", minutes: 17, level: "core" },
       { slug: "validation-and-error-handling", title: "Validation and error handling", summary: "Validate input with Bean Validation and return consistent problem responses from one place.", minutes: 15, level: "core" },
       { slug: "testing-spring-applications", title: "Testing Spring applications", summary: "Choose between unit, slice and full-context tests, and use Testcontainers for real dependencies.", minutes: 18, level: "core" },
     ],

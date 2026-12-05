@@ -196,32 +196,32 @@ Look at the sort, too. The existing list sorts by `id`, which is unique, so its 
 
 `offset 20000` does not jump anywhere. Postgres must produce the first 20,021 rows in order and discard 20,000 of them, so the cost grows with the page number. Rows inserted while a user pages also shift every later page, so they see duplicates. [Schema design and indexes](/learn/data/schema-and-indexes) explains the B-tree underneath; what matters here is that an index sorted the way you page lets the database start reading exactly where the last page ended.
 
-Keyset (or seek) pagination remembers the last row's sort key, `(created_at, id)`, and asks for rows strictly after it. Append the index that matches the filter and the sort to `schema.sql`:
+Keyset (or seek) pagination remembers the last row's sort key, `(created_at, id)`, and asks for rows strictly after it. The index from migration 2, `(customer_id, created_at desc)`, has neither the status nor the tie-breaker, so add one that matches the filter and the sort as `src/main/resources/db/migration/V4__add_customer_status_index.sql`:
 
 ```sql
-create index if not exists orders_customer_status_created
+create index orders_customer_status_created_idx
     on orders (customer_id, status, created_at desc, id desc);
 ```
+
+On a large production table, build it with `create index concurrently` in its own migration, as the migrations lesson's checklist says.
 
 <ArchDiagram
   title="Offset and keyset over the same index"
   nodes={[
     { id: "svc", label: "OrderService", kind: "service", col: 1, row: 2 },
     { id: "pg", label: "Postgres executor", kind: "database", col: 2, row: 2 },
-    { id: "idx", label: "Index (cust, status, time)", kind: "storage", col: 3, row: 1, note: "25,000 match" },
-    { id: "heap", label: "orders table", kind: "database", col: 3, row: 2, note: "1,000,000 rows" },
-    { id: "sort", label: "Sort and discard", kind: "worker", col: 2, row: 3, note: "20,021 rows" },
+    { id: "idx", label: "Index (cust, status, time)", kind: "storage", col: 3, row: 2, note: "25,000 match" },
+    { id: "skip", label: "Discard", kind: "worker", col: 2, row: 3, note: "20,000 entries" },
   ]}
   edges={[
     { from: "svc", to: "pg", label: "SQL", both: true },
-    { from: "pg", to: "idx", label: "descend, scan", via: "v", both: true },
-    { from: "pg", to: "heap", label: "fetch", both: true },
-    { from: "pg", to: "sort", label: "sort", both: true },
+    { from: "pg", to: "idx", label: "scan", both: true },
+    { from: "pg", to: "skip", label: "skip", both: true },
   ]}
   steps={[
-    { title: "Keyset, any page", text: "The row comparison is an index condition. Postgres descends the B-tree to the cursor's position, reads 21 entries and fetches 21 rows: 12 buffers and 0.05 ms in the hands-on, on page 1 or page 1,000.", path: ["svc", "pg", "idx", "pg", "heap", "pg", "svc"] },
-    { title: "Offset, first page", text: "With offset 0 the same index scan stops after 21 entries. Offset is fine near the start, which is why it survives code review.", path: ["svc", "pg", "idx", "pg", "heap", "pg", "svc"] },
-    { title: "Offset, page 1,000", text: "To skip 20,000 rows the planner reads all 25,000 matching entries, fetches 25,000 rows, sorts them and throws most away: 8,132 buffers and 26 ms, growing with every page.", path: ["svc", "pg", "idx", "pg", "heap", "pg", "sort", "pg", "svc"] },
+    { title: "Keyset, any page", text: "The row comparison is an index condition. Postgres descends the B-tree to the cursor's position and reads 21 entries: 5 buffers and 0.05 ms in the hands-on, on page 1 or page 1,000.", path: ["svc", "pg", "idx", "pg", "svc"] },
+    { title: "Offset, first page", text: "With offset 0 the same index scan stops after 21 entries. Offset is fine near the start, which is why it survives code review.", path: ["svc", "pg", "idx", "pg", "svc"] },
+    { title: "Offset, page 1,001", text: "To skip 20,000 rows Postgres reads 20,021 index entries in order and throws away all but 21: 221 buffers and 2.7 ms in the hands-on, growing with every page.", path: ["svc", "pg", "idx", "pg", "skip", "pg", "svc"] },
   ]}
   caption="Same index, same rows returned. Offset's cost grows with the page number; keyset's does not."
 />
@@ -230,14 +230,14 @@ Add the two keyset queries to `OrderRepository.java`:
 
 ```java
     @Query("""
-            select new com.example.orders.OrderSummary(o.id, o.customerId, o.status, o.total, o.createdAt)
+            select new com.example.orders.OrderSummary(o.id, o.customerId, o.status, o.createdAt)
             from Order o
             where o.customerId = :customerId and o.status = :status
             order by o.createdAt desc, o.id desc""")
     List<OrderSummary> firstPage(String customerId, Order.Status status, Limit limit);
 
     @Query("""
-            select new com.example.orders.OrderSummary(o.id, o.customerId, o.status, o.total, o.createdAt)
+            select new com.example.orders.OrderSummary(o.id, o.customerId, o.status, o.createdAt)
             from Order o
             where o.customerId = :customerId and o.status = :status
               and (o.createdAt, o.id) < (:createdAt, :id)
@@ -288,7 +288,7 @@ import java.util.List;
 public record OrderSlice(List<OrderSummary> items, String next) {}
 ```
 
-The service asks for one row more than the page, exactly as `Slice` does, and builds the next cursor from the last row it returns. Add this method to `OrderService.java`, before the closing brace, and add `import org.springframework.data.domain.Limit;`:
+The service asks for one row more than the page, as `Slice` does, and builds the next cursor from the last row it returns. Add this method to `OrderService.java`, before the closing brace, and add `import org.springframework.data.domain.Limit;`:
 
 ```java
     public OrderSlice search(String customerId, Order.Status status, String after, int size) {
@@ -308,10 +308,10 @@ The service asks for one row more than the page, exactly as `Slice` does, and bu
     }
 ```
 
-And the endpoint, in `OrderController.java`, before the closing brace. `params = "customerId"` routes `GET /orders?customerId=...` here and leaves plain `GET /orders` on the existing `list`:
+And the endpoint, in `OrderController.java`, before the closing brace. The JPA lesson's `recent` already answers `GET /orders?customerId=...`; Spring MVC prefers the mapping with more matching parameter conditions, so a request carrying both `customerId` and `status` comes here and the others keep their handlers:
 
 ```java
-    @GetMapping(params = "customerId")
+    @GetMapping(params = {"customerId", "status"})
     public OrderSlice search(@RequestParam String customerId,
                              @RequestParam Order.Status status,
                              @RequestParam(required = false) String after,
@@ -334,18 +334,11 @@ Cancelling 250,000 abandoned orders one entity at a time loads 250,000 objects t
 }
 ```
 
-The statement bypasses the persistence context, so any `Order` already loaded in the transaction keeps its old state. Tried in this service: load an order, run the update without `clearAutomatically`, call `findById` again, and you get the same instance still saying `NEW` while the row says `CANCELLED`. `clearAutomatically = true` empties the context after the update, so the next `findById` reads the row; `flushAutomatically = true` writes pending changes before it. Without a transaction the call fails with `InvalidDataAccessApiUsageException: No active transaction for update or delete query`. Bulk updates also skip entity callbacks and do not increment `@Version`.
+The statement bypasses the persistence context, so any `Order` already loaded in the transaction keeps its old state. Tried in this service: load an order, run the update without `clearAutomatically`, call `findById` again, and you get the same instance still saying `NEW` while the row says `CANCELLED`. `clearAutomatically = true` empties the context after the update, so the next `findById` reads the row; `flushAutomatically = true` writes pending changes before it. Without a transaction the call fails with `InvalidDataAccessApiUsageException: No active transaction for update or delete query`. Bulk updates also skip entity callbacks and do not increment `Order`'s `@Version` (Hibernate's `update versioned Order o ...` does), so a concurrent optimistic writer will not notice them.
 
 ## Reading the SQL Hibernate sends, and the plan Postgres picks
 
-Never guess what a repository method does. Two log categories show every statement and every bound value:
-
-```properties
-logging.level.org.hibernate.SQL=debug
-logging.level.org.hibernate.orm.jdbc.bind=trace
-```
-
-Prefer these to `spring.jpa.show-sql=true`, which prints to standard output, bypasses your logging configuration and never shows parameters. Then copy a statement into `psql` and prefix it with `EXPLAIN (ANALYZE, BUFFERS)`. `ANALYZE` runs the query and reports real rows and times; `BUFFERS` reports the 8 KB pages touched, the number that grows with data while timings bounce with the cache. `EXPLAIN ANALYZE` executes the statement, so wrap an `update` in `begin` and `rollback`.
+Never guess what a repository method does. The two log categories the JPA lesson turned on, `org.hibernate.SQL` at `debug` and `org.hibernate.orm.jdbc.bind` at `trace`, show every statement and every bound value. Prefer them to `spring.jpa.show-sql=true`, which prints to standard output, bypasses your logging configuration and never shows parameters. Then copy a statement into `psql` and prefix it with `EXPLAIN (ANALYZE, BUFFERS)`. `ANALYZE` runs the query and reports real rows and times; `BUFFERS` reports the 8 KB pages touched, the number that grows with data while timings bounce with the cache. `EXPLAIN ANALYZE` executes the statement, so wrap an `update` in `begin` and `rollback`.
 
 <Callout kind="production">
 Read plans against production-sized data. On a table of 500 rows every query is a sequential scan finishing in 0.1 ms, and the plan you ship is not the plan you tested. Seed a million rows locally, as the hands-on does, or read plans on a staging copy.
@@ -353,195 +346,28 @@ Read plans against production-sized data. On a table of 500 rows every query is 
 
 ## Hands-on
 
-You need JDK 25, Docker and the order service from the [REST controllers lesson](/learn/spring-core/rest-controllers). Allow 25 minutes.
+You need JDK 25, Docker, and the service and `orders-db` container from [database migrations](/learn/spring-data/database-migrations). Allow 25 minutes.
 
-1. Start Postgres 19:
+1. Create the files from the sections: the new top of `OrderRepository.java` and the methods each section adds, `V4__add_customer_status_index.sql`, `OrderSpecifications.java`, `OrderReports.java`, `OrderView.java`, `OrderSummary.java`, `OrderCursor.java`, `OrderSlice.java`, `search` in `OrderService.java` and `search` in `OrderController.java`.
 
-```bash
-docker run -d --name orders-db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders -p 5432:5432 postgres:19
-```
+2. Start the database if it is stopped (`docker start orders-db`), then the service with `./mvnw spring-boot:run`. Flyway logs `Migrating schema "public" to version "4 - add customer status index"`.
 
-Give it a few seconds to initialise before starting the service, or the first start fails with `Failed to obtain JDBC Connection`.
-
-2. Starting point. Add JPA and the driver to `pom.xml`, inside `<dependencies>`:
-
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-data-jpa</artifactId>
-</dependency>
-<dependency>
-    <groupId>org.postgresql</groupId>
-    <artifactId>postgresql</artifactId>
-    <scope>runtime</scope>
-</dependency>
-```
-
-Replace `src/main/resources/application.properties` with this. Hibernate validates the mapping against the schema that `schema.sql` creates; [database migrations](/learn/spring-data/database-migrations) replaces `schema.sql` with Flyway:
-
-```properties
-spring.application.name=orders
-spring.datasource.url=jdbc:postgresql://localhost:5432/orders
-spring.datasource.username=orders
-spring.datasource.password=orders
-spring.sql.init.mode=always
-spring.jpa.hibernate.ddl-auto=validate
-spring.jpa.open-in-view=false
-logging.level.org.hibernate.SQL=debug
-```
-
-Create `src/main/resources/schema.sql`, then append the index from the keyset section:
-
-```sql
-create sequence if not exists orders_seq increment by 50;
-
-create table if not exists orders (
-    id          bigint primary key,
-    customer_id varchar(64)   not null,
-    status      varchar(16)   not null,
-    total       numeric(12,2) not null,
-    created_at  timestamptz   not null
-);
-
-create table if not exists line_items (
-    order_id   bigint        not null references orders (id),
-    sku        varchar(64)   not null,
-    quantity   int           not null,
-    unit_price numeric(12,2) not null
-);
-
-create index if not exists line_items_order_id on line_items (order_id);
-```
-
-3. Replace the REST lesson's `Order` record with an entity in `Order.java`. The accessors keep the record's names, so `OrderResponse` and `CreateOrderRequest` compile unchanged. The total is stored, because a list should not sum line items per row. Line items are loaded eagerly only so the existing controller works with open-in-view off; the relationships lesson shows better fetch plans:
-
-```java
-package com.example.orders;
-
-import java.math.BigDecimal;
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
-
-import jakarta.persistence.*;
-
-@Entity
-@Table(name = "orders")
-public class Order {
-
-    public enum Status { NEW, PAID, SHIPPED, CANCELLED }
-
-    @Embeddable
-    public record LineItem(String sku, int quantity, BigDecimal unitPrice) {}
-
-    @Id
-    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "orders_seq")
-    @SequenceGenerator(name = "orders_seq", allocationSize = 50)
-    private Long id;
-    private String customerId;
-    @Enumerated(EnumType.STRING)
-    private Status status;
-    private BigDecimal total;
-    private Instant createdAt;
-    @ElementCollection(fetch = FetchType.EAGER)
-    @CollectionTable(name = "line_items", joinColumns = @JoinColumn(name = "order_id"))
-    private List<LineItem> lineItems = new ArrayList<>();
-```
-
-The rest of the same class:
-
-```java
-    protected Order() {}
-
-    public Order(String customerId, List<LineItem> lineItems) {
-        this.customerId = customerId;
-        this.status = Status.NEW;
-        this.createdAt = Instant.now();
-        this.lineItems.addAll(lineItems);
-        this.total = lineItems.stream()
-                .map(li -> li.unitPrice().multiply(BigDecimal.valueOf(li.quantity())))
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-    }
-
-    public Long id() { return id; }
-    public String customerId() { return customerId; }
-    public Status status() { return status; }
-    public BigDecimal total() { return total; }
-    public Instant createdAt() { return createdAt; }
-    public List<LineItem> lineItems() { return lineItems; }
-}
-```
-
-4. Delete `InMemoryOrderRepository.java`. Replace `OrderService.java` with this version, which keeps the controller's method signatures on top of Spring Data, then add `search` from the keyset section:
-
-```java
-package com.example.orders;
-
-import java.util.List;
-import java.util.Optional;
-
-import org.springframework.data.domain.PageRequest;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-@Service
-@Transactional(readOnly = true)
-public class OrderService {
-
-    private final OrderRepository orders;
-
-    public OrderService(OrderRepository orders) {
-        this.orders = orders;
-    }
-
-    @Transactional
-    public Order place(String customerId, List<Order.LineItem> lineItems) {
-        return orders.save(new Order(customerId, lineItems));
-    }
-```
-
-The rest of the same class:
-
-```java
-    public Optional<Order> find(long id) {
-        return orders.findById(id);
-    }
-
-    public List<Order> list(int page, int size) {
-        return orders.findAll(PageRequest.of(page, size)).getContent();
-    }
-
-    public long count() {
-        return orders.count();
-    }
-
-    @Transactional
-    public boolean delete(long id) {
-        if (!orders.existsById(id)) return false;
-        orders.deleteById(id);
-        return true;
-    }
-}
-```
-
-5. Create the remaining files from the sections: `OrderRepository.java` (its five blocks in order), `OrderSpecifications.java`, `OrderReports.java`, `OrderView.java`, `OrderSummary.java`, `OrderCursor.java`, `OrderSlice.java`, and the `search` method in `OrderController.java`. Start the service with `./mvnw spring-boot:run`.
-
-6. Load a million orders across ten customers, a second apart, so every (customer, status) pair has 25,000 rows:
+3. Replace the orders from earlier lessons with a million, across ten customers and a second apart, so every (customer, status) pair has 25,000 rows. `vacuum analyze` refreshes the planner's statistics and the visibility map, which decides whether Postgres may answer from the index alone:
 
 ```bash
 docker exec -i orders-db psql -U orders -d orders <<'SQL'
-insert into orders (id, customer_id, status, total, created_at)
-select g, 'c-' || (g % 10),
+truncate order_line_items, orders;
+insert into orders (id, version, customer_id, status, created_at)
+select g, 0, 'c-' || (g % 10),
        (array['NEW','PAID','SHIPPED','CANCELLED'])[1 + (g / 10) % 4],
-       (g % 500) + 0.99,
        timestamptz '2026-11-01 00:00:00+00' + g * interval '1 second'
 from generate_series(1, 1000000) as g;
 select setval('orders_seq', 1000001);
-analyze orders;
+vacuum analyze orders;
 SQL
 ```
 
-7. Fetch the newest three paid orders for `c-2`, then pass the returned `next` to get the following three:
+4. Fetch the newest three paid orders for `c-2`, then pass the returned `next` to get the following three:
 
 ```bash
 curl 'localhost:8080/orders?customerId=c-2&status=PAID&size=3'
@@ -551,20 +377,20 @@ curl 'localhost:8080/orders?customerId=c-2&status=PAID&size=3&after=MjAyNi0xMS0x
 The seed is deterministic, so you should see exactly these two bodies:
 
 ```text
-{"items":[{"id":999972,"customerId":"c-2","status":"PAID","total":472.99,"createdAt":"2026-11-12T13:46:12Z"},{"id":999932,"customerId":"c-2","status":"PAID","total":432.99,"createdAt":"2026-11-12T13:45:32Z"},{"id":999892,"customerId":"c-2","status":"PAID","total":392.99,"createdAt":"2026-11-12T13:44:52Z"}],"next":"MjAyNi0xMS0xMlQxMzo0NDo1Mlp8OTk5ODky"}
-{"items":[{"id":999852,"customerId":"c-2","status":"PAID","total":352.99,"createdAt":"2026-11-12T13:44:12Z"},{"id":999812,"customerId":"c-2","status":"PAID","total":312.99,"createdAt":"2026-11-12T13:43:32Z"},{"id":999772,"customerId":"c-2","status":"PAID","total":272.99,"createdAt":"2026-11-12T13:42:52Z"}],"next":"MjAyNi0xMS0xMlQxMzo0Mjo1Mlp8OTk5Nzcy"}
+{"items":[{"id":999972,"customerId":"c-2","status":"PAID","createdAt":"2026-11-12T13:46:12Z"},{"id":999932,"customerId":"c-2","status":"PAID","createdAt":"2026-11-12T13:45:32Z"},{"id":999892,"customerId":"c-2","status":"PAID","createdAt":"2026-11-12T13:44:52Z"}],"next":"MjAyNi0xMS0xMlQxMzo0NDo1Mlp8OTk5ODky"}
+{"items":[{"id":999852,"customerId":"c-2","status":"PAID","createdAt":"2026-11-12T13:44:12Z"},{"id":999812,"customerId":"c-2","status":"PAID","createdAt":"2026-11-12T13:43:32Z"},{"id":999772,"customerId":"c-2","status":"PAID","createdAt":"2026-11-12T13:42:52Z"}],"next":"MjAyNi0xMS0xMlQxMzo0Mjo1Mlp8OTk5Nzcy"}
 ```
 
 The service log shows the two statements. The second carries the row comparison, and nothing counts:
 
 ```text
-org.hibernate.SQL : select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.total,o1_0.created_at from orders o1_0 where o1_0.customer_id=? and o1_0.status=? order by o1_0.created_at desc,o1_0.id desc fetch first ? rows only
-org.hibernate.SQL : select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.total,o1_0.created_at from orders o1_0 where o1_0.customer_id=? and o1_0.status=? and (o1_0.created_at,o1_0.id)<(?,?) order by o1_0.created_at desc,o1_0.id desc fetch first ? rows only
+org.hibernate.SQL : select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.created_at from orders o1_0 where o1_0.customer_id=? and o1_0.status=? order by o1_0.created_at desc,o1_0.id desc fetch first ? rows only
+org.hibernate.SQL : select o1_0.id,o1_0.customer_id,o1_0.status,o1_0.created_at from orders o1_0 where o1_0.customer_id=? and o1_0.status=? and (o1_0.created_at,o1_0.id)<(?,?) order by o1_0.created_at desc,o1_0.id desc fetch first ? rows only
 ```
 
-Restart with `--logging.level.org.hibernate.orm.jdbc.bind=trace` to see the values, ending with `binding parameter (5:INTEGER) <- [4]`: the page size plus one. For contrast, `curl 'localhost:8080/orders?size=3'` on the original list endpoint logs an unordered select, three line-item selects and two counts.
+The JPA lesson's bind logging shows `binding parameter (5:INTEGER) <- [4]` on the second: the page size plus one. For contrast, `curl 'localhost:8080/orders?size=3'` on the existing list logs its three statements, including `select count(*) from orders o1_0` over all million rows.
 
-8. Compare the plans for page 1,001 by offset and by keyset:
+5. Compare the plans for page 1,001 by offset and by keyset:
 
 ```bash
 docker exec -it orders-db psql -U orders -d orders
@@ -572,12 +398,12 @@ docker exec -it orders-db psql -U orders -d orders
 
 ```sql
 explain (analyze, buffers, costs off)
-select id, customer_id, status, total, created_at from orders
+select id, customer_id, status, created_at from orders
 where customer_id = 'c-2' and status = 'PAID'
 order by created_at desc, id desc offset 20000 limit 21;
 
 explain (analyze, buffers, costs off)
-select id, customer_id, status, total, created_at from orders
+select id, customer_id, status, created_at from orders
 where customer_id = 'c-2' and status = 'PAID'
   and (created_at, id) < ('2026-11-03 07:33:32+00', 200012)
 order by created_at desc, id desc limit 21;
@@ -586,22 +412,22 @@ order by created_at desc, id desc limit 21;
 The cursor values are the 20,000th row of the offset query. The plans, trimmed to the lines that matter:
 
 ```text
- Limit (actual time=25.744..25.746 rows=21.00 loops=1)
-   Buffers: shared hit=8078 read=54
-   ->  Sort (actual time=25.008..25.410 rows=20021.00 loops=1)
-         Sort Key: created_at DESC, id DESC
-         ->  Bitmap Heap Scan on orders (actual time=6.459..21.354 rows=25000.00 loops=1)
-               ->  Bitmap Index Scan on orders_customer_status_created (actual time=5.240..5.240 rows=25000.00 loops=1)
- Execution Time: 25.940 ms
+ Limit (actual time=2.658..2.664 rows=21.00 loops=1)
+   Buffers: shared hit=221
+   ->  Index Only Scan using orders_customer_status_created_idx on orders (actual time=0.037..2.166 rows=20021.00 loops=1)
+         Index Cond: ((customer_id = 'c-2'::text) AND (status = 'PAID'::text))
+         Heap Fetches: 0
+ Execution Time: 2.684 ms
 
- Limit (actual time=0.014..0.026 rows=21.00 loops=1)
-   Buffers: shared hit=12
-   ->  Index Scan using orders_customer_status_created on orders (actual time=0.013..0.024 rows=21.00 loops=1)
-         Index Cond: (((customer_id)::text = 'c-2'::text) AND ((status)::text = 'PAID'::text) AND (ROW(created_at, id) < ROW('2026-11-03 07:33:32+00'::timestamp with time zone, 200012)))
- Execution Time: 0.054 ms
+ Limit (actual time=0.018..0.027 rows=21.00 loops=1)
+   Buffers: shared hit=5
+   ->  Index Only Scan using orders_customer_status_created_idx on orders (actual time=0.017..0.026 rows=21.00 loops=1)
+         Index Cond: ((customer_id = 'c-2'::text) AND (status = 'PAID'::text) AND (ROW(created_at, id) < ROW('2026-11-03 07:33:32+00'::timestamp with time zone, 200012)))
+         Heap Fetches: 0
+ Execution Time: 0.049 ms
 ```
 
-Your times will differ; the buffer counts (8,132 against 12) will be close. Type `\q` to leave `psql`, then stop and remove the database with `docker rm -f orders-db`.
+Both use the same index, and every selected column is in it, so neither touches the table. The offset plan still reads 20,021 entries to return 21. These times were measured on one development machine and yours will differ; the row and buffer counts will be close. Skip the `vacuum` and the planner may choose a bitmap heap scan and a sort instead: on the same data that read 9,365 buffers. Type `\q` to leave `psql`.
 
 ## Common mistakes
 
@@ -664,15 +490,15 @@ Your times will differ; the buffer counts (8,132 against 12) will be close. Type
       why: "The bulk update bypasses the persistence context, and findById answers from it first. clearAutomatically = true empties the context so the next read goes to the row.",
     },
     {
-      q: "EXPLAIN ANALYZE for offset 20000 limit 21 shows a Bitmap Heap Scan of 25,000 rows followed by a Sort. The same query with offset 0 shows an Index Scan. Why did the plan change?",
+      q: "The offset query for page 1,001 and the keyset query for the same page both show an Index Only Scan on the same index with Heap Fetches: 0. Offset reads 221 buffers, keyset 5. Why?",
       options: [
-        "Statistics are stale and ANALYZE would fix it",
-        "The index does not cover the sort order",
-        "Offset must produce 20,021 ordered rows, so the planner judged reading all matches and sorting cheaper than walking the index",
-        "Postgres never uses an index with OFFSET",
+        "The keyset result was served from the buffer cache",
+        "Offset fetches a table row for every entry it skips",
+        "Offset forces a sort that keyset avoids",
+        "Offset reads 20,021 index entries in order and discards 20,000; the row comparison starts the keyset scan at the cursor",
       ],
-      answer: 2,
-      why: "Both plans use the same index; at a large offset nearly all matching rows are needed anyway. The cost grows with the offset either way, which is what keyset avoids.",
+      answer: 3,
+      why: "Both plans read only the index, and neither sorts, because the index is already in the requested order. The difference is where the scan starts: offset always starts at the first matching entry, so its cost grows with the page number.",
     },
   ]}
 />

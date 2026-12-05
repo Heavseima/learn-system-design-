@@ -45,7 +45,7 @@ Record your decisions as you go (entity shape, where the cancel rule lives, erro
     { id: "rule-in-domain", text: "The only-NEW rule is enforced in the domain or service code, so any caller of the service gets the same 409, not only the controller" },
     { id: "flyway-owns-schema", text: "select * from flyway_schema_history shows V1 with success true, and spring.jpa.hibernate.ddl-auto is validate" },
     { id: "tests-one-command", text: "./mvnw test passes with Docker running and no local Postgres, and the output lists a unit test, a slice test and a Testcontainers test" },
-    { id: "health", text: "GET /actuator/health returns 200 UP and /actuator/health/readiness exists; with Postgres stopped, /actuator/health returns 503 DOWN" },
+    { id: "health", text: "GET /actuator/health returns 200 UP, /actuator/health/liveness and /actuator/health/readiness both return 200; with Postgres stopped, /actuator/health returns 503 DOWN" },
     { id: "non-root-image", text: "docker exec on the running container with id prints a uid other than 0, and docker history --no-trunc on the image contains no database password" },
   ]}
 />
@@ -54,7 +54,7 @@ Record your decisions as you go (entity shape, where the cancel rule lives, erro
 
 <ModelAnswer>
 
-Written against Spring Boot 4.2.0 (Spring Framework 7.1, Hibernate ORM 7.4, Flyway 12.11, Testcontainers 2.0) on Java 25, with `postgres:18-alpine` and `eclipse-temurin:25-jre-alpine`, and built and run as shown in December 2026.
+Written against Spring Boot 4.2.0 (Spring Framework 7.1, Hibernate ORM 7.4, Flyway 12.11, Testcontainers 2.0) on Java 25, with `postgres:18-alpine` and `eclipse-temurin:25-jre`, and built and run as shown in December 2026.
 
 <ArchDiagram
   title="The order service and what proves it works"
@@ -120,10 +120,9 @@ spring.datasource.password=${DB_PASSWORD:orders}
 spring.jpa.hibernate.ddl-auto=validate
 spring.jpa.open-in-view=false
 spring.jpa.properties.hibernate.default_batch_fetch_size=50
-management.endpoint.health.probes.enabled=true
 ```
 
-`validate` makes startup fail if an entity and the migrated schema disagree, which is the cheapest place to find out. `open-in-view=false` forces mapping to response records inside the transaction. `default_batch_fetch_size` makes a page of 20 orders load its line items in one extra query instead of 20, without the in-memory paging Hibernate falls back to when you join-fetch a collection under a page limit. Probes are switched on explicitly because Boot enables them by default only when it detects Kubernetes.
+`validate` makes startup fail if an entity and the migrated schema disagree, which is the cheapest place to find out. `open-in-view=false` forces mapping to response records inside the transaction. `default_batch_fetch_size` makes a page of 20 orders load its line items in one extra query instead of 20, without the in-memory paging Hibernate falls back to when you join-fetch a collection under a page limit. No property is needed for the probes: since Spring Boot 4.0 `management.endpoint.health.probes.enabled` defaults to `true`, so `/actuator/health/liveness` and `/actuator/health/readiness` exist outside Kubernetes too.
 
 ### The rule lives on the entity
 
@@ -138,7 +137,20 @@ The entity is mapped as in [the JPA lesson](/learn/spring-data/jpa-and-repositor
     }
 ```
 
-Putting it on the entity rather than in the controller means a message listener or batch job that cancels through the service gets the same refusal. The service method, in `OrderService.java`, has no `save` call: dirty checking writes the `UPDATE` at commit, and `@Version` adds `and version=?`, so two concurrent cancels cannot both succeed.
+An entity that has not been saved yet has a `null` id, so the exception takes the id as `Long`, not the `long` of [validation and error handling](/learn/spring-core/validation-and-error-handling); with `long`, the plain unit test below gets a `NullPointerException` from unboxing instead of the exception it expects. In `IllegalOrderStateException.java`:
+
+```java
+package com.example.orders;
+
+public class IllegalOrderStateException extends RuntimeException {
+
+    public IllegalOrderStateException(Long id, Order.Status from, Order.Status to) {
+        super("Order %s is %s and cannot become %s".formatted(id, from, to));
+    }
+}
+```
+
+Putting the rule on the entity rather than in the controller means a message listener or batch job that cancels through the service gets the same refusal. The service method, in `OrderService.java`, has no `save` call: dirty checking writes the `UPDATE` at commit, and `@Version` adds `and version=?`, so two concurrent cancels cannot both succeed.
 
 ```java
     @Transactional
@@ -212,7 +224,7 @@ And the test body, in `OrderApiIntegrationTest.java` (annotated `@SpringBootTest
     }
 ```
 
-Because Flyway runs at startup against the container, this test also proves the migration applies and that `validate` accepts the entities. `./mvnw test` ends with:
+Because Flyway runs at startup against the container, this test also proves the migration applies and that `validate` accepts the entities. Delete the `OrdersApplicationTests` that Initializr generated (its context test is covered by this one) and replace the generated `TestcontainersConfiguration`, which uses `postgres:latest`. `./mvnw test` then ends with:
 
 ```text
 [INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- in com.example.orders.OrderTest
@@ -230,7 +242,7 @@ In `Dockerfile`:
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-FROM eclipse-temurin:25-jdk-alpine AS build
+FROM eclipse-temurin:25-jdk AS build
 WORKDIR /src
 COPY .mvn .mvn
 COPY mvnw pom.xml ./
@@ -239,27 +251,26 @@ COPY src src
 RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests \
  && java -Djarmode=tools -jar target/orders-0.0.1-SNAPSHOT.jar extract --layers --launcher --destination /extracted
 
-FROM eclipse-temurin:25-jre-alpine
-RUN addgroup -S app && adduser -S -G app -u 10001 app
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 COPY --from=build /extracted/dependencies/ ./
 COPY --from=build /extracted/spring-boot-loader/ ./
 COPY --from=build /extracted/snapshot-dependencies/ ./
 COPY --from=build /extracted/application/ ./
-USER 10001
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "org.springframework.boot.loader.launch.JarLauncher"]
 ```
 
-Add a `.dockerignore` containing `target` and `.git`. The build skips tests because Testcontainers needs a Docker daemon the builder does not have; the tests run as their own pipeline step before the image is built. The layer extraction puts dependencies, which change rarely, in layers below your classes, so a code change pushes a few hundred kilobytes rather than the whole jar. A numeric `USER` lets Kubernetes verify `runAsNonRoot` without reading `/etc/passwd`.
+Add a `.dockerignore` containing `target` and `.git`. The build skips tests because Testcontainers needs a Docker daemon the builder does not have; the tests run as their own pipeline step before the image is built. The layer extraction puts dependencies, which change rarely, in layers below your classes, so a code change pushes a few hundred kilobytes rather than the whole jar. A numeric `USER 10001:10001` lets Kubernetes verify `runAsNonRoot` without reading `/etc/passwd`, and needs no user created in the image: the files stay owned by root and readable, so the process cannot rewrite its own code.
 
 ### Run it and check the rubric
 
 ```bash
 docker network create orders-net
 docker run -d --name orders-db --network orders-net -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders postgres:18-alpine
-docker build -t orders:1 .
-docker run -d --name orders --network orders-net -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://orders-db:5432/orders -e DB_PASSWORD=orders orders:1
+docker build -t orders:1.0.0 .
+docker run -d --name orders --network orders-net -p 127.0.0.1:8080:8080 -e SPRING_DATASOURCE_URL=jdbc:postgresql://orders-db:5432/orders -e DB_PASSWORD=orders orders:1.0.0
 curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"","items":[{"sku":"BOOK-1","quantity":0,"unitPrice":12.50}]}'
 ```
 
@@ -295,11 +306,13 @@ curl -s -o /dev/null -w '%{http_code}\n' 'localhost:8080/orders?size=500'
 docker exec orders-db psql -U orders -d orders -c 'select version, description, success from flyway_schema_history'
 docker exec orders id
 curl -s localhost:8080/actuator/health
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/actuator/health/liveness
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/actuator/health/readiness
 docker stop orders-db
 curl -s -w ' %{http_code}\n' localhost:8080/actuator/health
 ```
 
-The 404 is a problem body with `"title":"Order not found"`, the oversized page is `400`, the history table holds one row (`1 | create orders | t`), `id` prints `uid=10001(app)`, and health goes from `{"groups":["liveness","readiness"],"status":"UP"}` to the same body with `"status":"DOWN"` and `503` once the database is stopped. Clean up with `docker rm -f orders orders-db` and `docker network rm orders-net`.
+The 404 is a problem body with `"title":"Order not found"`, the oversized page is `400`, the history table holds one row (`1 | create orders | t`), `id` prints `uid=10001(10001) gid=10001(10001) groups=10001(10001)` (plus a warning on stderr that the ids have no name, which is expected), and health goes from `{"groups":["liveness","readiness"],"status":"UP"}` (with both probe paths answering 200) to the same body with `"status":"DOWN"` and `503` once the database is stopped. Clean up with `docker rm -f orders orders-db` and `docker network rm orders-net`.
 
 ### Where reasonable engineers differ
 

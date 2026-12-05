@@ -31,7 +31,8 @@ const R = 176;
 const angle = (position: number) => (position / RING) * 2 * Math.PI - Math.PI / 2;
 const at = (position: number, radius: number) => {
   const a = angle(position);
-  return [C + radius * Math.cos(a), C + radius * Math.sin(a)] as const;
+  // Rounded: Math.cos/sin can differ in the last bit between the server and the browser, which breaks hydration.
+  return [Math.round((C + radius * Math.cos(a)) * 100) / 100, Math.round((C + radius * Math.sin(a)) * 100) / 100] as const;
 };
 
 function RingDrawing({ ring, highlight, keys, moved, nodes, vnodes }: { ring: Token[]; highlight: string; keys: Uint32Array; moved: Uint8Array; nodes: number; vnodes: number }) {

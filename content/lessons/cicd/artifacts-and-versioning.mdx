@@ -21,7 +21,7 @@ The fix is a rule: configuration that differs per environment lives in the envir
   nodes={[
     { id: "git", label: "Git tag v1.0.0", kind: "client", col: 1, row: 2 },
     { id: "ci", label: "CI build", kind: "worker", col: 2, row: 2, note: "runs once" },
-    { id: "registry", label: "Registry", kind: "storage", col: 3, row: 2, note: "sha256:6f12c0d7" },
+    { id: "registry", label: "Registry", kind: "storage", col: 3, row: 2, note: "sha256:943f3fe1" },
     { id: "staging", label: "Staging", kind: "service", col: 4, row: 1, note: "tag staging" },
     { id: "prod", label: "Production", kind: "service", col: 4, row: 3, note: "tag prod" },
   ]}
@@ -44,7 +44,7 @@ The fix is a rule: configuration that differs per environment lives in the envir
 
 A container image is a manifest (JSON listing a config and layers), and its **digest** is the SHA-256 of that manifest. Change one byte in one layer and the digest changes. A **tag** is a name the registry maps to a digest, and anyone with push rights can move it. `latest` is just a tag that `docker` uses when you give none; it means "whatever was pushed last under this name", not "newest release".
 
-So humans and pipelines use tags to find an image, and deployments record the digest to pin it: `localhost:5000/orders@sha256:6f12...` can only ever mean one image. The hands-on shows three tags pushed for one build, all answering with the same digest, and then `main` moving to a new digest while `1.0.0` stays where it was.
+So humans and pipelines use tags to find an image, and deployments record the digest to pin it. In the track's pipeline the image is `ghcr.io/<owner>/orders`, tagged `sha-` plus the short commit hash on every push and `1.0.0` on a release tag; the hands-on uses a local registry instead: `localhost:5000/orders@sha256:943f...` can only ever mean one image. The hands-on shows three tags pushed for one build, all answering with the same digest, and then `main` moving to a new digest while `1.0.0` stays where it was.
 
 <Callout kind="production">
 Some registries, Amazon ECR and Google Artifact Registry among them, can make tags immutable. Turn that on for release tags so `1.0.0` cannot be overwritten, and deploy by digest anyway.
@@ -58,10 +58,10 @@ A version is a promise to whoever reads it. Pick the scheme by who that is.
 | --- | --- | --- | --- |
 | Semantic versioning | `1.0.0` | MAJOR breaks the public API, MINOR adds compatible features, PATCH fixes bugs compatibly | Others depend on your interface: libraries, public APIs, client SDKs |
 | Calendar versioning | `2026.12.1` | When it was released, and how old a deployment is | Applications released on a schedule, where age matters more than compatibility |
-| Commit SHA | `sha-c3199e0` | Exactly which source it came from | Every build of a continuously deployed service |
+| Commit SHA | `sha-254b406` | Exactly which source it came from | Every build of a continuously deployed service |
 | `git describe` | `1.0.0-1-gcda1c42` | Nearest release tag, commits since, and the commit | Builds between releases, readable and traceable |
 
-Semantic Versioning 2.0.0 is precise about its rules: once `1.0.0` is released its contents must not change, any change needs a new version, and versions below `1.0.0` make no compatibility promise at all. For an internal service deployed many times a day, nobody consumes the MAJOR.MINOR promise; the commit SHA tag is what operators need, and a semver tag is added when the team cuts a release. The order service uses both.
+Semantic Versioning 2.0.0 is precise about its rules: once a version such as `1.0.0` is released its contents must not change, any change needs a new version, and versions below `1.0.0` make no compatibility promise at all. For an internal service deployed many times a day, nobody consumes the MAJOR.MINOR promise; the commit SHA tag is what operators need, and a semver tag is added when the team cuts a release. The order service uses both.
 
 ## Generating the version from Git and stamping it into the build
 
@@ -159,9 +159,9 @@ docker push --all-tags localhost:5000/orders
 The last lines of the push output give the digest per tag. Your digest and hash will differ; the point is that they match:
 
 ```text
-1.0.0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
-main: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
-sha-c3199e0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 size: 856
+1.0.0: digest: sha256:943f3fe196a103b9cc178813a48ec6133fa82a0ffd2a1c4cb38816ba03fe4ef6 size: 856
+main: digest: sha256:943f3fe196a103b9cc178813a48ec6133fa82a0ffd2a1c4cb38816ba03fe4ef6 size: 856
+sha-254b406: digest: sha256:943f3fe196a103b9cc178813a48ec6133fa82a0ffd2a1c4cb38816ba03fe4ef6 size: 856
 ```
 
 4. Ask the registry itself what a tag points to. The `Accept` header asks for an image index or manifest; the registry returns the digest in a header:
@@ -170,17 +170,17 @@ sha-c3199e0: digest: sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6
 curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json' -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:5000/v2/orders/manifests/1.0.0
 ```
 
-Among the headers you should see `Docker-Content-Digest: sha256:6f12c0d7...`, the same value.
+Among the headers you should see `Docker-Content-Digest: sha256:943f3fe1...`, the same value.
 
 5. Run by digest (paste yours) and ask the service its version:
 
 ```bash
-docker run -d --name orders -p 8080:8080 localhost:5000/orders@sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18
+docker run -d --name orders -p 8080:8080 localhost:5000/orders@sha256:943f3fe196a103b9cc178813a48ec6133fa82a0ffd2a1c4cb38816ba03fe4ef6
 curl localhost:8080/actuator/info
 ```
 
 ```text
-{"build":{"artifact":"orders","name":"orders","time":"2026-12-05T18:21:47Z","version":"1.0.0","group":"com.example"}}
+{"build":{"artifact":"orders","name":"orders","time":"2026-12-05T19:30:51Z","version":"1.0.0","group":"com.example"}}
 ```
 
 `time` is your commit time in UTC. Run `docker rm -f orders` when done.
@@ -197,14 +197,14 @@ docker tag "orders:${VERSION#v}" localhost:5000/orders:main
 docker push localhost:5000/orders:main
 ```
 
-`VERSION` is now `v1.0.0-1-g` plus a hash, and the push reports a new digest for `main`. Repeat the `curl -sI` from step 4 for `1.0.0` and for `main`: `1.0.0` still answers `sha256:6f12...`, while `main` answers the new digest (`sha256:ec60879d...` in our run). The tag moved; the release did not.
+`VERSION` is now `v1.0.0-1-g` plus a hash, and the push reports a new digest for `main`. Repeat the `curl -sI` from step 4 for `1.0.0` and for `main`: `1.0.0` still answers `sha256:943f...`, while `main` answers the new digest (`sha256:6619b927...` in our run). The tag moved; the release did not.
 
 7. Promote the new build to production by digest, then roll back, with no build in between. Use the digest your `main` push printed:
 
 ```bash
-docker tag localhost:5000/orders@sha256:ec60879dcc97d73ada09dff9f1bc0945cf6d58e31f48aab36a05d1100a5ec538 localhost:5000/orders:prod
+docker tag localhost:5000/orders@sha256:6619b927c93ac19bf18ccaa071bba7f55eeeeb629c8d24372a1999cbb0486677 localhost:5000/orders:prod
 docker push localhost:5000/orders:prod
-docker tag localhost:5000/orders@sha256:6f12c0d74579fc30443043565416aa748384f22e8f5c625755e6612b0bff8c18 localhost:5000/orders:prod
+docker tag localhost:5000/orders@sha256:943f3fe196a103b9cc178813a48ec6133fa82a0ffd2a1c4cb38816ba03fe4ef6 localhost:5000/orders:prod
 docker push localhost:5000/orders:prod
 ```
 

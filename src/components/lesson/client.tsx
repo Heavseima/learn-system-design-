@@ -35,19 +35,39 @@ export function ProgressMark({ id }: { id: string }) {
 export function CompleteButton() {
   const id = useContentId();
   const done = useProgress().lessons[id ?? ""]?.status === "done";
+  const box = useRef<HTMLDivElement>(null);
+  const moved = useRef(false);
+  // The clicked button is replaced by the other one; without this, focus falls back to the page.
+  useEffect(() => {
+    if (!moved.current) return;
+    moved.current = false;
+    box.current?.querySelector("button")?.focus();
+  }, [done]);
   if (!id) return null;
   return (
-    <div className={styles.finish}>
+    <div className={styles.finish} ref={box}>
       {done ? (
         <>
           <p className={styles.finishText}>Marked complete. It counts toward your progress.</p>
-          <Button size="sm" onClick={() => clearLesson(id)}>
+          <Button
+            size="sm"
+            onClick={() => {
+              moved.current = true;
+              clearLesson(id);
+            }}
+          >
             Mark as not done
           </Button>
         </>
       ) : (
         <>
-          <Button variant="primary" onClick={() => markLesson(id, "done")}>
+          <Button
+            variant="primary"
+            onClick={() => {
+              moved.current = true;
+              markLesson(id, "done");
+            }}
+          >
             Mark complete
           </Button>
           <p className={styles.finishText}>Saved in this browser. Sign in to keep it across devices.</p>
@@ -74,22 +94,36 @@ export function Quiz({ questions }: { questions: QuizQuestion[] }) {
   const saved = useProgress().quizzes[id ?? ""];
   const [picked, setPicked] = useState<(number | null)[]>(() => questions.map(() => null));
   const [checked, setChecked] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  const scoreRef = useRef<HTMLParagraphElement>(null);
+  const moved = useRef(false);
+  // Checking disables every option and swaps the submit button out, so focus goes to the score;
+  // trying again sends it back to the first question.
+  useEffect(() => {
+    if (!moved.current) return;
+    moved.current = false;
+    if (checked) scoreRef.current?.focus();
+    else form.current?.querySelector<HTMLInputElement>("input[type=radio]")?.focus();
+  }, [checked]);
 
   const answered = picked.every((p) => p !== null);
   const score = picked.reduce<number>((sum, p, i) => sum + (p === questions[i].answer ? 1 : 0), 0);
 
   function check() {
+    moved.current = true;
     setChecked(true);
     if (id) saveQuiz(id, score, questions.length);
   }
 
   function retry() {
+    moved.current = true;
     setPicked(questions.map(() => null));
     setChecked(false);
   }
 
   return (
     <form
+      ref={form}
       className={styles.quiz}
       onSubmit={(event) => {
         event.preventDefault();
@@ -128,7 +162,7 @@ export function Quiz({ questions }: { questions: QuizQuestion[] }) {
       <div className={styles.quizFoot}>
         {checked ? (
           <>
-            <p className={styles.score} role="status">
+            <p className={styles.score} role="status" ref={scoreRef} tabIndex={-1}>
               You scored <b>{score} of {questions.length}</b>.
             </p>
             <Button onClick={retry}>Try again</Button>

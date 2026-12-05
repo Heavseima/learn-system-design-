@@ -2,10 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { sections } from "./sections";
 import styles from "./shell.module.css";
-
 
 /**
  * Section links. Inline on wide screens, behind a menu button under 60rem.
@@ -16,10 +15,21 @@ export function MainNav({ extras }: { extras?: ReactNode }) {
   const [openOn, setOpenOn] = useState<string | null>(null);
   // The menu is open only for the path it was opened on, so navigating closes it.
   const open = openOn === pathname;
+  const button = useRef<HTMLButtonElement>(null);
 
   return (
-    <nav className={styles.nav} aria-label="Sections">
+    <nav
+      className={styles.nav}
+      aria-label="Sections"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && open) {
+          setOpenOn(null);
+          button.current?.focus();
+        }
+      }}
+    >
       <button
+        ref={button}
         type="button"
         className={styles.menuButton}
         aria-expanded={open}
