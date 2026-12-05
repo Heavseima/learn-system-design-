@@ -1,0 +1,258 @@
+export const reviewed = "2026-12";
+
+A chat service carries one-to-one and group conversations between phones, laptops and browsers. Users expect a message to appear on the other side in well under a second, in the same order for everyone, exactly once, with ticks that say it was delivered and read, and with nothing lost when a phone spends an hour in a tunnel.
+
+The network promises none of that. Connections drop without warning, acknowledgements get lost, a device can be online on Wi-Fi and offline on its owner's other phone at the same moment, and every retry is a chance to show a message twice. The design work is in building those user-visible guarantees out of at-least-once delivery, per-conversation sequence numbers and a sync protocol that assumes the connection will break.
+
+## Requirements
+
+**Functional.**
+
+- One-to-one and group conversations (groups up to 1,000 members), text plus media by reference.
+- Sent, delivered and read indicators.
+- Multiple devices per user, each seeing the full conversation.
+- Offline delivery: messages wait and sync when a device reconnects; a push notification wakes devices that are not connected.
+- Presence ("online", "last seen") and typing indicators.
+
+**Quality targets.**
+
+| Target | Value |
+| --- | --- |
+| Send acknowledgement | p99 under 300 ms from the client's send to the server's "sent" reply, in-region |
+| Delivery to an online recipient | p99 under 500 ms from send to the recipient's screen, in-region |
+| Durability | An acknowledged message is never lost: acknowledged only after a quorum write, replication factor 3 |
+| Ordering | Every member of a conversation sees its messages in the same order |
+| Duplicates | Never shown twice, whatever is retried underneath |
+| Send availability | 99.95% a month |
+| Scale | 50 million daily users, 18 million concurrent connections at peak |
+
+**Non-goals for the first version.** End-to-end encryption (designed for; what it changes is the last deep dive), voice and video calls, server-side message search, broadcast channels with unlimited audiences.
+
+## Estimates
+
+Every input is an assumption for this design; the method is in the [capacity estimation lesson](/learn/foundations/capacity-estimation).
+
+```text
+Assumptions
+  daily active users        50 million, 1.2 connected devices each when online
+  messages sent             40 per DAU per day = 2 * 10^9 per day
+  conversation mix          80% one-to-one, 20% groups averaging 20 members
+  peak factor               3
+  online at peak            30% of DAU
+  stored message            300 B (100 B of text on average, ids, seq,
+                            timestamps, storage overhead)
+  one gateway               100,000 connections at about 20 KB each = 2 GB
+                            (measure this with idle connections in a load test)
+
+Messages
+  sends: 2 * 10^9 / 86,400 = about 23,000 per second, peak about 70,000
+  recipients per message = 0.8 * 1 + 0.2 * 19 = 4.6
+  device deliveries at peak = 70,000 * 4.6 * 1.2 = about 385,000 per second
+  receipts: a delivered and a read receipt per delivery, up to 770,000 per second
+
+Connections
+  50 * 10^6 * 0.3 * 1.2 = 18 million concurrent connections
+  gateways at 60% of capacity: 18 * 10^6 / 60,000 = 300 (100 per zone)
+  lose a zone: 18 * 10^6 / 200 = 90,000 each, under 100,000
+
+Storage
+  messages: 2 * 10^9 * 300 B = 600 GB per day, 220 TB per year, 660 TB replicated
+  inbox pointers (40 B per recipient user, kept 30 days):
+    2 * 10^9 * 4.6 * 40 B = 370 GB per day, about 11 TB for 30 days
+```
+
+| Result | Value | What it decides |
+| --- | --- | --- |
+| Peak sends | About 70,000 per second | Spread across many conversation owners; no single sequencer |
+| Peak device deliveries | About 385,000 per second | Routing must be a lookup, not a broadcast |
+| Concurrent connections | 18 million | A dedicated gateway tier, sized by connections, not requests |
+| Gateways | 300 across 3 zones | Deploys and crashes move tens of thousands of clients at once |
+| Message storage | 220 TB a year before replication | A partitioned wide-column store, not one relational database |
+| Receipts | Up to twice the delivery rate | Receipts need the same care as messages, and limits in big groups |
+
+Two numbers shape everything else. Connections, not requests, size the edge: 18 million sockets held open for hours. And deliveries outnumber sends nearly six to one, so the cost of a message is dominated by finding and reaching each recipient device.
+
+## Interface
+
+Clients hold one WebSocket per device (the transport trade-offs are in the [real-time transports lesson](/learn/foundations/realtime-transports)). Everything latency-sensitive is a frame on it; history and setup are plain HTTP.
+
+| Frame or endpoint | Direction | Key fields | Notes |
+| --- | --- | --- | --- |
+| `SEND` | client to server | `conversation_id`, `client_msg_id`, `body` | `client_msg_id` is a UUID made once per message and reused on every retry |
+| `SENT` | server to client | `client_msg_id`, `seq` | One tick: durable and ordered |
+| `MSG` | server to client | `conversation_id`, `seq`, `sender`, `body` | May arrive more than once |
+| `ACK` | client to server | `conversation_id`, `seq` | "I hold everything up to `seq`": drives delivered receipts |
+| `READ` | client to server | `conversation_id`, `seq` | Read cursor; drives read receipts |
+| `SYNC` | client to server | `inbox_cursor` | First frame after every reconnect |
+| `GET /v1/conversations/{id}/messages` | HTTP | `before_seq`, `limit` | Scrolling back through history; the cursor is a sequence number |
+| `PUT /v1/devices/{id}/push-token` | HTTP | `token`, `platform` | Registers a device for push |
+
+The idempotency key is the heart of the interface. A client that sends and hears nothing cannot tell whether the message was lost on the way in or the reply was lost on the way out, so it retries with the same `client_msg_id`, and the server returns the original `seq` instead of storing a second copy. That is the pattern from the [delivery and idempotency lesson](/learn/distributed/delivery-and-idempotency).
+
+## Data model
+
+```text
+messages             partition key: (conversation_id, bucket), clustering: seq desc
+  conversation_id, bucket = seq / 50,000, seq, message_id, sender_id,
+  client_msg_id, body, created_at
+
+conversation_members partition key: conversation_id, clustering: user_id
+  user_id, role, delivered_seq, read_seq, muted
+
+user_conversations   partition key: user_id, clustering: last_activity desc
+  user_id, conversation_id, last_seq            (the chat list)
+
+inbox                partition key: (user_id, bucket), clustering: inbox_seq
+  user_id, inbox_seq, conversation_id, seq      (pointers, TTL 30 days)
+
+sessions             in-memory registry, key user_id
+  device_id -> gateway_id, connected_at         (TTL 90 s, refreshed)
+```
+
+**Partition by conversation.** Every hot query reads one conversation: the latest page, a range of sequence numbers after a gap, the next page of history. Partitioning by conversation keeps each of those to one partition, and a group message is stored once, not once per member. Partitioning by user instead would make sync trivial but store every group message 20 times on average and turn each send into 4.6 writes.
+
+**Bound the partition.** A busy group never stops growing, so the partition key includes a bucket. Discord's 2017 write-up describes the same layout with time buckets of about 10 days, sized from their largest channels to keep partitions under 100 MB. This design buckets by sequence number instead: 50,000 messages of 300 B is 15 MB per partition however busy the conversation, and the bucket for any `seq` is a division.
+
+**Which store.** A wide-column store (Cassandra or ScyllaDB) fits: 220 TB a year of append-mostly data, read by partition and range, with tunable quorum writes. Discord's 2023 follow-up describes moving exactly this workload from Cassandra to ScyllaDB and putting a data service with request coalescing in front of it to protect hot partitions. A single relational database is ruled out by volume alone; sharded Postgres would work but would put the team in the business of resharding a quarter of a petabyte. The **inbox** table is the price of partitioning by conversation: a small per-user log of pointers that tells a reconnecting device which conversations moved.
+
+## Architecture
+
+<ArchDiagram
+  title="Gateways, conversation owners and the sync path"
+  nodes={[
+    { id: "registry", label: "Session registry", kind: "cache", col: 3, row: 1, note: "TTL 90 s" },
+    { id: "sender", label: "Sender device", kind: "client", col: 1, row: 2 },
+    { id: "gwa", label: "Gateway A", kind: "gateway", col: 2, row: 2, note: "100k sockets" },
+    { id: "owner", label: "Conversation owner", kind: "service", col: 3, row: 2, note: "assigns seq" },
+    { id: "store", label: "Message store", kind: "database", col: 4, row: 2, note: "by conversation" },
+    { id: "push", label: "Push worker", kind: "worker", col: 4, row: 3 },
+    { id: "apns", label: "APNs and FCM", kind: "external", col: 5, row: 3 },
+    { id: "recipient", label: "Recipient device", kind: "client", col: 1, row: 4 },
+    { id: "gwb", label: "Gateway B", kind: "gateway", col: 2, row: 4 },
+  ]}
+  edges={[
+    { from: "sender", to: "gwa", label: "WS", both: true },
+    { from: "gwa", to: "registry", label: "register", via: "v" },
+    { from: "gwa", to: "owner", label: "send", both: true },
+    { from: "owner", to: "registry", label: "lookup", both: true },
+    { from: "owner", to: "store", label: "append", both: true },
+    { from: "owner", to: "gwb", label: "deliver, sync", via: "v", both: true },
+    { from: "recipient", to: "gwb", label: "WS", both: true },
+    { from: "store", to: "push", label: "inbox feed", style: "async" },
+    { from: "push", to: "apns", label: "notify" },
+  ]}
+  steps={[
+    { title: "Send to an online user", text: "Gateway A forwards the send to the conversation's owner, which assigns the next sequence number, writes the message and inbox pointers with a quorum, and replies SENT. It then looks up the recipient's devices in the registry and hands the message to Gateway B.", path: ["sender", "gwa", "owner", "store", "owner", "registry", "owner", "gwb", "recipient"] },
+    { title: "Recipient offline", text: "The registry has no session for the recipient, so nothing is pushed over a socket. The inbox pointer is already durable; the push worker sees it unacknowledged after 5 seconds and sends a notification.", path: ["sender", "gwa", "owner", "store", "push", "apns"] },
+    { title: "Reconnect and sync", text: "The recipient connects to any gateway and sends its inbox cursor. The owner path reads the inbox and the missed messages from the store and streams them down; the client drops any it already holds.", path: ["recipient", "gwb", "owner", "store"] },
+    { title: "Gateway B crashes", text: "The delivery call to Gateway B fails. The owner does not retry forever: the message is durable and its pointer is in the inbox, so the push fires and the device syncs when it reconnects elsewhere.", path: ["owner", "gwb", "owner", "store", "push", "apns"] },
+  ]}
+  caption="Live delivery is an optimisation. The durable path is store, inbox and sync, and every failure falls back to it."
+/>
+
+**Gateways** terminate WebSockets and hold no state that cannot be lost. Each one registers the user and device ids it holds in the session registry with a 90-second TTL, refreshed in batches every 30 seconds, and forwards frames to the right owner. Load balancers spread new connections; an existing connection stays on its gateway for its life. The operational rules (heartbeats shorter than every idle timeout on the path, draining on deploy, reconnect with jittered backoff) are the ones in the [real-time transports lesson](/learn/foundations/realtime-transports).
+
+**Conversation owners** are the message service, with each conversation assigned to one instance by a consistent hash ring over `conversation_id`. Slack's 2023 post on real-time messaging describes a similar split: stateful channel servers chosen by consistent hashing on channel id, and gateway servers that hold the client WebSockets and subscriptions. The owner is where ordering, dedup and fan-out happen, which is why it must be one place per conversation.
+
+**Routing** is a registry lookup followed by a direct call to the gateway holding each device. The alternative, a pub/sub backplane where every gateway subscribes to topics for the users it holds, works well for live-only events and is how the transports lesson fans out. This design uses the registry for messages because a lookup tells the owner immediately that a device is offline, which is the trigger for push, while pub/sub silently publishes to nobody. Typing indicators, which may be lost, use the cheaper path.
+
+**Presence** is derived from connections, so it is approximate by nature: a phone that lost signal looks online until its gateway's heartbeat to the socket fails. Treat it as a hint. Gateways report connects and disconnects to an in-memory presence service sharded by user id, with a TTL so a crashed gateway's users fade to offline. Pushing every change to every contact would multiply connection churn by contact count, so clients subscribe only to the users currently on their screen, and the subscription is dropped when they scroll away. Slack's post describes the same rule: clients receive presence updates only for users visible on screen. Losing a presence update costs a wrong green dot for a minute. Nobody gets paged for it.
+
+**Push notifications** go through Apple Push Notification service and Firebase Cloud Messaging, which decide when to deliver, may collapse or drop notifications for a device that is off, and are outside your control. So push is a wake-up call, never a delivery path. The push worker reads the inbox stream and, for each recipient device that has not acknowledged the message within 5 seconds, sends a notification. It collapses notifications per conversation, skips muted conversations, and rate-limits per device. When the app opens, it syncs; the notification's content is a preview at most.
+
+## Deep dives
+
+### Ordering: server-assigned sequence numbers per conversation
+
+Users need one thing from ordering: everyone in a conversation sees the same sequence, and a reply never appears above the message it answers. Client timestamps cannot give that, because device clocks disagree by seconds or minutes (the [time and ordering lesson](/learn/distributed/time-and-ordering) explains why). A single global sequencer could, at the cost of a bottleneck on every message, but ordering between unrelated conversations is worthless.
+
+So the owner of each conversation assigns `seq = last_seq + 1`, writes the message, and only then replies `SENT`. Ordering is total within a conversation and absent across them, which is exactly what the product needs. Sequence numbers are dense, so a client that holds 41 and receives 43 knows 42 exists and asks for it.
+
+The danger is two owners for one conversation: during a network partition or a long garbage-collection pause, the ring can move a conversation to a new owner while the old one still believes it holds it. Both would assign seq 42. Owners hold leases, and the write is conditional: `INSERT ... IF NOT EXISTS` on `(conversation_id, bucket, seq)`. The loser's insert fails, it drops its cached `last_seq`, and the client retries. This is the fencing idea from the [consensus lesson](/learn/distributed/consensus-and-coordination). The cost is real: a conditional write in Cassandra-family stores runs a Paxos round, several round trips instead of one, on every send. At 70,000 sends a second across a large cluster that is affordable, and it is the price of never showing two different messages with the same number.
+
+### Delivery, receipts and duplicates
+
+The guarantee underneath is at-least-once. The owner pushes; the device acknowledges the highest contiguous `seq` it holds; anything not acknowledged is re-sent on the next sync. Exactly-once display is built on top with two keys:
+
+- **Inbound:** the owner keeps `(conversation_id, client_msg_id) -> seq` for 7 days, so a retried send returns the original `seq`.
+- **Outbound:** the client keeps the highest contiguous `seq` per conversation and drops any message at or below it.
+
+<SequenceDiagram
+  title="A lost acknowledgement and the duplicate it causes"
+  actors={["Sender", "Owner", "Gateway B", "Recipient"]}
+  messages={[
+    { from: "Sender", to: "Owner", label: "SEND c9, client_msg_id u7" },
+    { from: "Owner", to: "Owner", label: "seq 42, quorum write" },
+    { from: "Owner", to: "Sender", label: "SENT seq 42 (one tick)", kind: "reply" },
+    { from: "Owner", to: "Gateway B", label: "deliver c9 #42" },
+    { from: "Gateway B", to: "Recipient", label: "MSG c9 #42" },
+    { from: "Recipient", to: "Gateway B", label: "ACK c9 up to 42", kind: "fail" },
+    { note: "The connection drops before the ACK arrives. The server still thinks 42 is undelivered." },
+    { from: "Recipient", to: "Gateway B", label: "reconnect, SYNC" },
+    { from: "Gateway B", to: "Recipient", label: "MSG c9 #42 again", kind: "reply" },
+    { note: "The client already holds 42, so it drops the copy and acknowledges again." },
+    { from: "Recipient", to: "Gateway B", label: "ACK c9 up to 42" },
+    { from: "Gateway B", to: "Owner", label: "delivered c9 42" },
+    { from: "Owner", to: "Sender", label: "DELIVERED 42 (two ticks)", kind: "async" },
+  ]}
+  caption="The duplicate is normal operation. Dedup by sequence number at the client makes it invisible."
+/>
+
+**Receipts** are cursors, not per-message events: `delivered_seq` and `read_seq` per member, only ever moving forward. "Read up to 57" covers 50 to 57 in one write, which is what keeps receipts at most twice the delivery rate rather than larger.
+
+**Groups are where receipts get expensive.** If every member's read cursor is pushed to every other member, a message in a group of n produces n * (n - 1) receipt deliveries: about 380 for a group of 20, about a million for a group of 1,000. So receipts are pushed live only in groups of 32 or fewer. In larger groups the cursors are stored and the "read by" list is fetched when someone opens it. The same arithmetic sets the group cap: a message to 1,000 members is 1,000 inbox writes and about 1,200 device deliveries, and a busy group at 5 messages a second is 6,000 deliveries a second from one owner. Larger audiences are a broadcast product read like a feed (see the [news feed case study](/case-studies/news-feed)), not a chat.
+
+### Offline delivery and sync on reconnect
+
+A device that reconnects must learn what it missed without asking about each of its 500 conversations. The inbox gives it one cursor: every message appends a `(conversation_id, seq)` pointer to each recipient user's inbox, and each device remembers the last `inbox_seq` it processed.
+
+On reconnect the device first re-registers (so live messages start arriving), then sends `SYNC` with its cursor, and buffers live messages while the sync runs. This is the subscribe-before-replay order from the transports lesson, and the client's dedup absorbs the overlap. The server returns the inbox entries since the cursor, grouped by conversation; the device fetches the newest 100 messages of each changed conversation and pages further back only when the user scrolls. A device whose cursor is older than the 30-day inbox retention does a full resync: the chat list, then the latest page of each conversation.
+
+Inbox writes for large groups are the slow part of a send, so the owner writes the message, replies `SENT`, and appends inbox pointers through an outbox, retried until done. A crash after `SENT` delays the pointers; it cannot lose them.
+
+### What end-to-end encryption changes
+
+Turning on end-to-end encryption leaves the envelope design intact (sequence numbers, receipts, inbox, routing) and changes nearly everything about the body.
+
+- **The server cannot read content.** No server-side search, no link previews generated by the server, no content-based abuse detection, and push payloads cannot contain the text unless the device decrypts them in a notification extension.
+- **Encryption is per device.** One-to-one messages are encrypted separately for each of the recipient's and the sender's other devices, so a send carries several ciphertexts. For groups, WhatsApp's encryption overview describes the Sender Keys approach: each sender distributes a sender key to every member device over pairwise sessions once, then encrypts each message once and the server fans out the single ciphertext. Every membership change forces new sender keys, another cost that grows with group size.
+- **A key directory becomes critical.** Devices publish public identity keys and one-time prekeys that others fetch to start sessions. That directory is on the path of every first message and needs the availability of the message path.
+- **History changes meaning.** The server can no longer hand a new device its history in plaintext, so many end-to-end systems keep messages only until every device has them and move history by device-to-device transfer or encrypted backup. That can shrink the 220 TB a year dramatically.
+- **Metadata remains.** Who talks to whom, when and how much is still visible to the server and still needs the handling in the [privacy lesson](/learn/security/privacy-and-data-lifecycle).
+
+## Failure modes
+
+**Gateway crash or deploy.** About 60,000 clients (18 million over 300 gateways) reconnect at once. With jittered backoff over 30 seconds that is about 2,000 reconnects and syncs a second, which the owners and store must absorb; size it, then test it by killing a gateway at peak. Their registry entries expire within the 90-second TTL; until then deliveries to them fail fast and fall back to the inbox.
+
+**Owner failover.** When an owner dies, its conversations move on the ring once its lease expires, and sends to them fail for those seconds. Clients see the clock icon, retry with the same `client_msg_id`, and the new owner reads the latest `seq` from the newest bucket before accepting writes. No message is lost or duplicated, only delayed.
+
+**Hot conversation.** One very busy group pins one owner and one store partition. The group cap bounds it; request coalescing in a data service in front of the store, as in Discord's design, protects reads of the latest page.
+
+**Message store slow.** Sends wait on the quorum write, so the send p99 rises before anything fails. Shed load at the gateway with a clear "retry" error rather than letting queues grow, using the patterns in the [backpressure lesson](/learn/distributed/rate-limiting-and-backpressure).
+
+**Push provider outage.** Offline users are not woken; their messages wait in the inbox and arrive on next open. Nothing to repair afterwards.
+
+## Growing the system
+
+**At 10 times** (500 million daily users), connections reach 180 million and gateways about 3,000; message storage grows 2.2 PB a year. In order: move buckets older than a year to cheaper storage tiers, since they are read rarely; shorten inbox retention if most devices sync within a week; split the registry and presence services into more shards; and re-measure per-connection memory, because 20 KB was an assumption and it decides the gateway count.
+
+**At 100 times**, users span continents and the round trip to one region breaks the 500 ms delivery target. Gateways and registries go to every region, users are homed to their nearest one, and each conversation's owner lives in one region (where it was created, or where most members are). A message crosses between regions once per region, not once per member: the owner hands it to a relay in each region that has members, which delivers locally. The [multi-region lesson](/learn/reliability/multi-region-and-dr) covers failover of the owning region.
+
+## What to monitor
+
+- **Send SLO:** share of `SEND` frames answered with `SENT` within 300 ms, against 99.95% availability.
+- **Delivery latency:** send to delivered receipt, p99, for recipients who were online at send time. This is the number users feel as "instant".
+- **Connections per gateway, connects and disconnects per second.** A spike in disconnects across all gateways is a network or load balancer problem; on one gateway, that gateway.
+- **Sync size and duration** after reconnect, p99. Growth means devices stay offline longer or groups are getting busier.
+- **Duplicate rate:** retried sends deduplicated by the owner and duplicates dropped by clients. A rise points at lost acknowledgements somewhere on the path.
+- **Push lag and provider error rate**, from inbox pointer to provider acceptance.
+- **Owner lease failovers and conditional-write conflicts.** Conflicts should be near zero; any steady rate means owners overlap.
+
+## Further reading
+
+- [How Discord Stores Billions of Messages](https://discord.com/blog/how-discord-stores-billions-of-messages), Discord, 2017. Partitioning messages by channel and time bucket in Cassandra, with the partition-size reasoning.
+- [How Discord Stores Trillions of Messages](https://discord.com/blog/how-discord-stores-trillions-of-messages), Discord, 2023. The move to ScyllaDB, hot partitions, and data services that coalesce requests.
+- [Real-time Messaging](https://slack.engineering/real-time-messaging/), Slack Engineering, 2023. Channel servers on a consistent hash ring, gateway servers, and presence for visible users only.
+- [WhatsApp Encryption Overview](https://www.whatsapp.com/security/WhatsApp-Security-Whitepaper.pdf), WhatsApp technical white paper. Pairwise sessions, Sender Keys for groups and server-side fan-out of a single ciphertext.
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455). The handshake, framing and ping and pong control frames the gateways rely on.
+- [Firebase Cloud Messaging documentation](https://firebase.google.com/docs/cloud-messaging). Message types, collapsible messages and delivery behaviour for Android and web push.

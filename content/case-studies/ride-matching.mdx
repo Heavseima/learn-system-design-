@@ -1,0 +1,276 @@
+export const reviewed = "2026-12";
+
+A ride-matching service takes a rider's pickup point and, within a few seconds, offers the trip to one nearby driver who is likely to accept and can arrive soonest. Every online driver's phone reports its position every few seconds, so the service holds a picture of the fleet that is never more than a few seconds old and is always slightly wrong.
+
+The hard part is that the two halves of the problem want opposite things. The location feed is a firehose of small, disposable writes where losing one update costs nothing. The dispatch decision is a small number of writes where one mistake, the same driver sent to two riders, is a visible failure. The design keeps those halves apart: soft state in memory for where drivers are, hard state in a consistent store for who is assigned to whom.
+
+## Requirements
+
+**Functional.**
+
+- Drivers stream their location while online and receive trip offers, which they accept or decline.
+- Riders request a trip from a pickup to a drop-off, see a price, and track the assigned driver.
+- The trip moves through its lifecycle (matched, driver arrived, started, completed or cancelled), driven by both apps.
+- Prices rise where demand outstrips supply.
+
+**Quality targets.**
+
+| Target | Value |
+| --- | --- |
+| Location freshness | An update is visible to matching p99 under 1 s after the phone sends it |
+| Match latency | Request to offer delivered to a driver, p99 under 3 s server-side, including any batching window |
+| Match rate | 95% of requests in served areas get an offer within 30 s, where drivers are available |
+| Assignment safety | A driver is never assigned to two active trips; every trip transition happens once |
+| Availability | 99.95% a month for requests and matching, per region; one region's outage affects no other |
+
+**Non-goals.** The routing engine that computes ETAs (treated as a service with its own budget), payments, shared or pooled rides, scheduled rides.
+
+## Estimates
+
+All inputs are assumptions for this design, labelled so a reviewer can replace them. The method is the one in the [capacity estimation lesson](/learn/foundations/capacity-estimation).
+
+```text
+Assumptions
+  drivers online at peak   1 million worldwide; largest city 100,000
+  location interval        one update every 4 s per online driver
+  update size              100 B (driver id, lat, lng, heading, speed,
+                           accuracy, timestamp)
+  trips                    20 million per day, peak factor 3
+  index entry in memory    200 B per driver, with structure overhead
+  ETA candidates           10 per match
+
+Location writes
+  10^6 / 4 = 250,000 updates per second, 250,000 * 100 B = 25 MB/s
+  largest city: 100,000 / 4 = 25,000 updates per second into one region
+
+Live state
+  10^6 * 200 B = 200 MB for the whole world's fleet
+
+Location history (receipts, disputes, ETA model training)
+  25 MB/s * 86,400 = 2.2 TB per day
+
+Trips and matching
+  2 * 10^7 / 86,400 = 230 requests per second, peak about 700
+  ETA calls at peak: 700 * 10 = 7,000 per second
+  offer and trip transitions: about 6 writes per trip, 4,200 per second at peak
+```
+
+| Result | Value | What it decides |
+| --- | --- | --- |
+| Location updates | 250,000 per second | Never write these to a disk-backed database row per update |
+| Live fleet state | About 200 MB | Fits in memory; each region's index is one process plus a replica |
+| Location history | 2.2 TB per day | An append-only log into object storage, off the hot path |
+| Match requests | About 700 per second | Small; the cost per match (ETA calls) matters more than the count |
+| Trip and driver-state writes | About 4,200 per second | A consistent, transactional store, partitioned by region |
+
+The surprising pair is the first two rows: a quarter of a million writes a second into state small enough to fit in a laptop's memory. That says the location data should live in memory and be rebuilt from the feed, not stored. Each update overwrites the last; durability for the live picture would buy nothing, because a 4-second-old position is already stale. The history is a separate, append-only concern.
+
+## Interface
+
+| Call | Who | Key fields | Notes |
+| --- | --- | --- | --- |
+| `LOCATION` frame | driver app, every 4 s | `lat`, `lng`, `heading`, `speed`, `accuracy`, `ts` | Over the driver's long-lived connection; never retried, the next one replaces it |
+| `OFFER` frame | server to driver | `offer_id`, `trip_id`, pickup, `expires_at` | 15 s to respond |
+| `POST /v1/offers/{offer_id}/accept` | driver | current location | Idempotent by `offer_id` |
+| `POST /v1/trips` | rider | `pickup`, `dropoff`, `quote_id`; `Idempotency-Key` | Returns `trip_id`; a retry returns the same trip |
+| `POST /v1/trips/{id}/events` | either app | `type` (arrived, started, completed, cancelled), `Idempotency-Key` | One endpoint per transition type is equally good |
+| `GET /v1/trips/{id}/stream` | rider | | Server-Sent Events: state changes and the driver's position |
+
+Location frames ride a persistent connection because opening an HTTP request every 4 seconds from a million phones costs more in handshakes than the payload; the trade-offs are in the [real-time transports lesson](/learn/foundations/realtime-transports). Every state-changing call carries an idempotency key, for the reason in the [API design lesson](/learn/foundations/api-design): drivers' phones lose signal mid-request constantly.
+
+## Data model
+
+```text
+geo index (memory, one per region, plus a replica)
+  cell_id -> set of driver_id                   (H3 resolution 8)
+  driver_id -> lat, lng, cell_id, heading, last_seen_ms, available
+
+driver_state      regional transactional store, key driver_id
+  driver_id, status (offline | available | offered | on_trip),
+  offer_id, offer_expires_at, trip_id, version
+
+trips             regional transactional store, key trip_id
+  trip_id, rider_id, driver_id, state, offer_id, pickup, dropoff,
+  quote_id, version, created_at, updated_at
+trip_events       append-only, key (trip_id, seq): from, to, actor, at
+
+location history  log partitioned by region, then object storage by day
+```
+
+**The partition key is the region.** A region is a metro area defined as a set of H3 cells. A request, the drivers near it, the match and the trip all belong to one region, so every hot operation stays inside one partition, and an outage in one city leaves the others running. The [partitioning lesson](/learn/data/partitioning-and-sharding) explains why a key that matches the access pattern matters more than an even spread: regions are badly uneven in size, so the largest cities get their own partitions and small towns share one.
+
+**Which stores.** The geo index is application memory, because nothing else sustains 25,000 updates a second in one city with microsecond reads, and its contents are disposable. `driver_state` and `trips` are low-volume and need conditional updates and transactions, so a relational database per region (Postgres, or a managed equivalent) is the right choice, with a synchronous replica in another zone. Location history goes to a log such as Kafka and then object storage, because it is written once and read in bulk.
+
+## Architecture
+
+<ArchDiagram
+  title="Ride matching within one region"
+  nodes={[
+    { id: "stream", label: "Location stream", kind: "queue", col: 2, row: 1 },
+    { id: "surge", label: "Demand estimator", kind: "worker", col: 3, row: 1 },
+    { id: "driver", label: "Driver app", kind: "client", col: 1, row: 2 },
+    { id: "gw", label: "Driver gateway", kind: "gateway", col: 2, row: 2, note: "persistent sockets" },
+    { id: "index", label: "Geo index", kind: "cache", col: 3, row: 2, note: "in memory, H3 res 8" },
+    { id: "rider", label: "Rider app", kind: "client", col: 1, row: 4 },
+    { id: "trip", label: "Trip service", kind: "service", col: 2, row: 4 },
+    { id: "matcher", label: "Matcher", kind: "service", col: 3, row: 4 },
+    { id: "eta", label: "Routing and ETA", kind: "external", col: 4, row: 4 },
+    { id: "trips", label: "Trip store", kind: "database", col: 2, row: 5 },
+    { id: "dstate", label: "Driver state", kind: "database", col: 4, row: 5, note: "conditional claim" },
+  ]}
+  edges={[
+    { from: "driver", to: "gw", label: "GPS", both: true },
+    { from: "gw", to: "index", label: "update" },
+    { from: "gw", to: "stream", label: "publish", style: "async" },
+    { from: "stream", to: "surge", label: "consume", style: "async" },
+    { from: "rider", to: "trip", label: "request", both: true },
+    { from: "trip", to: "trips", label: "write", both: true },
+    { from: "trip", to: "matcher", label: "match", both: true },
+    { from: "matcher", to: "index", label: "nearby drivers", both: true },
+    { from: "matcher", to: "eta", label: "ETA", both: true },
+    { from: "matcher", to: "dstate", label: "claim driver", via: "v", both: true },
+    { from: "trip", to: "gw", label: "offer", both: true },
+  ]}
+  steps={[
+    { title: "Location update", text: "The driver's phone sends a position every 4 seconds. The gateway overwrites the driver's entry in the region's in-memory index, moving it between cells if needed, and publishes the update to the stream for history and demand estimation.", path: ["driver", "gw", "index", "gw", "stream", "surge"] },
+    { title: "Request and match", text: "The trip service records the trip, then the matcher reads drivers in the cells around the pickup, asks the routing service for ETAs of the closest ten, claims the best driver with a conditional write and returns. The trip service sends the offer down the driver's connection.", path: ["rider", "trip", "trips", "trip", "matcher", "index", "matcher", "eta", "matcher", "dstate", "matcher", "trip", "gw", "driver"] },
+    { title: "Offer times out", text: "The driver's phone is in a tunnel and the offer expires after 15 seconds. The trip service asks the matcher for the next candidate; the expired claim lapses on its own, so the first driver cannot accept a trip that has moved on.", path: ["trip", "gw", "trip", "matcher", "dstate"] },
+  ]}
+  caption="Location flows along the top in memory and on a stream; assignment flows along the bottom through conditional writes. They meet only in the matcher's read of the index."
+/>
+
+**The location path** never touches a database. The driver gateway holds each driver's connection, applies the update to the region's index (two hash-map operations when the driver changes cell, one when not), and publishes it to the location stream. The index runs as a primary and a replica that both receive every update. If both are lost, a fresh process is complete again within one 4-second interval, because every online driver reports in that time. That property, state that rebuilds itself from the next round of input, is why the index needs no persistence at all.
+
+**The match path** is a short pipeline owned by the trip service, which is the only writer of trip state. It writes the trip as `REQUESTED`, calls the matcher, and on a result sends the offer and moves the trip to `OFFERED`. The matcher is stateless apart from its batching window: it reads the index, ranks candidates, calls the routing service and claims a driver.
+
+## Deep dives
+
+### The geospatial index: cells instead of coordinates
+
+A query for "drivers within 2 km of this point" on raw latitude and longitude needs a spatial index, and a general-purpose one (an R-tree, or PostGIS) is built for data that changes slowly. The fleet changes 250,000 times a second. Discrete global grids turn the problem into hashing: map every point to a cell id, keep a set of drivers per cell, and answer a radius query by reading the cells that cover the circle.
+
+| Grid | Cells | Neighbours | Library and docs |
+| --- | --- | --- | --- |
+| Geohash | Rectangles from interleaved latitude and longitude bits; a prefix is a parent | 8, at two different distances; cells distort toward the poles | Redis stores geo members as 52-bit geohash scores in a sorted set and answers a radius by checking the 9 covering areas |
+| S2 | Quadrilaterals from projecting a cube onto the sphere, ordered by a Hilbert curve; 31 levels | 4 sharing an edge; corner neighbours are farther away | `s2geometry.io`: 64-bit cell ids, leaf cells about 1 cm across |
+| H3 | Hexagons (plus 12 pentagons per resolution) on an icosahedron; 16 resolutions | 6, all at the same distance | `h3geo.org`: 64-bit indexes, `gridDisk` for the cells within k steps |
+
+**Decision: H3 at resolution 8.** Uber's 2018 post introducing H3 says it was built for ride pricing and dispatch, and gives the reason that matters for matching: every neighbour of a hexagon is the same distance away, so "the cells within k steps" approximates a circle far better than squares do. S2 would also work, and is the better choice if the team needs precise region coverings or already uses it; geohash is the simplest and is what you get for free in Redis, at the price of uneven neighbour distances.
+
+The resolution comes from arithmetic against H3's published resolution table, which gives resolution 8 an average hexagon edge of about 0.53 km and an area of about 0.74 km2:
+
+```text
+centre-to-centre distance of neighbours = sqrt(3) * 0.53 km = about 0.92 km
+cells within k steps of a hexagon (no pentagon nearby) = 3k(k + 1) + 1
+  k = 1:  7 cells, about  5 km2   (a circle of about 1.3 km radius)
+  k = 2: 19 cells, about 14 km2   (about 2.1 km)
+  k = 3: 37 cells, about 27 km2   (about 2.9 km)
+assume a dense downtown holds 100 available drivers per km2:
+  k = 1 already yields about 500 candidates, so rank by straight-line distance
+  and send only the closest 10 to the routing service
+```
+
+The matcher starts at k = 1 and widens to k = 2, 3 and up to a limit only if too few available drivers are found, which handles dense downtowns and sparse suburbs with one code path. Finer resolutions mean more cells to read per query; coarser ones mean more drivers per cell to filter. Resolution 8 keeps both small for a 1 to 3 km search.
+
+### The matching loop and its latency budget
+
+The simplest matcher is greedy: take each request as it arrives and give it the nearest available driver. Greedy is fast and wrong in a way riders notice in busy areas.
+
+```text
+Two riders request 1 second apart; two drivers are free.
+  rider A: driver 1 is 1 min away, driver 2 is 3 min away
+  rider B: driver 1 is 3 min away, driver 2 is 9 min away
+greedy (A first):  A gets driver 1 (1 min), B gets driver 2 (9 min) = 10 min total
+batched:           A gets driver 2 (3 min), B gets driver 1 (3 min) =  6 min total
+```
+
+**Decision: a short batching window in dense areas.** The matcher collects requests for 2 seconds per region zone, builds the small bipartite graph of requests and candidate drivers with ETAs as edge weights, and solves the assignment to minimise total pickup time. In sparse areas, where a request rarely shares candidates with another, the window is zero. The 2 seconds comes straight out of the latency budget:
+
+| Step | p99 budget | If it overruns |
+| --- | --- | --- |
+| Validate and write trip | 50 ms | Fail the request; the rider retries with the same key |
+| Batching window | 0 to 2,000 ms | Not a failure: the window is the budget |
+| Read candidate cells | 10 ms | Not expected; the index is in memory |
+| ETAs for 10 candidates, in parallel | 300 ms | Use straight-line distance times a city road factor |
+| Solve assignment and claim drivers | 50 ms | Claim the next candidate on a failed claim |
+| Send offer to driver gateway | 100 ms | Phone network time is on top and outside the budget |
+| Headroom | About 490 ms | |
+
+The routing service is the most expensive dependency and the one most likely to be slow, so its timeout and fallback matter more than any other. A match on straight-line distance is worse than one on ETAs but far better than no match; the [timeouts lesson](/learn/reliability/timeouts-retries-breakers) covers setting the deadline.
+
+### The trip as a state machine, and never dispatching a driver twice
+
+The trip moves through a fixed set of states, and every transition names the state it expects to leave.
+
+| From | To | Triggered by |
+| --- | --- | --- |
+| `REQUESTED` | `OFFERED` | Matcher claims a driver |
+| `OFFERED` | `ACCEPTED` | Driver accepts with the current `offer_id` |
+| `OFFERED` | `REQUESTED` | Offer declined or expired; match again |
+| `ACCEPTED` | `ARRIVED`, then `STARTED`, then `COMPLETED` | Driver app |
+| Any state before `STARTED` | `CANCELLED` | Rider, driver, or no driver found |
+
+Two conditional writes make the whole thing safe under retries and races.
+
+```sql
+-- Claim a driver: succeeds for exactly one matcher.
+UPDATE driver_state
+SET status = 'offered', offer_id = $offer, trip_id = $trip,
+    offer_expires_at = now() + interval '15 seconds', version = version + 1
+WHERE driver_id = $driver
+  AND (status = 'available'
+       OR (status = 'offered' AND offer_expires_at < now()));
+
+-- Accept: succeeds only for the offer the trip is currently waiting on.
+UPDATE trips
+SET state = 'ACCEPTED', driver_id = $driver, version = version + 1
+WHERE trip_id = $trip AND state = 'OFFERED' AND offer_id = $offer;
+```
+
+The claim is a lock with an expiry, and `offer_id` is its fencing token, the pattern from the [consensus lesson](/learn/distributed/consensus-and-coordination). Two matchers racing for the same driver (two batches overlapping, or a matcher retrying after a timeout) both run the claim; one updates a row, the other updates none and moves to its next candidate. A driver who taps accept on an offer that already expired presents an old `offer_id`, the accept matches no row, and the app shows "this trip is no longer available".
+
+Idempotency falls out of the same statements. If the accept updates no row, the service reads the trip: if it is already `ACCEPTED` with this driver and this `offer_id`, the call was a retry of a request that succeeded, and it returns success. Accepting the trip and moving the driver to `on_trip` happen in one transaction in the regional database, so there is no moment where one is true and the other is not. Every transition also appends to `trip_events`, which gives support and billing an audit trail. For longer-running flows (payment authorisation, receipts) the trip service hands off to a workflow, as in the [durable workflows lesson](/learn/distributed/durable-workflows).
+
+### Demand estimation is a separate system
+
+Surge pricing needs supply and demand per area per minute, and it is tempting to compute it inside the matcher, which already sees both. Keep it out. The demand estimator consumes the location stream and the stream of request events, counts available drivers and open requests per H3 cell at a coarser resolution over sliding windows of a few minutes, and publishes a multiplier per area to a cache with a short TTL. The trip service reads the cached value when it quotes a price.
+
+The separation is about failure. If the estimator falls behind or crashes, quotes use the last published multipliers until they expire and then fall back to no surge: the business loses some revenue for a few minutes and riders pay less, but nobody fails to get a ride. Had it been in the matcher, a slow pricing model would slow every match.
+
+## Failure modes
+
+**Stale locations.** Phones lose signal, apps are backgrounded, and a whole region's feed can lag if a gateway or stream is in trouble. Every index entry carries `last_seen_ms`, and the matcher treats age as data: under 10 seconds is normal; 10 to 30 seconds is still a candidate but ranked down; over 30 seconds is excluded and marked unreachable. If the median age across a region rises above 10 seconds, the region is degraded: the matcher widens the search radius, the offer asks the driver to confirm, and the accept call carries the driver's current position so the trip service can reject an accept from someone now far from the pickup. Riders see slower matches, not wrong ones.
+
+**Lost index.** Both copies of a region's index fail. For up to 4 seconds the matcher finds fewer drivers than exist; after that the index is whole again from fresh updates. No recovery procedure is needed, which is the payoff for keeping it soft.
+
+**Routing service slow or down.** ETA calls time out at 300 ms and the matcher uses straight-line distance times a road factor. Pickup times get worse; matching continues.
+
+**Matcher crash mid-batch.** Trips stay in `REQUESTED` in the trip store, and a claim it made but never offered lapses after 15 seconds. The standby matcher re-runs `REQUESTED` trips; because claims and transitions are conditional, re-running is safe.
+
+**Region database failover.** Requests and transitions in that region fail for the failover time (tens of seconds with a synchronous replica). Drivers keep streaming and the index stays current, so matching resumes the moment writes do. Other regions are unaffected.
+
+**Boundary between regions.** A pickup near a region's edge has candidates on both sides. The region map lists, for each boundary cell, the neighbouring region; the matcher queries both indexes and claims a driver in the driver's own region's `driver_state`. This is the only cross-region call on the hot path, and it happens only at edges. An accept across the boundary spans two regional databases, so it cannot be one transaction: the trip service records the accept first and retries the driver update until it lands, the one place the design relies on retries instead of a transaction.
+
+## Growing the system
+
+**At 10 times** the fleet (10 million drivers online), location updates reach 2.5 million a second, but per region they rise only as fast as the biggest city grows. In order: split the largest regions into zones with their own index and batching, with the boundary handling above; scale gateways by connection count; and send updates less often from drivers who are not moving or who are already on a trip, which is a client change with a large effect on write volume.
+
+**At 100 times**, the routing service dominates cost and latency, since every match asks it for ten ETAs. Cache ETAs between cell pairs for short periods and refresh them asynchronously, and ask for fewer exact ETAs by ranking with the cached ones first. Matching itself stays regional, which is why it scales almost linearly with the number of cities.
+
+## What to monitor
+
+- **Match SLO:** share of requests that receive an offer within 30 seconds where supply existed, per region, against 95%.
+- **Match latency** from request to offer sent, p99, and the time spent in each stage of the budget.
+- **Location age:** median and p99 of `last_seen_ms` age per region. This is the single best early warning that matching is about to degrade.
+- **Update ingest rate per region** against the count of connected drivers; a gap means updates are being dropped.
+- **Claim conflict rate and offer timeout rate.** Conflicts should be low; a rise means batches overlap or the matcher retries too eagerly. Timeouts track connectivity and driver behaviour.
+- **Routing fallback rate.** Matches made without ETAs are worse matches.
+- **Double-assignment check:** a periodic query for any driver attached to two active trips. It should always return nothing; alert if it ever does not.
+
+## Further reading
+
+- [H3: Uber's Hexagonal Hierarchical Spatial Index](https://www.uber.com/us/en/blog/h3/), Uber Engineering, 2018. Why hexagons, the hierarchy, and the pricing and dispatch problems H3 was built for.
+- [H3 documentation](https://h3geo.org/docs/). The cell resolution table, `gridDisk` and the behaviour near pentagons.
+- [S2 cell hierarchy](https://s2geometry.io/devguide/s2cell_hierarchy), S2 Geometry documentation. The cube projection, Hilbert curve ordering and 64-bit cell ids.
+- [GEOADD](https://redis.io/docs/latest/commands/geoadd/), Redis documentation. How Redis stores locations as 52-bit geohash scores in a sorted set and answers radius queries.
+- [Designing Data-Intensive Applications](https://dataintensive.net/) (Kleppmann, 2017). Chapters on partitioning and on the limits of locks without fencing.

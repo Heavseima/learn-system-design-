@@ -1,0 +1,398 @@
+export const reviewed = "2026-12";
+
+The order service is moving into containers, and the first week produces three questions nobody on the team can answer. Why does `docker stop` take exactly ten seconds on one image and a tenth of a second on another? Why did a container restart with exit code 137 and no stack trace? And is "root in the container" the same root as on the host?
+
+All three have the same answer: a container is an ordinary Linux process that the kernel shows a restricted view of the system and holds to resource limits. There is no guest operating system and no hypervisor. This lesson takes that apart with real commands: you will find a container's process on the host, compare its namespaces with your shell's, read its cgroup limits from both sides, trigger an OOM kill, and read an image's layers. Written against Docker Engine 29.9 (containerd 2.4, runc 1.5, OCI runtime spec 1.3, OCI image spec 1.1) on Linux 7.0 with cgroup v2.
+
+## A container is a process
+
+Start a container and look for it from the host:
+
+```bash
+docker run -d --name demo --hostname orders-box --memory 64m --cpus 0.5 alpine:3.25 sleep 3600
+PID=$(docker inspect -f '{{.State.Pid}}' demo)
+ps -o pid,ppid,user,cmd -p $PID
+ps -o pid,cmd -p $(ps -o ppid= -p $PID)
+```
+
+```text
+    PID    PPID USER     CMD
+ 579599  579571 root     sleep 3600
+    PID CMD
+ 579571 /usr/bin/containerd-shim-runc-v2 -namespace moby -id 84f1af613fb7f5d2dd97fad6dbea9
+```
+
+The "container" is PID 579599 in the host's process table, a `sleep` owned by root, whose parent is a small process called the shim. The same process seen from inside thinks it is PID 1 on a machine called `orders-box`:
+
+```bash
+docker exec demo ps
+docker exec demo hostname
+```
+
+```text
+PID   USER     TIME  COMMAND
+    1 root      0:00 sleep 3600
+    6 root      0:00 ps
+orders-box
+```
+
+Three kernel features make this work. **Namespaces** decide what the process can see. **Cgroups** decide how much CPU, memory and other resources it can use. A **root filesystem** assembled from image layers decides what files it finds at `/`. On top, Docker drops most Linux capabilities and applies a seccomp profile that blocks dangerous system calls. Take any of these away and you still have a process; that is all there ever was.
+
+## Namespaces: what each one hides
+
+Every process belongs to one namespace of each type, and the kernel shows it only the resources in its own. Each namespace has an inode number, so you can compare your shell's with the container's PID 1:
+
+```bash
+readlink /proc/self/ns/{pid,net,mnt,uts,ipc,user}
+docker exec demo sh -c 'for n in pid net mnt uts ipc user; do readlink /proc/1/ns/$n; done'
+```
+
+```text
+pid:[4026531836]
+net:[4026531833]
+mnt:[4026531832]
+uts:[4026531838]
+ipc:[4026531839]
+user:[4026531837]
+pid:[4026533546]
+net:[4026533604]
+mnt:[4026533543]
+uts:[4026533544]
+ipc:[4026533545]
+user:[4026531837]
+```
+
+Five differ. The sixth, `user`, is the same number on both sides, and that matters:
+
+| Namespace | Isolates | What you see inside a container |
+| --- | --- | --- |
+| `pid` | Process IDs | Your process is PID 1 and cannot see host processes |
+| `mnt` | Mount table | The image's filesystem at `/`, not the host's |
+| `net` | Interfaces, routes, ports, iptables | Its own `eth0` and `lo`; port 8080 inside is not port 8080 on the host |
+| `uts` | Hostname and domain name | `hostname` returns the container's name |
+| `ipc` | System V IPC, POSIX message queues | No shared memory with host processes |
+| `user` | User and group IDs | Not used by default: UID 0 inside is UID 0 on the host |
+| `cgroup` | The view of `/sys/fs/cgroup` | Its own cgroup appears as the root |
+
+Because Docker does not create a user namespace by default, `docker exec demo id` says `uid=0(root)` and the host's `ps` above says `root` too. What stops that root from owning the host is the dropped capabilities, seccomp and AppArmor or SELinux, not a different identity. Rootless Docker or `userns-remap` maps container root to an unprivileged host UID; running as a non-root user inside the image, covered in [writing Dockerfiles](/learn/containers/writing-dockerfiles), is the step every image should take regardless.
+
+The network namespace is why a service bound to `127.0.0.1` inside a container cannot be reached through a published port: that loopback belongs to the container. [Container networking and storage](/learn/containers/container-networking-and-storage) follows a packet from the host into the namespace.
+
+## Cgroups: limits and what happens at them
+
+A cgroup is a directory under `/sys/fs/cgroup` whose files set limits for the processes listed in it. Docker creates one per container. Read it from the host, then from inside, where the cgroup namespace makes the same directory appear as the root:
+
+```bash
+cat /proc/$PID/cgroup
+cat /sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' demo).scope/memory.max
+docker exec demo cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpu.max
+```
+
+```text
+0::/system.slice/docker-84f1af613fb7f5d2dd97fad6dbea902b25b9760a08a2a0f5b7d8086c04af9388.scope
+67108864
+67108864
+50000 100000
+```
+
+`--memory 64m` became `memory.max` of 67,108,864 bytes. `--cpus 0.5` became `cpu.max` of `50000 100000`: 50 ms of CPU time in every 100 ms period. The two limits fail differently.
+
+**CPU is throttled.** When the processes in the cgroup use their 50 ms, the scheduler stops running them until the next period. Nothing is killed; work just takes longer. Give the container a busy loop and read `cpu.stat`:
+
+```bash
+docker exec -d demo sh -c 'while :; do :; done'
+docker exec demo grep -E 'nr_periods|nr_throttled|throttled_usec' /sys/fs/cgroup/cpu.stat
+docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}' demo
+```
+
+```text
+nr_periods 59
+nr_throttled 51
+throttled_usec 2578821
+NAME      CPU %     MEM USAGE / LIMIT
+demo      50.78%    660KiB / 64MiB
+```
+
+51 of 59 periods were throttled, for 2.6 seconds of waiting. In a latency-sensitive service, throttling shows up as p99 spikes with CPU usage that looks fine on average. Note that `nproc` inside still reports all 16 host CPUs; the limit is a time budget, not fewer cores. The JVM reads `cpu.max` and sizes itself to it: `java -XshowSettings:system -version` in a container with `--cpus 0.5` reports `Effective CPU Count: 1`, and with `--memory 512m` the default maximum heap is 128 MB, a quarter of the limit.
+
+**Memory is enforced by killing.** When the cgroup cannot reclaim enough page cache to stay under `memory.max`, the kernel's OOM killer kills a process in that cgroup with `SIGKILL`. The hands-on reproduces it: exit code 137, `OOMKilled` true, and a kernel log line that says `Memory cgroup out of memory`. Unless you set `--memory-swap`, Docker also allows as much swap as the memory limit on hosts that have swap, which turns a quick OOM kill into a slow, swapping container first.
+
+<Callout kind="production">
+A JVM in a container dies from the cgroup limit, not from `-Xmx`. Heap is one part of its memory; metaspace, thread stacks, the code cache and direct buffers sit outside it. Leave a quarter or more of the limit for non-heap memory, or set `-XX:MaxRAMPercentage` instead of a fixed `-Xmx` so the heap follows the limit.
+</Callout>
+
+## Images: layers, digests and the writable layer
+
+An image is a set of files described by the OCI image specification: an **index** listing one **manifest** per platform, each manifest pointing to a **config** (environment, entrypoint, user, history) and an ordered list of **layers**. Each layer is a tar archive of the files one build step added, changed or deleted. Every one of these objects is named by the SHA-256 of its content, so a digest identifies exact bytes: change one byte and the name changes.
+
+```bash
+docker image inspect alpine:3.25 --format '{{.Id}}'
+docker image inspect alpine:3.25 --format '{{json .RepoDigests}}'
+docker image inspect alpine:3.25 --format '{{json .RootFS.Layers}}'
+```
+
+```text
+sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+["alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"]
+["sha256:f06a042ab2cdded37f93960b6115f8f9353d0fdb3648c09731744a180e847cd7"]
+```
+
+With Docker 29's default containerd image store, the image ID is the digest of the index, the same value the registry reports. `RootFS.Layers` lists each layer's digest uncompressed (the diff ID), which is why it differs from the compressed digests in the manifest. A tag such as `3.25` is a movable pointer: Alpine republishes it with every patch release. `alpine@sha256:6944...` always means these bytes.
+
+At run time a union filesystem (overlayfs) stacks the image's layers read-only and adds one empty writable layer per container on top. Reads fall through to the topmost layer that has the file. A write copies the file up into the writable layer first; a delete records a whiteout. `docker diff` shows what a container has changed:
+
+```text
+C /tmp
+A /tmp/note
+C /etc
+D /etc/motd
+```
+
+That writable layer is deleted with the container. Anything worth keeping goes in a volume. Ten containers from one image share the read-only layers on disk and in page cache, which is part of why they are cheap.
+
+## The runtime stack under docker run
+
+`docker` is a client. Four programs sit between it and your process, each implementing one published interface:
+
+<ArchDiagram
+  title="What docker run talks to"
+  nodes={[
+    { id: "cli", label: "Docker CLI", kind: "client", col: 1, row: 2 },
+    { id: "dockerd", label: "dockerd", kind: "service", col: 2, row: 2, note: "Docker API" },
+    { id: "containerd", label: "containerd", kind: "service", col: 3, row: 2, note: "images, snapshots" },
+    { id: "registry", label: "Registry", kind: "external", col: 3, row: 1, note: "OCI distribution" },
+    { id: "shim", label: "containerd-shim-runc-v2", kind: "worker", col: 4, row: 2, note: "parent of PID 1" },
+    { id: "runc", label: "runc", kind: "worker", col: 4, row: 3, note: "exits after start" },
+    { id: "app", label: "Container process", kind: "service", col: 5, row: 2, note: "PID 1 inside" },
+  ]}
+  edges={[
+    { from: "cli", to: "dockerd", label: "HTTP", both: true },
+    { from: "dockerd", to: "containerd", label: "gRPC", both: true },
+    { from: "containerd", to: "registry", label: "pull", both: true },
+    { from: "containerd", to: "shim", label: "start", both: true },
+    { from: "shim", to: "runc", label: "create" },
+    { from: "runc", to: "app", label: "namespaces, exec" },
+    { from: "shim", to: "app", label: "signals", both: true },
+  ]}
+  steps={[
+    { title: "Pull the image", text: "dockerd asks containerd for alpine:3.25. containerd resolves the tag to a digest at the registry, downloads the manifest and any layers it does not already have, and unpacks them into overlayfs snapshots.", path: ["cli", "dockerd", "containerd", "registry", "containerd"] },
+    { title: "Create and start", text: "containerd writes an OCI runtime bundle (a config.json plus the root filesystem) and starts a shim. The shim runs runc, which creates the namespaces and cgroup, mounts the root filesystem, execs your entrypoint and exits. The shim stays as the parent.", path: ["cli", "dockerd", "containerd", "shim", "runc", "app"] },
+    { title: "docker stop", text: "The request travels down to the shim, which sends SIGTERM to PID 1, waits the grace period (10 s by default) and then sends SIGKILL. The shim collects the exit status and reports it back up.", path: ["cli", "dockerd", "containerd", "shim", "app", "shim", "containerd", "dockerd", "cli"] },
+  ]}
+  caption="runc does the kernel work and leaves. The shim is why the container survives a dockerd or containerd restart."
+/>
+
+The interfaces are the useful part. runc implements the OCI runtime specification, so containerd can swap it for any compliant runtime. Kubernetes talks to containerd through the Container Runtime Interface and never touches dockerd. Images built by Docker run under Podman, containerd or CRI-O, because they are OCI images.
+
+## Containers versus virtual machines
+
+A virtual machine runs its own kernel on virtual hardware provided by a hypervisor. A container shares the host's kernel. Everything else follows from that:
+
+| | Container | Virtual machine | Sandboxed runtime (gVisor, Kata) |
+| --- | --- | --- | --- |
+| Isolation boundary | Kernel namespaces, cgroups, seccomp, capabilities | Hardware virtualisation, separate kernel | A user-space kernel (gVisor) or a lightweight VM per pod (Kata) |
+| Kernel | Shared with the host and every other container | Its own | gVisor intercepts syscalls; Kata has its own kernel |
+| Startup | A process start: `docker run --rm alpine:3.25 true` took 0.24 to 0.30 s here | Boots firmware, a kernel and init | Between the two |
+| Overhead | Close to none beyond the process | A guest OS's memory and CPU per VM | Extra syscall cost (gVisor) or a small VM each (Kata) |
+| Kernel exploit in a workload | Reaches the host | Contained by the hypervisor | Contained by the sandbox |
+
+The shared kernel is the trade. It makes containers nearly free to start and pack densely, and it means a kernel vulnerability reachable from one container is reachable from all of them. When you run code you do not trust, such as customer workloads or build jobs from forks, put a stronger boundary around it: gVisor (`runsc`, an OCI runtime) or Kata Containers under Kubernetes, or microVMs such as Firecracker, whose documentation describes it as the technology behind AWS Lambda and Fargate.
+
+## PID 1 and signals
+
+PID 1 in a PID namespace gets special treatment from the kernel: signals sent to it are dropped unless it has installed a handler, except `SIGKILL` and `SIGSTOP` from outside the namespace. `sleep` installs no handler for `SIGTERM`, so `docker stop` waits the full grace period and then kills it:
+
+```bash
+docker run -d --name sig alpine:3.25 sleep 3600
+time docker stop sig
+docker inspect -f '{{.State.ExitCode}}' sig
+```
+
+```text
+sig
+
+real	0m10.167s
+user	0m0.017s
+sys	0m0.014s
+137
+```
+
+Run the same command with `--init` and Docker puts a tiny init (`docker-init`, which is tini) at PID 1. It forwards `SIGTERM` to `sleep`, which dies from the default action, and reaps zombies:
+
+```text
+PID   USER     TIME  COMMAND
+    1 root      0:00 /sbin/docker-init -- sleep 3600
+    7 root      0:00 sleep 3600
+    8 root      0:00 ps
+```
+
+`docker stop` now returns in 0.105 s with exit code 143. The JVM installs a `SIGTERM` handler, so a Java service started directly as PID 1 shuts down gracefully without `--init`. The trap is a shell in between: an `ENTRYPOINT` in shell form, or a wrapper script without `exec`, makes the shell PID 1 and your service its child, and depending on the shell the signal never arrives. The PID 1 duty to reap orphans from [the Linux lesson](/learn/containers/linux-for-backend-engineers) also lands on your process; Java does not do it, so a service that spawns child processes needs `--init`.
+
+## Hands-on
+
+You need Docker Engine 29 on Linux. On Docker Desktop for Mac or Windows the containers run inside a Linux VM, so steps 2 and 4 (the host's view) need `docker run -it --privileged --pid=host alpine:3.25` to get a shell on that VM; the rest works unchanged.
+
+1. Start the container from the first section, with its memory and CPU limits, and keep its host PID in `$PID`. Check it is running with `docker ps --filter name=demo`.
+
+2. From the host, run `ps -o pid,ppid,user,cmd -p $PID` and the namespace comparison. You should see a root-owned `sleep` whose parent is `containerd-shim-runc-v2`, and five of six namespace numbers differ from your shell's.
+
+3. Read the limits from both sides, then load the CPU and read `cpu.stat` with the commands from the cgroups section. `nr_throttled` climbs while `docker stats` holds near 50%.
+
+4. Trigger an OOM kill. `tail /dev/zero` reads an endless stream with no newline, so it buffers until memory runs out:
+
+```bash
+docker run --name oom --memory 64m alpine:3.25 sh -c 'tail /dev/zero'
+echo "exit=$?"
+docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' oom
+journalctl -k --since "-2min" | grep -i "killed process"
+```
+
+```text
+exit=137
+true 137
+Dec 06 01:09:18 franklin kernel: Memory cgroup out of memory: Killed process 583361 (tail) total-vm:131856kB, anon-rss:64900kB, file-rss:844kB, shmem-rss:0kB, UID:0 pgtables:300kB oom_score_adj:0
+```
+
+The kernel line shows `UID:0`: root inside the container is root to the host.
+
+5. Read an image's layers. Inspect `alpine:3.25` with the three commands from the images section, then compare with a larger image:
+
+```bash
+docker history alpine:3.25
+docker image inspect eclipse-temurin:25-jre-noble --format '{{len .RootFS.Layers}} layers'
+docker history --format '{{.Size}}\t{{.CreatedBy}}' eclipse-temurin:25-jre-noble
+```
+
+```text
+IMAGE          CREATED        CREATED BY                                      SIZE      COMMENT
+694479177966   41 hours ago   CMD ["/bin/sh"]                                 0B        buildkit.dockerfile.v0
+<missing>      41 hours ago   ADD alpine-minirootfs-3.25.0-x86_64.tar.gz /…   9.12MB    buildkit.dockerfile.v0
+5 layers
+0B	ENTRYPOINT ["/__cacert_entrypoint.sh"]
+12.3kB	COPY --chmod=755 entrypoint.sh /__cacert_ent…
+4.1kB	RUN /bin/sh -c set -eux;     echo "Verifying…
+201MB	RUN /bin/sh -c set -eux;     ARCH="$(dpkg --…
+0B	ENV JAVA_VERSION=jdk-25.0.5.1+2
+43.2MB	RUN /bin/sh -c set -eux;     apt-get update;…
+0B	ENV LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_AL…
+0B	ENV PATH=/opt/java/openjdk/bin:/usr/local/sb…
+0B	ENV JAVA_HOME=/opt/java/openjdk
+0B	/bin/sh -c #(nop)  CMD ["/bin/bash"]
+87.7MB	/bin/sh -c #(nop) ADD file:99999b0090aa60eb3…
+```
+
+Five rows have a size, and those are the five layers: Ubuntu's 87.7 MB base, 43.2 MB of packages, the 201 MB JDK runtime and two small files. Rows of 0B (`ENV`, `CMD`, `ENTRYPOINT`) only change the config. `<missing>` means that step was built elsewhere, so no local image ID exists for it.
+
+6. Write to the container's filesystem and watch the writable layer, then compare stop times with and without an init:
+
+```bash
+docker exec demo sh -c 'echo hello > /tmp/note; rm /etc/motd'
+docker diff demo
+docker run -d --name sig2 --init alpine:3.25 sleep 3600
+time docker stop sig2
+```
+
+7. Clean up:
+
+```bash
+docker rm -f demo sig sig2 oom
+```
+
+## Common mistakes
+
+**Calling it a lightweight VM.** Symptom: a team assumes a container escape is as hard as a VM escape and runs untrusted code side by side with production. Fix: treat the kernel as shared; use gVisor, Kata or separate VMs for untrusted workloads.
+
+**Setting `-Xmx` equal to the container limit.** Symptom: exit 137, `OOMKilled: true`, and no `OutOfMemoryError` in the log, because the JVM's non-heap memory pushed the cgroup over. Fix: heap at 75% of the limit at most, or `-XX:MaxRAMPercentage=75`.
+
+**Reading exit 137 as a crash.** Symptom: restarts with no stack trace. Fix: `docker inspect -f '{{.State.OOMKilled}}'`; if false, a stop grace period probably ran out.
+
+**A shell as PID 1.** Symptom: every deploy waits the full grace period and then logs exit 137; in-flight requests are cut. Fix: exec-form `ENTRYPOINT`, `exec` in wrapper scripts, or `--init`.
+
+**Trusting a tag.** Symptom: two hosts that pulled `myapp:1.4` a week apart run different code. Fix: deploy by digest; tags are pointers.
+
+**Writing data into the container's filesystem.** Symptom: uploads or a local database vanish when the container is replaced. Fix: a volume, or better, an external store.
+
+<Callout kind="failure">
+CPU limits throttle silently. A service limited to half a CPU that needs a full CPU for two seconds at startup takes four, and a liveness probe tuned on a laptop kills it mid-start. Watch `nr_throttled` before you blame the code.
+</Callout>
+
+## Checklist
+
+- [ ] Every production container has a memory limit, and OOM kills (`OOMKilled` true, exit 137) raise an alert.
+- [ ] JVM heap is sized relative to the container limit, with room for non-heap memory.
+- [ ] CPU throttling (`nr_throttled` in `cpu.stat`, or the platform's throttling metric) is graphed for latency-sensitive services.
+- [ ] The main process is PID 1 in exec form, or the container runs with `--init`; `docker stop` returns in well under the grace period.
+- [ ] Containers run as a non-root user, or the platform maps root to an unprivileged host UID.
+- [ ] Deployments reference images by digest, or by tags that are never reused.
+- [ ] Nothing that must survive a restart is written to the container's writable layer.
+- [ ] Untrusted workloads run under a sandboxed runtime or in separate VMs.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "An image's ENTRYPOINT is a shell script that starts java without exec. Every deploy takes 10 seconds per container and the old container exits with 137. What is happening?",
+      options: [
+        "The JVM ignores SIGTERM until garbage collection finishes",
+        "The shell is PID 1 and does not forward SIGTERM, so Docker waits the grace period and sends SIGKILL",
+        "The container is being OOM killed during shutdown",
+        "docker stop always waits 10 seconds before signalling",
+      ],
+      answer: 1,
+      why: "SIGTERM goes to PID 1, which is the shell. It has no handler that forwards the signal, so the JVM never hears it, and after 10 s the SIGKILL ends everything with 128 + 9. exec java, exec-form ENTRYPOINT, or --init fixes it.",
+    },
+    {
+      q: "A container started with --cpus 1 runs a JVM service. Under load p99 latency triples, yet docker stats shows the container at about 100% CPU, never above. What is the most likely cause?",
+      options: [
+        "The host is out of CPU",
+        "The JVM sees one CPU and is garbage collecting constantly",
+        "The cgroup's CPU quota is exhausted each period, so the container is throttled",
+        "The network namespace adds latency under load",
+      ],
+      answer: 2,
+      why: "A CPU limit is a time budget per 100 ms period. Hitting it means waiting for the next period, which shows as latency, not errors. nr_throttled in cpu.stat confirms it. Host saturation would not cap usage at exactly the limit.",
+    },
+    {
+      q: "Two hosts run myapp:2.3. One shows a bug the other does not. docker image inspect shows different Id values. Why?",
+      options: [
+        "Docker assigns random IDs on pull",
+        "The tag was pushed again with different content between the two pulls",
+        "One host has a different storage driver",
+        "Image IDs include the host name",
+      ],
+      answer: 1,
+      why: "IDs and digests are hashes of content, so different values mean different bytes. A tag is a movable pointer and was repointed. Deploying by digest removes the ambiguity.",
+    },
+    {
+      q: "A container runs as root (no USER in the image). An attacker gets code execution inside it. Which statement is true with Docker's defaults?",
+      options: [
+        "They are UID 0 on the host, held back by dropped capabilities, seccomp and AppArmor or SELinux",
+        "They are mapped to an unprivileged host user by the user namespace",
+        "They cannot see any files at all, because of the mount namespace",
+        "They have the same privileges as a VM guest root",
+      ],
+      answer: 0,
+      why: "Docker does not create a user namespace by default, so UID 0 inside is UID 0 outside, as the kernel's OOM log shows. The remaining barriers are capabilities, seccomp and the LSM profile, which is why images should set a non-root USER.",
+    },
+    {
+      q: "A container with --memory 512m is restarted with exit 137. docker inspect shows OOMKilled false. What should you suspect next?",
+      options: [
+        "The kernel lied; it was an OOM kill",
+        "A SIGKILL from elsewhere, most often a stop whose grace period expired",
+        "The JVM threw OutOfMemoryError",
+        "A segmentation fault in native code",
+      ],
+      answer: 1,
+      why: "137 is SIGKILL from any sender. With OOMKilled false, the usual sender is the runtime after a SIGTERM that the process did not act on in time. An OutOfMemoryError exits through the JVM with a stack trace, and a segfault is 139.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Resource constraints](https://docs.docker.com/engine/containers/resource_constraints/), Docker documentation. Memory, swap and CPU flags and how they map to the kernel.
+- [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html) and [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html), Linux man-pages. Every namespace type, and the special signal rules for a namespace's PID 1.
+- [Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), Linux kernel documentation. `cpu.max`, `memory.max`, `cpu.stat` and OOM behaviour.
+- [OCI image specification](https://github.com/opencontainers/image-spec/blob/main/spec.md) and [OCI runtime specification](https://github.com/opencontainers/runtime-spec/blob/main/spec.md), Open Container Initiative. What an image and a runtime bundle are, field by field.
+- [gVisor documentation](https://gvisor.dev/docs/), the gVisor project. How a user-space kernel sandboxes containers and what it costs.

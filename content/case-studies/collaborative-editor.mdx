@@ -1,0 +1,237 @@
+export const reviewed = "2026-12";
+
+A rich-text document editor where several people type into the same document at once, see each other's cursors, keep working on a train with no signal, and can roll back to last Tuesday's version. This case study designs the editing core of such a product for 5 million daily users.
+
+The one thing that makes it hard is that every user must be able to type without waiting for the network, which means every user's copy of the document is briefly different from everyone else's. Two people change the same sentence in the same instant, each sees their own change first, and a few hundred milliseconds later both copies must be identical and must still contain what both of them meant. Everything else in the design (routing, persistence, presence, history) serves that one property.
+
+## Requirements
+
+**Functional**
+
+- Real-time co-editing of rich text (paragraphs, headings, bold, lists, links) by up to 100 simultaneous editors per document.
+- Presence: who is here, and where their cursor and selection are.
+- Offline editing for minutes to days, merged on reconnect.
+- Version history: automatic checkpoints, named versions, restore to any of them.
+- Permissions: owner, editor, commenter, viewer, and link sharing.
+
+**Quality targets**
+
+| Target | Value |
+| --- | --- |
+| Local keystroke to screen | Under 16 ms (one frame); never waits on the network |
+| Remote edit visible to other editors | p95 under 300 ms within a region |
+| Acknowledged edits lost | Zero: an edit is acknowledged only after it is durable |
+| Convergence | All replicas that have seen the same edits show the same document |
+| Editing availability | Typing always works locally; sync available 99.9% of the time |
+| Document size | Up to 1 million characters (several hundred pages) |
+
+**Non-goals.** Comment threads and suggestions (they ride the same channel but are their own design), spreadsheets and drawings, end-to-end encryption, and peer-to-peer sync without a server.
+
+## Estimates
+
+Assumptions: 5 million daily users, two sessions a day of 20 minutes each, a peak-to-average ratio of 3, 1.5 connected users per open document on average (most documents have one editor at a time), one batched operation message a second per active session (clients batch keystrokes every 50 to 100 ms and are idle much of the time), 100 bytes per stored operation, 50 KB of server memory per connection, a server-side document state of 20 bytes per character (text plus the per-character metadata discussed below), and a log store shard that sustains 10,000 appends a second.
+
+```text
+session-minutes: 5 M x 2 x 20 min             = 200 M per day
+avg concurrent:  200 M / 1,440 min            = about 139,000 sessions
+peak concurrent: 139,000 x 3                  = about 420,000 WebSockets
+open documents:  420,000 / 1.5                = about 280,000 at peak
+
+ops in:          420,000 x 1 per s            = 420,000 per s at peak
+ops out:         each op goes to the 0.5 other users on average
+                 420,000 x 0.5                = 210,000 messages per s
+
+op log:          139,000 avg ops/s x 86,400 x 100 B = about 1.2 TB per day
+log shards:      420,000 / 10,000             = 42 shards at peak
+
+memory:          420,000 x 50 KB              = 21 GB of connection state
+                 a 1 M character document x 20 B = 20 MB in memory
+largest room:    100 editors x 2 ops/s in, each sent to 99 others
+                 = 200 in, 19,800 out per s for one document on one server
+```
+
+| Quantity | Value | What it decides |
+| --- | --- | --- |
+| Peak WebSocket connections | about 420,000 | Session server fleet (tens of servers) |
+| Ops appended | 420,000 per s at peak | A sharded, append-only log store |
+| Op log growth | about 1.2 TB per day | Snapshots and compaction, not keep-forever |
+| Busiest document | about 20,000 messages per s out | One server can host it; caps editors at 100 |
+| Largest document state | about 20 MB | Snapshot loading, not op replay, on open |
+
+The numbers that drive the design are the log growth, which makes compaction mandatory, and the shape of the traffic: many small rooms with tiny fan-out, not a few huge ones. That shape is what makes "one server owns each document" cheap.
+
+## Interface
+
+HTTP handles documents, permissions and history; one WebSocket per open document carries editing ([polling, SSE and WebSockets](/learn/foundations/realtime-transports)).
+
+| Message | Direction | Key fields |
+| --- | --- | --- |
+| `join` | client to server | `doc_id`, auth token, `known_version` (what the client already has) |
+| `sync` | server to client | Either a snapshot plus the ops after it, or just the ops after `known_version` |
+| `update` | client to server | `client_id`, `client_seq`, encoded operations |
+| `ack` | server to client | `client_seq`, assigned `version` |
+| `remote` | server to clients | `version`, author, encoded operations |
+| `presence` | both ways | Cursor and selection anchors, name, colour; not persisted |
+| `GET /docs/{id}/versions` | HTTP | Checkpoints and named versions, cursor-paginated |
+| `POST /docs/{id}/restore` | HTTP | `version`; applied as a new edit, so restore is itself undoable |
+
+`(client_id, client_seq)` makes every update idempotent: a client that reconnects and resends unacknowledged updates cannot apply them twice.
+
+## Data model
+
+| Data | Store | Key | Notes |
+| --- | --- | --- | --- |
+| Documents, ACLs, share links | Postgres | `doc_id` | Small and relational; the permission check reads it |
+| Operation log | Sharded log store (Postgres shards by `doc_id`) | `(doc_id, version)` primary key | Append-only; the key rejects a second writer at the same version |
+| Snapshots | Object storage | `snapshots/{doc_id}/{version}` | Encoded document state at a version; immutable |
+| Named versions | Postgres | `(doc_id, version)` | Points at a snapshot; kept forever |
+| Ownership leases | Coordination store (etcd or similar) | `doc/{doc_id}` | Which session server owns the document, with an epoch |
+
+The log is partitioned by `doc_id` because every read and write is for one document ([partitioning and sharding](/learn/data/partitioning-and-sharding)). Each row stores the owner's epoch, so a log append is `INSERT ... (doc_id, version, epoch, ...)`, and the session server only appends `version = last + 1` under its current epoch.
+
+## Architecture
+
+<ArchDiagram
+  title="A session server per document"
+  nodes={[
+    { id: "client", label: "Editors", kind: "client", col: 1, row: 3, note: "local replica" },
+    { id: "router", label: "Edge router", kind: "gateway", col: 2, row: 3 },
+    { id: "directory", label: "Doc directory", kind: "service", col: 3, row: 1, note: "leases, epochs" },
+    { id: "session", label: "Session server A", kind: "service", col: 3, row: 3, note: "owns the doc" },
+    { id: "snapshots", label: "Snapshots", kind: "storage", col: 4, row: 4 },
+    { id: "sessionb", label: "Session server B", kind: "service", col: 2, row: 5 },
+    { id: "log", label: "Op log", kind: "database", col: 3, row: 5, note: "sharded by doc" },
+  ]}
+  edges={[
+    { from: "client", to: "router", label: "ws", both: true },
+    { from: "router", to: "directory", label: "who owns doc", via: "v", both: true },
+    { from: "router", to: "session", label: "by doc", both: true },
+    { from: "session", to: "directory", label: "renew lease" },
+    { from: "session", to: "log", label: "append, read tail", both: true },
+    { from: "session", to: "snapshots", label: "load, save", both: true },
+    { from: "router", to: "sessionb", label: "after failover", both: true },
+    { from: "sessionb", to: "log", label: "append", both: true },
+  ]}
+  steps={[
+    { title: "Open a document", text: "The router finds the owning server in the directory. The owner already has the document in memory, or loads the latest snapshot and the log tail after it, then sends the client only what it is missing.", path: ["client", "router", "directory", "router", "session", "snapshots", "session", "log", "session", "router", "client"] },
+    { title: "Type a character", text: "The client applies the edit locally at once and sends it. The owner assigns the next version, appends it to the log, then acknowledges the author and broadcasts to the other editors.", path: ["client", "router", "session", "log", "session", "router", "client"] },
+    { title: "Owner dies", text: "Server A's lease lapses. On reconnect the router has the directory grant B a lease with a higher epoch; B loads the latest snapshot and the log tail, and clients resend unacknowledged updates, which are idempotent.", path: ["client", "router", "directory", "router", "sessionb", "log", "sessionb", "router", "client"] },
+  ]}
+  caption="Every editor of a document talks to the one server that owns it, and that server is the only writer of the document's log."
+/>
+
+The edge router terminates the WebSocket and forwards it to the document's owner, which it learns from the directory and caches. The owner holds the document in memory, orders every incoming update, makes it durable, and fans it out. Snapshots let it start from a recent state instead of replaying a document's whole history. Nothing else writes the log.
+
+## Deep dives
+
+### The conflict, concretely
+
+Positions are the problem. Say the shared document is `abc`. Alice inserts `X` at position 1; Bob, at the same moment, deletes the character at position 2 (the `c`). Each applies their own edit first, then receives the other's:
+
+<SequenceDiagram
+  title="Two concurrent edits applied by position"
+  actors={["Alice", "Server", "Bob"]}
+  messages={[
+    { note: "Both start from abc." },
+    { from: "Alice", to: "Alice", label: "insert X at 1: aXbc" },
+    { from: "Bob", to: "Bob", label: "delete at 2: ab" },
+    { from: "Alice", to: "Server", label: "insert(1, X)" },
+    { from: "Bob", to: "Server", label: "delete(2)" },
+    { from: "Server", to: "Alice", label: "delete(2)", kind: "reply" },
+    { from: "Server", to: "Bob", label: "insert(1, X)", kind: "reply" },
+    { note: "Alice deletes b and gets aXc. Bob gets aXb. The copies have diverged." },
+  ]}
+  caption="Applying a remote edit at its original position is wrong whenever a concurrent edit has shifted the text."
+/>
+
+Bob's delete meant "the `c`", but it was expressed as an index, and Alice's insert moved the `c` from 2 to 3. There are two established families of fixes.
+
+**Operational transformation (OT)** keeps operations positional and transforms each incoming operation against the concurrent ones already applied: `delete(2)` transformed past `insert(1, X)` becomes `delete(3)`, and both sides converge on `aXb`. Ellis and Gibbs introduced the approach in 1989. Getting transformation right for every pair of operation types in rich text, under every interleaving, is notoriously hard when edits can be ordered differently at different sites; the Jupiter system (Nichols and colleagues, 1995) simplified it by routing everything through a central server, so each client only transforms against one other party. Google's 2010 posts on the then-new Docs editor describe an OT design of this kind, with changes flowing through a server.
+
+**Conflict-free replicated data types (CRDTs)**, formalised by Shapiro, Preguiça, Baquero and Zawirski in 2011, avoid positions altogether. Every character gets a unique, permanent identifier, and an insert says "after the character with id `a#1`", a delete says "the character with id `c#3`". Such operations commute: any replica that applies the same set, in any order, reaches the same state. Libraries such as Yjs and Automerge implement CRDTs for collaborative documents, and both describe themselves as able to sync without a central server.
+
+### OT or CRDT
+
+| Property | OT with a central server | Sequence CRDT |
+| --- | --- | --- |
+| Needs a central server for correctness | Yes, in the practical designs: it serialises operations | No; any replicas can merge in any order |
+| Metadata | Small: operations carry positions | An id per character, plus tombstones for deleted characters that concurrent edits may still refer to |
+| Metadata growth | Grows with the log only, which can be compacted | Document state itself grows with edit history until tombstones are collected, which needs to know no replica still refers to them |
+| Offline for days | Works, but the client must transform a long queue against everything that happened; slow and the riskiest code path | Natural: merge the two sets of operations |
+| Correctness burden | On you: transform functions for every operation pair | On the library: well-tested open-source implementations exist |
+| History and undo | Linear log, simple to reason about | Possible, but undo of one user's change among concurrent ones needs care either way |
+
+Real systems mix the two ideas. Figma's 2019 write-up on its multiplayer technology describes a central server that is the authority on document state, with conflict resolution inspired by CRDTs rather than OT, and a server process per multiplayer document.
+
+**The decision.** We use a CRDT library for the document model, behind a central session server per document. The library removes the hardest code to get right (rich-text transforms) and makes offline merge a non-event. The server is still there, for different reasons than OT's: it is where permissions are enforced, it gives every update a version so the log is a simple ordered sequence for persistence, catch-up and history, and it relays presence. The cost we accept is metadata: a heavily edited document carries tombstones, and we can only collect them safely for deletions older than the longest offline period we support (30 days). We rejected peer-to-peer sync because it has no enforcement point for permissions or revocation, and pure OT because offline-for-days is a requirement and the transform code is ours to get wrong.
+
+### One owner per document, and what happens when it dies
+
+All editors of a document must reach the same server, because that server holds the document in memory and assigns versions. Routing by a hash of `doc_id` works until servers are added or removed, when some documents move while their editors are connected. We use a directory instead: a lease per document in a coordination store, granted with a monotonically increasing **epoch**, renewed every few seconds by the owner, and cached by routers ([consensus and coordination](/learn/distributed/consensus-and-coordination)). A router that receives a connection for a document with no live lease asks the directory to assign one, choosing the least-loaded server.
+
+When an owner dies, its connections drop and its leases lapse after the lease period (assume 10 seconds). Clients reconnect with backoff and jitter; the first reconnect triggers assignment to a new server, which loads the latest snapshot, reads the log tail after it, and starts accepting updates. Clients keep typing throughout, because edits apply locally; they resend whatever was not acknowledged, and `(client_id, client_seq)` deduplicates.
+
+The dangerous case is an owner that is not dead but partitioned or paused, still holding connections and believing it owns the document. Its next append carries the old epoch, and the log rejects appends whose epoch is lower than the latest seen for that document. That is a fencing token, and it is what makes a second owner harmless rather than a split brain ([time and ordering](/learn/distributed/time-and-ordering) explains why the lease timer alone cannot guarantee it).
+
+<Callout kind="failure">
+A lease without a fencing check on the write path is not a lock. A garbage-collection pause longer than the lease lets two servers append to the same log, and the document's history forks silently.
+</Callout>
+
+### Durability, snapshots and version history
+
+An update is acknowledged only after it is in the log. The order on the server is: validate permission, assign version `n`, append, then acknowledge the author and broadcast `n` to the others. Broadcasting before the append would show other users an edit that might vanish if the server died a millisecond later. The append is on the critical path, so the owner batches all updates that arrive within a few milliseconds for one document into one append; at one op a second per user, batching rarely merges much, but it bounds the cost for the busiest rooms.
+
+Every 500 versions, or after a minute of quiet, the owner encodes the document state and writes a snapshot to object storage, then records it. Opening a document loads the newest snapshot and replays only the tail, so open time depends on document size, not age. Clients cache the document locally and send `known_version` on join, so a returning user downloads only the gap.
+
+The fine-grained log is kept 30 days, which serves undo, "who changed this paragraph" and the history slider. After that, compaction keeps one checkpoint snapshot per hour of activity, plus every named version forever, and deletes the operations between them. History older than 30 days is therefore coarser (hourly), which is the explicit trade for not storing 1.2 TB a day forever. Restoring a version computes the difference between the current state and the old one and applies it as an ordinary new edit, so connected editors see it arrive and can undo it.
+
+### Presence, offline and permissions
+
+**Presence** is ephemeral by design. Cursor and selection positions are sent at most ten times a second per user, relayed by the owner to the room, and never written to the log. Positions are anchored to character ids rather than indices, so a cursor stays next to the same word while others type above it. If the owner dies, presence is rebuilt as clients reconnect. The Yjs documentation describes the same split for its awareness protocol: presence state outside the document, and a client marked offline after 30 seconds without an update from it.
+
+**Offline** editing writes updates to local storage (IndexedDB in a browser) as well as applying them. On reconnect the client sends `known_version` and its pending updates; the server returns everything since `known_version`, and both sides merge. Because the CRDT merge is order-independent, a week of offline work merges with a week of other people's work deterministically. It may not merge *meaningfully*: two people rewriting the same paragraph get both rewrites interleaved by the library's rules. The client highlights regions that changed on both sides since the offline point so the user can review them.
+
+**Permissions** are checked at `join` from the ACL, cached on the owner for the session, and enforced per update: a viewer's socket receives updates but any `update` it sends is rejected ([authorization](/learn/security/authorization)). When an ACL changes, an event reaches the owner, which drops affected connections so they rejoin and are checked again. A user who edited offline and lost edit access in the meantime has their pending updates rejected on reconnect; the client offers to save them as a copy rather than discarding them.
+
+### Large documents
+
+A 1 million character document is about 20 MB of server state at the assumed 20 bytes a character, and its snapshot is a multi-megabyte download. Snapshots are served from object storage with a short-lived signed URL rather than through the session server, and the client renders the first screen before the whole state is parsed where the library allows it. The busiest-room arithmetic (about 20,000 messages a second for 100 active editors) is within one server's capacity, which is why the cap is set at 100 editors; beyond that, additional users join as viewers and receive updates in batches every second.
+
+## Failure modes
+
+**Session server crash.** Editors see a "reconnecting" indicator for up to the lease period plus reconnect time, keep typing, and then sync. No acknowledged edit is lost because acknowledgement follows durability.
+
+**Partitioned owner.** Its appends fail the epoch check; it drops its connections, and clients reconnect to the new owner. Without fencing this would be a forked document.
+
+**Log store shard down.** Appends fail for documents on that shard. Owners stop acknowledging; clients keep editing locally and show "not saved", then catch up when the shard recovers. Reads of loaded documents continue from memory.
+
+**Thundering reconnect.** A server with 20,000 connections dies and they all reconnect at once to the router and the directory. Client backoff with jitter and per-server assignment rate limits spread the reload of thousands of documents over a minute rather than a second.
+
+**Tombstone bloat.** A document edited for years grows far beyond its visible text, slowing open and merge. Monitored per document; compaction collects tombstones older than the offline limit by rewriting the snapshot.
+
+**A library bug that breaks convergence.** Replicas diverge silently. Clients periodically send a hash of their state at a known version; the owner compares, and a mismatch forces a full resync from the server's copy and raises an alert.
+
+## Growing the system
+
+**At 10 times** (4 million connections, 4 million ops a second), add session servers and log shards; the per-document model scales horizontally because documents are independent. The directory's lease renewals (one per open document every few seconds) become its main load, so renew per server for all its documents in one call rather than per document. Move snapshot creation off the owners to a background compactor reading the log.
+
+**At 100 times**, place owners in the region nearest the document's editors and move ownership when the audience shifts, since cross-region latency to a single owner breaks the 300 ms target for distant collaborators. Very large audiences (a company-wide document open by thousands) need a tree: the owner sends to relay servers that fan out to viewers. Keep the single owner per document; partitioning one document across owners gives up the simple ordered log that history, permissions and recovery depend on.
+
+## What to monitor
+
+- **Edit propagation latency**, client send to other clients' receipt, p50 and p95, measured with client timestamps against the server's version stamp.
+- **Unacknowledged update age** on clients, reported in telemetry: how long edits sit unsaved.
+- **Append latency and failures** on the log, including epoch rejections, which should be rare and each explainable by a failover.
+- **Reconnect rate** and time to resync after a server loss.
+- **Convergence check mismatches**, which should be zero.
+- **Document state size versus visible text size**, to catch tombstone bloat.
+- **Connections and documents per session server**, and the busiest room's message rate.
+
+## Further reading
+
+- [Concurrency control in groupware systems](https://dl.acm.org/doi/10.1145/67544.66963) (Ellis and Gibbs, SIGMOD 1989). The paper that introduced operational transformation, in the GROVE editor.
+- [High-latency, low-bandwidth windowing in the Jupiter collaboration system](https://dl.acm.org/doi/10.1145/215585.215706) (Nichols et al., UIST 1995). Central-server OT, the basis of most production OT designs.
+- [Conflict-free replicated data types](https://link.springer.com/chapter/10.1007/978-3-642-24550-3_29) (Shapiro, Preguiça, Baquero and Zawirski, SSS 2011). The formal definition of CRDTs and strong eventual consistency.
+- [What's different about the new Google Docs: Making collaboration fast](https://drive.googleblog.com/2010/09/whats-different-about-new-google-docs.html) (Google Drive Blog, 2010). How Docs' collaboration protocol moves changes through a server, with OT merging them.
+- [How Figma's multiplayer technology works](https://www.figma.com/blog/how-figmas-multiplayer-technology-works/) (Evan Wallace, 2019). A central authority per document with CRDT-inspired conflict resolution, and offline reconnect.
+- [Yjs documentation](https://docs.yjs.dev/) and its [awareness protocol](https://docs.yjs.dev/api/about-awareness). A widely used CRDT library for editors, and presence kept outside the document.

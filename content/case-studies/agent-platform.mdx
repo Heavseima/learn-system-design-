@@ -1,0 +1,275 @@
+export const reviewed = "2026-12";
+
+Five hundred tenant organisations submit tasks to an agent: "fix this failing test and open a pull request", "research these five vendors and write a comparison". A run lasts minutes to hours, makes dozens of model calls, runs code the model wrote, and touches the tenant's real systems. The platform has to run thousands of these at once.
+
+What makes it hard is that a run is a long, expensive process with side effects, steered by a non-deterministic model that reads untrusted text, and it must survive worker crashes and deploys without repeating a side effect or losing an hour of work. This case study designs the run loop, the sandbox, the tool layer and the scheduler around that. It builds on [agents, tool use and MCP](/learn/ai-systems/agents-and-tools), [long-running agents](/learn/ai-systems/durable-agents-and-memory) and [durable workflows](/learn/distributed/durable-workflows).
+
+## Requirements
+
+**Functional**
+
+- Submit a run with a task, a template (allowed tools, model route, sandbox image), resources such as a repository, and a budget.
+- Stream progress while it runs; let the user add messages, cancel, and read the full trace afterwards.
+- Pause for human approval before risky actions, and resume after the decision.
+- Produce artifacts: a branch and pull request, a report, files.
+
+**Quality targets**
+
+| Target | Value |
+| --- | --- |
+| Runs lost to a worker crash or deploy | None; at most the step in progress is redone |
+| Side effects repeated after a crash | None for tools with an idempotency path; others pause for a human |
+| Isolation | No run can read another run's sandbox, data or credentials |
+| Network from a sandbox | Allow-listed hosts only |
+| Budget overshoot | At most one model call past the ceiling |
+| Steps traced | Every model call, tool call, approval and compaction |
+| Queue wait, p95 at normal load | 30 s from submit to first step |
+| Compute held while waiting for approval | None beyond a stored snapshot |
+
+**Non-goals.** Agent quality (prompts, evals) is owned by template authors. Interactive chat latency is not a target. Sandboxes get no general internet access, and nothing runs inside tenant infrastructure.
+
+## Estimates
+
+Labelled assumptions for illustrative arithmetic; replace them with measurements.
+
+```text
+Runs (assumed)
+  40,000 runs/day -> 40,000 / 86,400 = 0.46 runs/s; peak hour 3x = 1.39 runs/s
+  average wall-clock duration 20 min = 1,200 s
+  concurrent runs (Little's law)  average 0.46 x 1,200 = 556, peak 1.39 x 1,200 = 1,667
+  plan for 2,000 concurrent sandboxes
+
+Steps and tokens per run (assumed)
+  60 model calls and 60 tool calls
+  input per model call 30,000 tokens (history kept under a 60,000 cap by compaction)
+  output per model call 600 tokens
+  per run  input 60 x 30,000 = 1.8M tokens, output 60 x 600 = 36,000 tokens
+
+Cost per run (assumed $3/M input, $15/M output, cached input $0.30/M, 70% of input cached)
+  uncached input  540,000 x 3 / 1e6    = $1.62
+  cached input  1,260,000 x 0.30 / 1e6 = $0.38
+  output           36,000 x 15 / 1e6   = $0.54
+  total about $2.54 per run; about $5.94 with no prompt caching
+  per day 40,000 x 2.54 = about $101,600
+
+Peak model traffic
+  1,667 runs x 60 calls / 1,200 s = 83 model calls/s
+  input  83 x 60 x 30,000 = 149M tokens/min; output 83 x 60 x 600 = 3M tokens/min
+
+Checkpoints
+  120 step records per run -> 4.8M/day; peak 83 x 2 = 166 writes/s
+  8 KB inline per record -> 38 GB/day, about 1.15 TB at 30 days; large outputs in object storage
+
+Sandboxes (assumed 2 vCPU, 4 GiB each; hosts of 64 vCPU, 256 GiB)
+  2,000 x 2 = 4,000 vCPU; 2,000 x 4 = 8,000 GiB
+  CPU overcommitted 2x (sandboxes mostly wait on the model) -> 32 hosts by CPU, 32 by memory
+  plus 25% headroom -> about 40 hosts
+```
+
+| Quantity | Estimate | What it drives |
+| --- | --- | --- |
+| Concurrent runs at peak | About 1,700, plan 2,000 | Sandbox fleet, scheduler |
+| Model calls | 83/s at peak | Gateway and provider capacity |
+| Input tokens | 149M per minute at peak | The binding external limit; prompt caching matters most |
+| Cost per run | About $2.54, $5.94 uncached | Budget defaults, caching discipline |
+| Checkpoint writes | 166/s | Easy for one Postgres primary |
+| Sandbox hosts | About 40 | Host pool, warm pool size |
+
+Input tokens dominate both cost and provider limits, because every call resends the run's history. That is why context management and cache-friendly prompts are core design, not tuning.
+
+## Interface
+
+| Call | Key fields | Notes |
+| --- | --- | --- |
+| `POST /v1/runs` | `template_id`, `task`, resources, `budget_usd`, `max_duration`, `Idempotency-Key` | Returns `202` with `run_id`; a repeated key returns the same run |
+| `GET /v1/runs/{id}` | | Status, step count, spend against budget, pending approval |
+| `GET /v1/runs/{id}/events` | `Last-Event-ID` | SSE; event ids are step sequence numbers, so a reconnect resumes |
+| `POST /v1/runs/{id}/messages` | text | Steering input, delivered at the next step boundary |
+| `POST /v1/runs/{id}/approvals/{approval_id}` | `decision`, `reason` | Only users with the approver role for that tool |
+| `POST /v1/runs/{id}/cancel` | | Takes effect at the next step boundary; the sandbox is destroyed |
+| `GET /v1/runs/{id}/trace` | cursor | Every step with inputs, outputs, tokens, cost and timing |
+
+## Data model
+
+Postgres holds run state, because the checkpoint must append a step and advance the run in one transaction with a conditional check on who owns the run. Large payloads (prompts, tool outputs, workspace snapshots) go to object storage, referenced by key.
+
+```sql
+CREATE TABLE runs (
+  run_id       uuid PRIMARY KEY,
+  tenant_id    uuid NOT NULL,
+  status       text NOT NULL,     -- queued, running, waiting_approval, waiting_provider, done, failed, stopped_budget
+  step_seq     int NOT NULL DEFAULT 0,
+  lease_epoch  bigint NOT NULL DEFAULT 0,   -- fencing token, bumped on every takeover
+  lease_until  timestamptz,
+  budget_usd   numeric NOT NULL,
+  spent_usd    numeric NOT NULL DEFAULT 0,
+  sandbox_ref  text,              -- running VM id or snapshot key
+  context_ref  text               -- current compacted context in object storage
+);
+CREATE INDEX runs_ready ON runs (status, tenant_id);
+CREATE TABLE run_steps (
+  run_id uuid, seq int, kind text,          -- model_call, tool_call, approval, compaction
+  input_ref text, output_ref text, tokens_in int, tokens_out int, cost_usd numeric,
+  started_at timestamptz, ended_at timestamptz,
+  PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE tool_effects (
+  run_id uuid, effect_key text, status text, result_ref text,  -- started, done
+  PRIMARY KEY (run_id, effect_key)
+);
+```
+
+`run_steps` is partitioned by month for retention. At 166 writes a second one primary is enough; the growth section says when it stops being.
+
+**Why not a workflow engine?** A durable execution engine such as Temporal fits this shape (model and tool calls as activities, approval as a signal) and a team already running one should use it. This design keeps a small step table because every step has the same shape, the scheduler needs per-tenant fairness across runs, and run history is also the product's trace. The cost is owning lease and recovery code that an engine would provide.
+
+## Architecture
+
+<ArchDiagram
+  title="Agent platform: one step of a run"
+  nodes={[
+    { id: "client", label: "Tenant app", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Runs API", kind: "service", col: 2, row: 2 },
+    { id: "queue", label: "Run queue", kind: "queue", col: 3, row: 2, note: "fair per tenant" },
+    { id: "worker", label: "Step workers", kind: "worker", col: 4, row: 2 },
+    { id: "db", label: "Run store", kind: "database", col: 3, row: 3, note: "checkpoint per step" },
+    { id: "tools", label: "Tool proxy", kind: "service", col: 4, row: 1, note: "scoped credentials" },
+    { id: "ext", label: "Tenant systems", kind: "external", col: 5, row: 1 },
+    { id: "sandbox", label: "Run sandboxes", kind: "worker", col: 5, row: 2, note: "microVM per run" },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 4, row: 4 },
+    { id: "model", label: "Models", kind: "model", col: 5, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "SSE", both: true },
+    { from: "api", to: "queue", label: "enqueue" },
+    { from: "queue", to: "worker", label: "lease" },
+    { from: "worker", to: "db", label: "checkpoint", via: "v", both: true },
+    { from: "api", to: "db", label: "read events", via: "v", both: true },
+    { from: "worker", to: "sandbox", label: "exec", both: true },
+    { from: "worker", to: "tools", label: "call", both: true },
+    { from: "tools", to: "ext", label: "scoped" },
+    { from: "worker", to: "gw", label: "prompt", both: true },
+    { from: "gw", to: "model", label: "tokens", both: true },
+  ]}
+  steps={[
+    { title: "Run a step", text: "A worker leases the run, sends the context to the model through the gateway and checkpoints the reply. The model asked for a command, so the worker runs it in the run's sandbox and checkpoints the result.", path: ["client", "api", "queue", "worker", "gw", "model", "gw", "worker", "db", "worker", "sandbox", "worker", "db"] },
+    { title: "Progress to user", text: "Each committed step becomes an event. The API reads events after the client's last sequence number and streams them over SSE, so a reconnect loses nothing.", path: ["worker", "db", "api", "client"] },
+    { title: "Worker crashes", text: "The lease expires. Another worker takes the run, bumping the fencing epoch, reloads the last checkpoint and reattaches the sandbox. Only the step in flight is redone.", path: ["queue", "worker", "db", "worker", "sandbox"] },
+    { title: "Approval gate", text: "The model asks to merge a pull request. The worker records an approval request and releases the run. When the user approves, the run is requeued and the tool proxy performs the merge with a scoped token.", path: ["worker", "db", "api", "client", "api", "queue", "worker", "tools", "ext"] },
+  ]}
+  caption="Workers hold no state between steps: the run store is the run, and the sandbox is reattached or restored from a snapshot."
+/>
+
+A worker that leases a run executes one step at a time: call the model, checkpoint; execute the requested tool call, checkpoint; repeat. It keeps the run while it is making progress, renewing the lease at each checkpoint, and gives it back when the run must wait (approval, provider backoff, a sub-agent) or after a time slice so other tenants get a turn. Events committed to the run store stream to the user; token-by-token model output also goes out through an ephemeral pub/sub channel, but only step events are durable.
+
+**The trace is the step table.** Every row in `run_steps` is also emitted as a span (run, step, model call or tool call) with tokens, cost, latency and the payload references, so one run can be read top to bottom when a user asks "why did it delete that file". Because steps are checkpointed, a single step can be replayed from its stored input against a new prompt or model, which is how template authors debug a bad decision without rerunning an hour of work. Payloads hold tenant code and data, so trace access is scoped to the tenant and to on-call engineers with a logged reason, and payloads expire after 30 days while the step metadata is kept for a year for audit, as [observability](/learn/reliability/observability) and [privacy](/learn/security/privacy-and-data-lifecycle) require.
+
+## Deep dives
+
+### The run as a durable state machine
+
+The checkpoint is the core of the design. After every model call and every tool call, the worker commits one transaction:
+
+```sql
+UPDATE runs
+   SET step_seq = step_seq + 1, spent_usd = spent_usd + $cost,
+       lease_until = now() + interval '60 seconds', context_ref = $ctx
+ WHERE run_id = $run AND lease_epoch = $epoch AND step_seq = $seq;
+-- zero rows updated: another worker owns this run now; abandon without side effects
+INSERT INTO run_steps (run_id, seq, kind, input_ref, output_ref, tokens_in, tokens_out, cost_usd, started_at, ended_at)
+VALUES ($run, $seq + 1, $kind, $in, $out, $tin, $tout, $cost, $t0, now());
+```
+
+The `lease_epoch` condition is a fencing token. A worker that paused for a long garbage collection and lost its lease cannot commit over the worker that took the run, because the epoch moved on. Payloads are written to object storage before the transaction, under keys that include the run and sequence number, so a retried write is harmless.
+
+**Crash recovery.** A sweeper requeues runs whose lease expired. The next worker bumps the epoch, reads the last committed step and continues from there. If the crash came after a model call returned but before the checkpoint, that call is repeated: one call's tokens wasted, and possibly a different answer, which is acceptable because nothing acted on the first one.
+
+**Side effects are the dangerous case.** A crash after a tool ran but before the checkpoint means the next worker cannot tell whether it ran. Every side-effecting tool call therefore goes through the `tool_effects` ledger, with `effect_key` derived from the run, the step sequence and the call's arguments:
+
+1. Insert the effect as `started`. If it already exists as `done`, return the stored result without calling anything.
+2. If it exists as `started`, the outcome is unknown. Tools that support it are asked ("is there a pull request for branch `agent/run-123`?"); otherwise the run pauses for a human.
+3. Pass `effect_key` as the idempotency key to any downstream API that accepts one, then mark the effect `done` with its result.
+
+This is the pattern from [delivery and idempotency](/learn/distributed/delivery-and-idempotency) applied per tool, and it is why each tool in the registry must declare how it is made idempotent before it can be enabled.
+
+**Deploys** are a non-event: workers stop leasing, finish the step in hand, checkpoint and exit; the runs are picked up by new workers. Step code that changes how it reads old checkpoints is versioned, and runs record the template version they started on.
+
+### Sandboxes, egress and credentials
+
+Each run gets its own execution environment, because the agent runs code that a model wrote after reading untrusted text. The candidate technologies differ in what stands between that code and the host:
+
+| Option | Isolation boundary, per its documentation | What you pay |
+| --- | --- | --- |
+| Container | Shared host kernel; namespaces, cgroups, seccomp | One kernel bug away from the host and every other tenant |
+| gVisor | A user-space application kernel that handles the workload's system calls | gVisor documents reduced compatibility and higher per-system-call overhead |
+| Firecracker microVM | Hardware virtualisation through KVM with a minimal device model; one microVM per Firecracker process | Needs KVM (bare metal or nested virtualisation), your own kernel and root filesystem images |
+
+This design uses Firecracker microVMs. The Firecracker design document treats the guest as untrusted from the first instruction, recommends starting it through the jailer, which applies cgroups, namespaces and a chroot and drops privileges, and notes that Firecracker installs its own seccomp filters. The NSDI 2020 paper describes it running AWS Lambda and Fargate. gVisor is a reasonable choice where KVM is unavailable; plain containers are not, for code from many tenants.
+
+**Start time** is hidden with a warm pool of booted microVMs per image, sized from the arrival rate, and with snapshots: a run waiting for approval is snapshotted and stopped, then restored on resume. Firecracker's documentation treats snapshot files as trusted input, so snapshots are stored encrypted and readable only by the host agent.
+
+**Network egress.** Firecracker's network device is backed by a host TAP device, and its documentation says it does no traffic filtering itself, so the host does it. Each microVM's TAP is firewalled to reach only an egress proxy. The proxy allows the hosts in the run's template (the tenant's git host, package registries) and denies everything else, including cloud metadata addresses and internal networks, and logs every connection with the run id.
+
+**Credentials are short-lived, scoped and mostly outside the sandbox.** The tool proxy holds credentials and attaches them after the model has chosen an action, so the model and the sandbox never see them. Where code inside the sandbox needs a credential, such as `git push`, the platform mints one per run: a GitHub App installation token, which GitHub documents as expiring after one hour and which can be narrowed to specific repositories and permissions, or AWS STS credentials with a session policy, whose duration can be as short as 15 minutes. Long runs refresh through the proxy rather than receiving anything longer-lived. [Secrets and encryption](/learn/security/secrets-and-encryption) covers the vault side.
+
+### Tools, permissions and the approval gate
+
+Every tool is registered with a risk class decided by the platform, never by the tool's own description. Tool annotations from MCP servers are hints: the MCP specification (revision 2026-07-28) says clients must treat them as untrusted unless the server is trusted.
+
+| Class | Examples | Policy |
+| --- | --- | --- |
+| Read | Read file, search code, fetch an allow-listed page | Automatic |
+| Sandbox write | Edit files, run tests | Automatic; the sandbox is disposable |
+| External, reversible | Push a branch, open a draft pull request | Automatic within the template's scope |
+| External, irreversible or outward | Merge, deploy, send a message, delete, spend money | Approval required |
+
+**The approval gate pauses the run, not a worker.** The worker writes an approval step with the exact effect (the diff to merge, the message and its recipients), sets the status to `waiting_approval`, snapshots the sandbox and releases the lease. The user sees the request in the event stream. A decision requeues the run at high priority; no decision in 24 hours fails the run with a summary. Following the containment rule in the [prompt injection lesson](/learn/ai-systems/llm-security), a template can also require approval for any outward action once the run has read untrusted content such as issue text or web pages.
+
+### Context, scheduling and budgets
+
+**Context.** History is capped at an assumed 60,000 tokens per call. Three tools keep it there. Large tool outputs (a 200 KB test log) are written to a file in the sandbox and the context gets a pointer plus the first and last lines; the agent reads slices with a tool. When history passes the cap, a compaction step summarises older steps into a structured state (goal, decisions, files changed, open questions); the original steps stay in the run store for audit. Self-contained subtasks run as sub-agents: child runs with their own context and a slice of the parent's budget, returning a condensed result. Anthropic's write-up on its multi-agent research system reports that its multi-agent runs used about 15 times the tokens of chat interactions, so sub-agents are a cost decision. Every compaction changes the prompt prefix and loses the provider's prompt cache, so compact rarely and in large steps, and keep the stable prefix (instructions, then tool definitions in a fixed order) first.
+
+**Scheduling.** Each tenant has a concurrency limit from its plan. The queue holds ready runs per tenant, and the scheduler picks tenants by deficit round robin weighted by plan, then the oldest run within the tenant, so one tenant submitting 5,000 runs waits behind its own runs, not in front of everyone else's. Workers give the run back after a time slice of a few minutes even when it could continue. Model tokens are limited per tenant again at the gateway; the [LLM gateway case study](/case-studies/llm-gateway) designs that layer.
+
+**Budgets stop runs.** Before each model call the worker checks that spend plus the worst-case cost of the next call (estimated input plus `max_tokens` at the route's price) fits the budget. The last 3% of the budget is reserved for one wrap-up call that writes a summary of what was done and what remains, so a stopped run is still useful. Step caps (assumed 200) and a wall-clock cap apply too, and sandbox minutes count against the budget.
+
+## Failure modes
+
+**Stuck loop.** The agent repeats the same failing command or alternates between two edits. The user sees steps but no progress, and spend climbs. Contained by detecting identical tool calls with identical results three times in a window, by the step cap, and by the budget; the run stops with a summary.
+
+**Poisoned tool result.** A dependency's README or an issue comment tells the agent to push credentials somewhere. Contained by the egress allow-list (nowhere to send them), credentials kept outside the sandbox, and approval for outward actions after untrusted reads. The trace shows the instruction and the step that read it.
+
+**Provider outage mid-run.** Calls fail before the first token and the gateway's fallbacks are exhausted. Switching a run to a different model halfway changes its behaviour and loses its prompt cache, so the run moves to `waiting_provider`, releases its worker, snapshots its sandbox and retries with backoff for up to 30 minutes. The user sees "waiting for model capacity", and no work is lost.
+
+**Sandbox will not start.** An image pull fails or a host is out of capacity. The run stays queued and does not spend budget; placement retries on another host, and after three failures the run fails with a platform error, not a task error. An alert fires on start failure rate per image.
+
+**Worker dies during a side-effecting tool call.** Covered by the effects ledger: the next worker either confirms the outcome with the tool or pauses for a human.
+
+**Approval never answered.** The run waits as a snapshot and costs storage only; it fails cleanly at 24 hours.
+
+## Growing the system
+
+**At 10 times** (about 20,000 concurrent runs, 1.5B input tokens a minute at peak) model capacity is the constraint. Spread routes across providers and regions through the gateway, negotiate reserved capacity, and consider self-hosted models for high-volume steps such as summarising tool output. The run store at about 1,660 writes a second is still within reach of one well-provisioned Postgres primary, but split `run_steps` payload metadata from run state first, and shard by `run_id` hash when the primary's write headroom drops under 50%. Sandbox hosts grow to about 400, so warm pools per image and snapshot restore become the start-latency lever.
+
+**At 100 times** move to cells: independent stamps, each with its own run store, queue, workers, sandbox hosts and egress proxies, serving a fixed set of tenants. A thin global control plane routes a tenant's requests to its cell. Cells cap the damage of a bad deploy or a noisy tenant and make each store's size predictable. The order is: model capacity, then sandbox start latency, then store sharding, then cells.
+
+## What to monitor
+
+- **Queue wait** p95 per tenant tier against 30 s, and runs waiting by status.
+- **Step latency** split into model time and tool time, and steps per run.
+- **Runs without progress** for 10 minutes, and loop detections.
+- **Crash recoveries and ambiguous effects**: lease takeovers per hour and effects found `started` on takeover.
+- **Sandbox start** p95 and failure rate per image; warm pool depth.
+- **Approval wait time** and expired approvals.
+- **Spend per run** against budget, budget stops, and prompt cache hit rate (a drop doubles cost).
+- **Input tokens per minute** against provider limits, and provider error rate by route.
+- **Trace completeness**: every run's step count in the run store matches its spans, exported with the OpenTelemetry GenAI semantic conventions (still in Development status as of late 2026, so pin the version you emit).
+
+## Further reading
+
+- [Firecracker: Lightweight Virtualization for Serverless Applications](https://www.usenix.org/conference/nsdi20/presentation/agache) (Agache et al., NSDI 2020). The design of the microVM monitor and why AWS built it for multi-tenant code.
+- [Firecracker design](https://github.com/firecracker-microvm/firecracker/blob/main/docs/design.md), Firecracker documentation. The threat model, the jailer, rate limiters and what host networking must filter.
+- [What is gVisor?](https://gvisor.dev/docs/), gVisor documentation. The application-kernel alternative and its stated compatibility and performance costs.
+- [Tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools), Model Context Protocol specification, revision 2026-07-28. Tool definitions, untrusted annotations and the client's security obligations.
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system), Anthropic. A published production agent system: orchestration, sub-agents, token cost and debugging long runs.
+- [Events and Event History](https://docs.temporal.io/workflow-execution/event), Temporal documentation. How a durable execution engine records progress, if you build the run loop on one.

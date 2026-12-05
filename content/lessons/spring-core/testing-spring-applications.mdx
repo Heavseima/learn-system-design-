@@ -1,0 +1,509 @@
+export const reviewed = "2026-12";
+
+A refactor of the order service changed how the `Location` header is built, every test passed, and the mobile app broke in production because it follows that header after a create. The existing tests were all `@SpringBootTest`: slow enough that people ran them only in CI, and none of them looked at headers. You are asked to fix both problems: tests that catch this class of bug, and a suite fast enough to run before every push.
+
+By the end you will have a unit test for `OrderService`, a web slice test for `OrderController` that asserts status codes and the `Location` header, and one full-context test over real HTTP, plus the Testcontainers setup for when a real database arrives. Written against Spring Boot 4.2 (Spring Framework 7.1), JUnit 6.1 (the Jupiter API, successor to JUnit 5), Mockito 5.24, AssertJ 3.27, Testcontainers 2.0 and Java 25.
+
+You start from the order service built in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
+
+## What each kind of test exercises, and what it costs
+
+A test's cost is mostly what it has to start: nothing for a plain JUnit test, part of a Spring context for a slice, all of it (plus perhaps a web server and a database container) for a full-context test. The more it starts, the more wiring mistakes it catches and the slower it runs.
+
+<ArchDiagram
+  title="How far into the order service each test reaches"
+  nodes={[
+    { id: "tomcat", label: "Embedded Tomcat", kind: "gateway", col: 1, row: 1, note: "RANDOM_PORT" },
+    { id: "test", label: "Test class", kind: "client", col: 1, row: 2 },
+    { id: "mvc", label: "Spring MVC", kind: "service", col: 2, row: 2, note: "MockMvc enters here" },
+    { id: "controller", label: "OrderController", kind: "service", col: 3, row: 2 },
+    { id: "service", label: "OrderService", kind: "service", col: 4, row: 3 },
+    { id: "repo", label: "OrderRepository", kind: "service", col: 5, row: 3 },
+    { id: "db", label: "Postgres container", kind: "database", col: 5, row: 4, note: "Testcontainers" },
+  ]}
+  edges={[
+    { from: "test", to: "tomcat", label: "HTTP" },
+    { from: "tomcat", to: "mvc", label: "socket" },
+    { from: "test", to: "mvc", label: "MockMvc" },
+    { from: "mvc", to: "controller", label: "call" },
+    { from: "controller", to: "service", label: "call" },
+    { from: "test", to: "service", label: "new", via: "v" },
+    { from: "service", to: "repo", label: "save" },
+    { from: "repo", to: "db", label: "JDBC" },
+  ]}
+  steps={[
+    { title: "Unit test", text: "The test constructs OrderService itself and hands it a Mockito mock or an in-memory fake. No Spring, no context, a few milliseconds per test.", path: ["test", "service", "repo"] },
+    { title: "@WebMvcTest slice", text: "Spring starts only the MVC infrastructure and OrderController. MockMvc feeds requests into the DispatcherServlet without a socket, and OrderService is a mock, so the test checks HTTP mapping, binding, status and headers.", path: ["test", "mvc", "controller", "service"] },
+    { title: "Full context", text: "@SpringBootTest with a random port starts the whole application and Tomcat. The test speaks real HTTP, so filters, converters and every bean are exercised together.", path: ["test", "tomcat", "mvc", "controller", "service", "repo"] },
+    { title: "With a real database", text: "Once the repository talks to Postgres, Testcontainers starts a throwaway database in Docker and @ServiceConnection points the DataSource at it.", path: ["test", "tomcat", "mvc", "controller", "service", "repo", "db"] },
+  ]}
+  caption="Each step to the right buys more realism and costs a larger context to start."
+/>
+
+Timings below were measured while writing this lesson (warm Maven cache, image already pulled). Read them as relative sizes.
+
+| Annotation | What it loads | Measured here | Use it for |
+| --- | --- | --- | --- |
+| None (plain JUnit) | Nothing; you call `new` | 0.2 s for the class | Rules in services and domain types |
+| `@JsonTest` | Jackson and `JacksonTester` | Not measured; a small context | The JSON shape of a record |
+| `@WebMvcTest` | MVC infrastructure, chosen controllers, advices, filters | Context in 0.35 s | Mapping, validation, status codes, headers |
+| `@DataJpaTest` | JPA, repositories, a `DataSource`; each test rolls back | Container plus context in 4.7 s | Queries, mappings, constraints |
+| `@SpringBootTest` | Every bean in the application | Context in 1.3 s, growing with the app | Wiring, configuration, end-to-end flows |
+
+So: many unit tests, a slice per controller and repository, and a handful of full-context tests for the flows that matter most. Making `@SpringBootTest` the default is how suites end up taking minutes, mostly in context startup.
+
+## Unit tests: no Spring at all
+
+`OrderService` takes its repository through the constructor, so a test can build it with anything that implements `OrderRepository`. That is the payoff of constructor injection: the test needs no framework to supply dependencies.
+
+First, a test data builder. Every test that spells out `Order`'s five constructor arguments breaks when the record gains a sixth; a builder holds defaults and each test overrides only what it cares about. In `src/test/java/com/example/orders/OrderBuilder.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+
+final class OrderBuilder {
+
+    private long id = 1;
+    private String customerId = "c-42";
+    private List<Order.LineItem> lineItems =
+            List.of(new Order.LineItem("BOOK-1", 2, new BigDecimal("12.50")));
+    private Order.Status status = Order.Status.NEW;
+    private Instant createdAt = Instant.parse("2026-12-01T10:00:00Z");
+
+    static OrderBuilder anOrder() {
+        return new OrderBuilder();
+    }
+
+    OrderBuilder id(long id) {
+        this.id = id;
+        return this;
+    }
+
+    OrderBuilder customerId(String customerId) {
+        this.customerId = customerId;
+        return this;
+    }
+
+    OrderBuilder status(Order.Status status) {
+        this.status = status;
+        return this;
+    }
+
+    Order build() {
+        return new Order(id, customerId, lineItems, status, createdAt);
+    }
+}
+```
+
+The test, in `src/test/java/com/example/orders/OrderServiceTest.java`. The first method uses a Mockito mock to check an interaction; the second uses the real in-memory repository as a fake, because paging arithmetic is easier to trust against real behaviour than against stubbed answers:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+
+class OrderServiceTest {
+
+    private final OrderRepository repository = mock(OrderRepository.class);
+    private final OrderService service = new OrderService(repository);
+
+    @Test
+    void placeStartsANewOrderWithTheNextId() {
+        when(repository.nextId()).thenReturn(7L);
+        when(repository.save(any(Order.class))).thenAnswer(call -> call.getArgument(0));
+
+        Order order = service.place("c-42",
+                List.of(new Order.LineItem("BOOK-1", 2, new BigDecimal("12.50"))));
+
+        assertThat(order.id()).isEqualTo(7L);
+        assertThat(order.status()).isEqualTo(Order.Status.NEW);
+        assertThat(order.total()).isEqualByComparingTo("25.00");
+        verify(repository).save(order);
+    }
+
+    @Test
+    void listReadsTheRightSliceFromARealRepository() {
+        var repo = new InMemoryOrderRepository();
+        var withFake = new OrderService(repo);
+        for (int i = 1; i <= 5; i++) {
+            repo.save(OrderBuilder.anOrder().id(i).customerId("c-" + i).build());
+        }
+
+        List<Order> page = withFake.list(1, 2);
+
+        assertThat(page).extracting(Order::id).containsExactly(3L, 4L);
+    }
+}
+```
+
+JUnit creates a new instance of the test class for every test method, so the field initialisers give each test a fresh mock. `isEqualByComparingTo` compares `BigDecimal` values by `compareTo`, so `25.00` equals `25.0`; `isEqualTo` would compare scale too and fail.
+
+<Callout kind="rule">
+Mock what you own and what is slow or external; use a fake when a simple real implementation exists. A test full of `when(...)` lines mostly tests that you wrote the stubs correctly.
+</Callout>
+
+## Slice tests: one layer with Spring around it
+
+The `Location` bug lived in HTTP translation, which no unit test passes through. `@WebMvcTest` starts just enough: `DispatcherServlet`, message converters, `@ControllerAdvice` beans, filters, `WebMvcConfigurer`s and the controllers you name. It does not scan `@Service`, `@Repository` or ordinary `@Component` beans, so the controller's `OrderService` must be supplied.
+
+`@MockitoBean` does that: it registers a Mockito mock in the test's context in place of (or in the absence of) a bean of that type. It is Spring Framework's replacement for Spring Boot's `@MockBean`, which was deprecated in Boot 3.4 and is gone in Boot 4. `MockMvcTester` is the AssertJ-flavoured front end to MockMvc, added in Framework 6.2; `@WebMvcTest` auto-configures it.
+
+In `src/test/java/com/example/orders/OrderControllerTest.java`, the setup:
+
+```java
+package com.example.orders;
+
+import static com.example.orders.OrderBuilder.anOrder;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+import java.util.Optional;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+
+@WebMvcTest(OrderController.class)
+class OrderControllerTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @MockitoBean
+    private OrderService orders;
+```
+
+And the tests, which close the class:
+
+```java
+    @Test
+    void createReturns201AndALocationHeader() {
+        given(orders.place(eq("c-42"), anyList())).willReturn(anOrder().id(1).build());
+
+        assertThat(mvc.post().uri("/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"customerId":"c-42",
+                         "items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}
+                        """))
+                .hasStatus(HttpStatus.CREATED)
+                .hasHeader("Location", "http://localhost/orders/1")
+                .bodyJson().extractingPath("$.status").isEqualTo("NEW");
+    }
+
+    @Test
+    void unknownOrderReturns404() {
+        given(orders.find(99)).willReturn(Optional.empty());
+
+        assertThat(mvc.get().uri("/orders/99")).hasStatus(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    void malformedJsonIsRejectedBeforeTheService() {
+        assertThat(mvc.post().uri("/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"customerId\":"))
+                .hasStatus(HttpStatus.BAD_REQUEST);
+        verifyNoInteractions(orders);
+    }
+}
+```
+
+MockMvc builds a mock servlet request with host `localhost` and no port, which is why the expected header is `http://localhost/orders/1`. The request goes through the real argument resolvers and Jackson, so the third test proves that a body Jackson cannot parse never reaches the service. If you followed [Validation and error handling](/learn/spring-core/validation-and-error-handling), the same pattern asserts 400 problem bodies, and the advice is loaded automatically because `@WebMvcTest` includes `@ControllerAdvice` beans.
+
+The other slices work the same way: `@DataJpaTest` starts JPA and your repositories and rolls each test back, and `@JsonTest` starts only Jackson with a `JacksonTester` for asserting a record's JSON.
+
+## Full-context tests and the context cache
+
+Some bugs only appear when everything is wired together: a missing bean, a property that does not bind, a filter that rewrites a header. `@SpringBootTest` starts the whole application. With `webEnvironment = RANDOM_PORT` it also starts Tomcat on a free port, so parallel builds on one machine never collide. `@AutoConfigureRestTestClient` gives you a `RestTestClient`, Framework 7's test client, already pointed at that port.
+
+In `src/test/java/com/example/orders/OrdersApiIntegrationTest.java`:
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.client.RestTestClient;
+
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@AutoConfigureRestTestClient
+class OrdersApiIntegrationTest {
+
+    @Autowired
+    private RestTestClient client;
+
+    @Test
+    void createdOrderCanBeFetchedFromItsLocation() {
+        URI location = client.post().uri("/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("""
+                        {"customerId":"c-7",
+                         "items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}]}
+                        """)
+                .exchange()
+                .expectStatus().isCreated()
+                .returnResult(String.class)
+                .getResponseHeaders().getLocation();
+
+        client.get().uri(location)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.customerId").isEqualTo("c-7");
+    }
+}
+```
+
+This is the test that would have caught the production bug: it follows the `Location` header the way the mobile app does. It does not assume the order gets id 1, because the context, and the in-memory repository inside it, may be shared with other tests.
+
+That sharing is the context cache. Spring's TestContext framework keeps every context it starts, keyed by the test's configuration, and reuses it for any later test class with an identical key. The Framework 7.1 reference lists what goes into the key: configuration classes, active profiles, `@TestPropertySource` and inline properties, `@DynamicPropertySource` methods and bean overrides such as `@MockitoBean`. Change any of those and the next class gets a new context. The cache holds 32 contexts by default and evicts the least recently used.
+
+When we added two copies of `OrdersApiIntegrationTest`, one identical and one with a single `@MockitoBean Clock` field, the cache statistics line went from `size = 3, missCount = 3` to `size = 4, missCount = 4`: the identical copy reused a context and the one with a mock started its own. That is how suites get slow: each class with its own mocks, profile or property tweak pays a full startup, and `@DirtiesContext` discards a context on purpose.
+
+<Callout kind="production">
+To find out how many contexts your suite starts, run `./mvnw test -Dlogging.level.org.springframework.test.context.cache=debug` and read the last `cache statistics` line. Then move mocks into a shared base class or a `@TestConfiguration`, so that classes with the same needs have the same key.
+</Callout>
+
+## A real Postgres with Testcontainers
+
+An embedded database accepts SQL that Postgres rejects, and the reverse. Once the order service stores orders in Postgres ([JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories) gets it there), test against Postgres. Testcontainers starts a container in Docker for the test and removes it afterwards; Spring Boot's `@ServiceConnection` reads the container's host, port and credentials and defines the connection details bean that the `DataSource` auto-configuration uses, overriding any `spring.datasource.*` properties.
+
+That project needs, in `pom.xml` next to its JPA starter and Postgres driver:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-testcontainers</artifactId>
+    <scope>test</scope>
+</dependency>
+<dependency>
+    <groupId>org.testcontainers</groupId>
+    <artifactId>testcontainers-junit-jupiter</artifactId>
+    <scope>test</scope>
+</dependency>
+<dependency>
+    <groupId>org.testcontainers</groupId>
+    <artifactId>testcontainers-postgresql</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+Declare the container as a bean, so it starts once per cached context and stops when that context closes, which is what the Boot reference recommends over a static `@Container` field. In `src/test/java/com/example/orders/TestcontainersConfiguration.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.annotation.Bean;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfiguration {
+
+    @Bean
+    @ServiceConnection
+    PostgreSQLContainer postgres() {
+        return new PostgreSQLContainer("postgres:19");
+    }
+}
+```
+
+Pin the image to the major version production runs (PostgreSQL 19 was released in November 2026); `latest` changes under you. Any test that imports this configuration gets the container. A repository slice, in `PostgresSmokeTest.java`:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.simple.JdbcClient;
+
+@DataJpaTest
+@Import(TestcontainersConfiguration.class)
+class PostgresSmokeTest {
+
+    @Autowired
+    private JdbcClient jdbc;
+
+    @Test
+    void runsAgainstARealPostgres() {
+        String version = jdbc.sql("select version()").query(String.class).single();
+        assertThat(version).startsWith("PostgreSQL 19");
+    }
+}
+```
+
+`@DataJpaTest` would normally swap in an embedded database, but its default in Boot 4.2 (`Replace.NON_TEST`) leaves a connection defined by the test, such as this `@ServiceConnection`, in place, so no `@AutoConfigureTestDatabase` override is needed. The run logs `Container postgres:19 started` and the JDBC URL with a random host port.
+
+## Hands-on
+
+Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers). You need JDK 25. Docker is not needed: the Testcontainers section above is for the project that has Postgres.
+
+1. Create `OrderBuilder.java`, `OrderServiceTest.java`, `OrderControllerTest.java` (its two blocks in order) and `OrdersApiIntegrationTest.java` under `src/test/java/com/example/orders/`. The generated `OrdersApplicationTests.java` stays.
+
+2. Mockito mocks classes by attaching an agent to the running JVM, and on current JDKs it warns about it: `Mockito is currently self-attaching to enable the inline-mock-maker. This will no longer work in future releases of the JDK.` Load it as an agent instead. In `pom.xml`, inside `<build><plugins>`:
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-dependency-plugin</artifactId>
+    <executions>
+        <execution>
+            <goals>
+                <goal>properties</goal>
+            </goals>
+        </execution>
+    </executions>
+</plugin>
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId>
+    <configuration>
+        <argLine>-javaagent:${org.mockito:mockito-core:jar}</argLine>
+    </configuration>
+</plugin>
+```
+
+The `properties` goal sets a property for each dependency holding its jar path, which the surefire `argLine` uses.
+
+3. Run the suite and keep the summary lines:
+
+```bash
+./mvnw test | grep -E 'Tests run:|BUILD|Total time'
+```
+
+```text
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.863 s -- in com.example.orders.OrdersApplicationTests
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.922 s -- in com.example.orders.OrdersApiIntegrationTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.149 s -- in com.example.orders.OrderServiceTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.384 s -- in com.example.orders.OrderControllerTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  7.500 s
+```
+
+Your times will differ. The first line is a harmless JVM notice on standard error (class data sharing is reduced because Mockito's inline mock maker extends the boot class path); we saw it on every run here. Notice that the two `@SpringBootTest` classes take longer than everything else together, even in a project this small.
+
+4. Count the contexts:
+
+```bash
+./mvnw test -Dlogging.level.org.springframework.test.context.cache=debug | grep 'cache statistics' | tail -1
+```
+
+```text
+2026-12-06T01:06:09.462+07:00 DEBUG 564472 --- [orders] [           main] org.springframework.test.context.cache   : Spring test ApplicationContext cache statistics: [DefaultContextCache@7455dacb size = 3, maxSize = 32, contextUsageCount = 1, parentContextCount = 0, hitCount = 57, missCount = 3, failureCount = 0]
+```
+
+Three contexts: the generated `@SpringBootTest` (mock web environment), the random-port one, and the `@WebMvcTest` slice.
+
+5. Now break the code the way the refactor did. In `OrderController.create`, change `"/orders/{id}"` to `"/order/{id}"` and run `./mvnw test` again. The slice test and the full-context test both catch it, from different angles:
+
+```text
+[ERROR]   OrderControllerTest.createReturns201AndALocationHeader:40 [check primary value for HTTP header 'Location'] 
+expected: "http://localhost/orders/1"
+ but was: "http://localhost/order/1"
+[ERROR]   OrdersApiIntegrationTest.createdOrderCanBeFetchedFromItsLocation:35 Status expected:<200 OK> but was:<404 NOT_FOUND>
+```
+
+Change it back.
+
+## Common mistakes
+
+**Reaching for `@MockBean`.** Symptom: after upgrading to Boot 4 the tests do not compile: `package org.springframework.boot.test.mock.mockito does not exist`. Fix: `@MockitoBean` and `@MockitoSpyBean` from `org.springframework.test.context.bean.override.mockito`.
+
+**A slice test that misses a dependency.** Symptom: every test in the class errors with `Parameter 0 of constructor in com.example.orders.OrderController required a bean of type 'com.example.orders.OrderService' that could not be found.` `@WebMvcTest` does not scan services. Fix: `@MockitoBean` for each collaborator of the controller.
+
+**Each class with its own mocks.** Symptom: the cache statistics show a `missCount` close to the number of test classes. Fix: one shared set of overrides per kind of test.
+
+**Assuming fresh state in a cached context.** Symptom: a test that expects order id 1 passes alone and fails in the full run, because an earlier class shared the context and created orders. Fix: read ids from responses, or reset the state you depend on.
+
+**A fixed port.** Symptom: `Port 8080 was already in use` when two builds run on one agent. Fix: `RANDOM_PORT`, and the injected client or `@LocalServerPort`.
+
+## Checklist
+
+- [ ] Services and domain rules have plain unit tests that start no Spring context.
+- [ ] Every controller has a `@WebMvcTest` that asserts status codes and important headers, not only bodies.
+- [ ] Collaborators in slices are replaced with `@MockitoBean`, never `@MockBean`.
+- [ ] A small number of `@SpringBootTest(webEnvironment = RANDOM_PORT)` tests cover the critical flows end to end.
+- [ ] The context cache `missCount` is close to the number of distinct configurations you intended, not the number of classes.
+- [ ] Tests that touch a database run against the production engine and major version through Testcontainers, with the image pinned.
+- [ ] Test data comes from builders with defaults, not five-argument constructors repeated in every test.
+- [ ] Mockito runs as a Java agent, and the suite runs locally in well under a minute.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A @WebMvcTest(OrderController.class) fails to start with 'required a bean of type OrderService that could not be found'. What is the fix?",
+      options: ["Add @MockitoBean OrderService to the test class", "Change it to @SpringBootTest", "Add @ComponentScan to the test class", "Annotate OrderService with @Controller"],
+      answer: 0,
+      why: "@WebMvcTest deliberately leaves services out of the context. A @MockitoBean supplies the collaborator and keeps the test a fast slice; switching to @SpringBootTest also works but throws away the reason for the slice.",
+    },
+    {
+      q: "A suite has 40 @SpringBootTest classes. 30 declare different @MockitoBean fields, 10 declare none. Roughly how many application contexts does it start?",
+      options: ["1", "Up to 31: one shared by the 10, plus one per distinct set of mocks", "40, one per class", "2, one mock and one real"],
+      answer: 1,
+      why: "Bean overrides are part of the cache key, so each distinct set of mocks needs its own context, while classes with identical configuration share one. Consolidating the mocks is what brings the count down.",
+    },
+    {
+      q: "In a @WebMvcTest, the create test expects Location http://localhost:8080/orders/1 and fails. The actual value is http://localhost/orders/1. What is wrong?",
+      options: ["The controller builds the URI incorrectly", "Tomcat is not started", "MockMvc requests have no server port, so the expected value should not include :8080", "Jackson rewrote the header"],
+      answer: 2,
+      why: "MockMvc never opens a socket; its mock request defaults to host localhost with no port, and UriComponentsBuilder reflects that. A RANDOM_PORT test would show the real port.",
+    },
+    {
+      q: "A full-context test asserts that GET /orders/1 returns the order it just created. It passes alone and fails when the whole suite runs. Why?",
+      options: ["Random ports change between tests", "@SpringBootTest runs tests in parallel by default", "The in-memory repository is cleared between test methods", "Another test class shared the cached context and created orders first, so this order has a different id"],
+      answer: 3,
+      why: "Contexts, and the singleton beans in them, are reused across classes with the same configuration. Following the Location header instead of assuming an id makes the test independent of order.",
+    },
+    {
+      q: "Why declare the Postgres container as a @Bean with @ServiceConnection rather than a static @Container field on each test class?",
+      options: ["The bean lives as long as the cached context that uses it, while a static field's container stops after its class even if the context is reused", "Static fields are not supported by Testcontainers 2", "@ServiceConnection only works on beans", "Beans start faster than static fields"],
+      answer: 0,
+      why: "The Boot reference warns that JUnit stops a static container after the class, while Spring may keep the context, now pointing at a dead database, for the next class. A container bean shares the context's lifecycle.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Testing Spring Boot applications](https://docs.spring.io/spring-boot/reference/testing/spring-boot-applications.html), Spring Boot reference. Every test slice, what it includes, `RestTestClient` and random ports.
+- [Testcontainers](https://docs.spring.io/spring-boot/reference/testing/testcontainers.html), Spring Boot reference. Service connections, container beans and their lifecycle.
+- [Context caching](https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/ctx-management/caching.html), Spring Framework reference. The cache key, its size and eviction.
+- [MockMvc AssertJ integration](https://docs.spring.io/spring-framework/reference/testing/mockmvc/assertj.html), Spring Framework reference. `MockMvcTester` requests and assertions.
+- [Bean overriding in tests](https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/bean-overriding.html), Spring Framework reference. `@MockitoBean`, `@MockitoSpyBean` and `@TestBean`.
+- [Testcontainers for Java](https://java.testcontainers.org/), Testcontainers documentation. Modules, lifecycle and running against different Docker hosts.

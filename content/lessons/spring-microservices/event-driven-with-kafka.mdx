@@ -1,0 +1,583 @@
+export const reviewed = "2026-12";
+
+The order service now has a neighbour. Inventory must reserve stock for every order placed, and the team does not want checkout to fail because inventory is being deployed. The decision is made: orders publishes an `OrderPlaced` event to Kafka and inventory consumes it in its own time. Your job is to make that work, and to make it fail well: a consumer that throws must not lose the event, block the topic for an hour or retry forever.
+
+By the end you will have orders publishing to a real single-node Kafka broker in Docker, inventory consuming with three threads, and a broken consumer whose retries and dead-lettered records you can watch in the logs and on the topic. Written against Spring Boot 4.2 (Spring for Apache Kafka 4.2, Jackson 3.1), Apache Kafka 4.4 (broker image and client) and Java 25. It starts from [the order service](/learn/spring-core/rest-controllers) and adds a minimal inventory service beside it.
+
+## Kafka in five sentences
+
+A **topic** is a named, append-only log split into **partitions**; each partition is ordered, and a record's key decides its partition, so every event for one key lands in one partition in the order it was written. Each record in a partition has an **offset**, its position in the log, and records stay for the retention period whether or not anyone has read them. A **consumer group** is a set of consumers sharing a `group.id`; Kafka assigns each partition to exactly one member, so the group reads every record once between them, and a second group reads everything again independently. A consumer records progress by **committing** the offset of the next record it wants, and after a crash or rebalance it resumes from the last commit, which is why delivery is at least once. Parallelism is capped by partitions: three partitions means at most three busy consumers in a group, however many instances you run.
+
+[Queues and streams](/learn/distributed/queues-and-streams) covers when a log beats a queue. For running it locally, the official image is `apache/kafka`. With no configuration it starts a single combined broker and controller in KRaft mode (no ZooKeeper; Kafka 4.0 removed it) advertising `localhost:9092`. As soon as you set any `KAFKA_` variable, the image's README says you must set every required property yourself, so this is the minimal set:
+
+```bash
+docker run -d --name kafka -p 9092:9092 -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 apache/kafka:4.4.0
+```
+
+`KAFKA_ADVERTISED_LISTENERS` is the address the broker tells clients to reconnect to after their first contact. Get it wrong and the first connection succeeds and every later one fails. The replication-factor settings drop Kafka's internal topics from three copies to one, because there is one broker.
+
+## Publishing with KafkaTemplate
+
+The event is a contract with every future consumer, so it gets its own record rather than reusing `Order` or the HTTP response. In the orders project, `OrderPlaced.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+import java.util.List;
+
+public record OrderPlaced(long orderId, String customerId, List<Line> lines, Instant placedAt) {
+
+    public record Line(String sku, int quantity) {}
+
+    static OrderPlaced from(Order order) {
+        List<Line> lines = order.lineItems().stream()
+                .map(li -> new Line(li.sku(), li.quantity()))
+                .toList();
+        return new OrderPlaced(order.id(), order.customerId(), lines, order.createdAt());
+    }
+}
+```
+
+The publisher, in `OrderEvents.java`. It also declares the topic: Spring Boot's auto-configured `KafkaAdmin` creates every `NewTopic` bean at startup if it does not exist.
+
+```java
+package com.example.orders;
+
+import org.apache.kafka.clients.admin.NewTopic;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Bean;
+import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Component;
+
+@Component
+public class OrderEvents {
+
+    static final String ORDER_PLACED = "orders.order-placed";
+    private static final Logger log = LoggerFactory.getLogger(OrderEvents.class);
+
+    private final KafkaTemplate<String, OrderPlaced> kafka;
+
+    public OrderEvents(KafkaTemplate<String, OrderPlaced> kafka) {
+        this.kafka = kafka;
+    }
+
+    public void orderPlaced(Order order) {
+        String key = String.valueOf(order.id());
+        kafka.send(ORDER_PLACED, key, OrderPlaced.from(order))
+                .whenComplete((result, error) -> {
+                    if (error != null) {
+                        log.error("OrderPlaced {} was not published", key, error);
+                    } else {
+                        var meta = result.getRecordMetadata();
+                        log.info("OrderPlaced {} written to partition {} at offset {}",
+                                key, meta.partition(), meta.offset());
+                    }
+                });
+    }
+
+    @Bean
+    static NewTopic orderPlacedTopic() {
+        return TopicBuilder.name(ORDER_PLACED).partitions(3).replicas(1).build();
+    }
+}
+```
+
+**The key is the order id.** The default partitioner hashes the key, so every event about order 42 goes to the same partition and is consumed in the order it was written. Key by the aggregate whose events must stay ordered; a null key spreads records across partitions with no ordering between them.
+
+**`send` is asynchronous.** It appends to an in-memory batch and returns a `CompletableFuture`; the producer thread sends the batch after `linger.ms` (5 ms by default since Kafka 4.0). If you ignore the future, a broker outage shows up as nothing at all. The callback is where you learn the record's partition and offset, or that it never arrived.
+
+**Durability is on by default.** Since Kafka 3.0 the producer defaults to `acks=all` and `enable.idempotence=true`, still true in the 4.4 client: the leader waits for all in-sync replicas, and the broker discards a retried batch it has already written, so producer retries do not create duplicates. You see it in the log as `ProducerId set to 0 with epoch 0`. Setting `acks=1` or `max.in.flight.requests.per.connection` above 5 silently turns idempotence off.
+
+Now call it from `OrderService.java`. Replace the field, the constructor and `place` with:
+
+```java
+    private final OrderRepository orders;
+    private final OrderEvents events;
+
+    public OrderService(OrderRepository orders, OrderEvents events) {
+        this.orders = orders;
+        this.events = events;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        Order order = new Order(orders.nextId(), customerId, lineItems,
+                Order.Status.NEW, Instant.now());
+        Order saved = orders.save(order);
+        events.orderPlaced(saved);
+        return saved;
+    }
+```
+
+Saving and sending are two writes to two systems, and nothing makes them atomic. A crash between them gives an order with no event. With a database, the fix is [the transactional outbox](/learn/spring-microservices/data-consistency-across-services); this lesson keeps the in-memory repository so you can focus on Kafka.
+
+Serialisation is configuration, in `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+spring.kafka.bootstrap-servers=localhost:9092
+spring.kafka.producer.value-serializer=org.springframework.kafka.support.serializer.JacksonJsonSerializer
+spring.kafka.producer.properties.spring.json.type.mapping=orderPlaced.v1:com.example.orders.OrderPlaced
+```
+
+Spring for Apache Kafka 4 ships `JacksonJsonSerializer` and `JacksonJsonDeserializer`, built on Jackson 3. The older `JsonSerializer` and `JsonDeserializer` are deprecated for removal. The serializer adds a `__TypeId__` header naming the payload's type; by default that is the Java class name, which couples every consumer to the producer's package. The type mapping replaces it with a token, `orderPlaced.v1`, that each side maps to its own class.
+
+## Consuming with @KafkaListener
+
+Inventory is a separate project with `spring-boot-starter-kafka` and `spring-boot-starter-jackson`. It owns its own copy of the event, in `OrderPlaced.java`:
+
+```java
+package com.example.inventory;
+
+import java.time.Instant;
+import java.util.List;
+
+public record OrderPlaced(long orderId, String customerId, List<Line> lines, Instant placedAt) {
+
+    public record Line(String sku, int quantity) {}
+}
+```
+
+The listener, in `OrderPlacedListener.java`:
+
+```java
+package com.example.inventory;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.stereotype.Component;
+
+@Component
+class OrderPlacedListener {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderPlacedListener.class);
+
+    private final StockService stock;
+
+    OrderPlacedListener(StockService stock) {
+        this.stock = stock;
+    }
+
+    @KafkaListener(topics = "orders.order-placed")
+    void on(OrderPlaced event,
+            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+            @Header(KafkaHeaders.OFFSET) long offset) {
+        log.info("OrderPlaced {} from partition {} offset {}", event.orderId(), partition, offset);
+        stock.reserve(event);
+    }
+}
+```
+
+At startup Spring creates a listener container for the method. With `spring.kafka.listener.concurrency=3` that is three `KafkaConsumer` instances, each on its own thread, all in group `inventory`; with three partitions each gets one. A fourth thread would sit idle. Each thread loops: `poll()` returns up to `max.poll.records` (500), the container calls your method once per record, then commits.
+
+**When offsets commit.** The container sets `enable.auto.commit=false` and commits itself. The default `AckMode` is `BATCH`: commit after every record from one `poll()` has been processed. `RECORD` commits after each record (more commits, less redelivery after a crash). `MANUAL_IMMEDIATE` hands your method an `Acknowledgment` to call. In every mode a crash after your side effect and before the commit redelivers the record, so the consumer must be idempotent.
+
+Inventory's configuration, in its `application.properties`:
+
+```properties
+spring.application.name=inventory
+spring.kafka.bootstrap-servers=localhost:9092
+spring.kafka.consumer.group-id=inventory
+spring.kafka.consumer.auto-offset-reset=earliest
+spring.kafka.consumer.value-deserializer=org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+spring.kafka.consumer.properties.spring.deserializer.value.delegate.class=org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+spring.kafka.consumer.properties.spring.json.type.mapping=orderPlaced.v1:com.example.inventory.OrderPlaced
+spring.kafka.consumer.properties.spring.json.value.default.type=com.example.inventory.OrderPlaced
+spring.kafka.listener.concurrency=3
+```
+
+`auto-offset-reset=earliest` only applies when the group has no committed offset: a brand-new group starts at the beginning instead of the Kafka default, `latest`, which silently skips everything published before the first deploy. `ErrorHandlingDeserializer` wraps the JSON deserializer so that bytes which are not valid JSON become an exception the error handler can route, rather than a failure inside `poll()` that repeats forever.
+
+## Making the consumer idempotent
+
+Kafka delivers at least once, so inventory will see some events twice: after a crash, a rebalance, or a retry of a record whose side effect already happened. [Delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency) covers the theory; the practice is to record which events you have applied, in the same transaction as the effect. In `StockService.java`:
+
+```java
+package com.example.inventory;
+
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+@Service
+class StockService {
+
+    private static final Logger log = LoggerFactory.getLogger(StockService.class);
+
+    private final Set<Long> reservedOrders = ConcurrentHashMap.newKeySet();
+    private final boolean warehouseDown;
+
+    StockService(@Value("${inventory.warehouse-down:false}") boolean warehouseDown) {
+        this.warehouseDown = warehouseDown;
+    }
+
+    void reserve(OrderPlaced event) {
+        if (warehouseDown) {
+            throw new IllegalStateException("warehouse database unavailable");
+        }
+        if (!reservedOrders.add(event.orderId())) {
+            log.info("Order {} already reserved, skipping duplicate", event.orderId());
+            return;
+        }
+        event.lines().forEach(line ->
+                log.info("Reserved {} x {} for order {}", line.quantity(), line.sku(), event.orderId()));
+    }
+}
+```
+
+The in-memory set stands in for a `processed_events` table with a unique key on the order id, inserted in the same database transaction as the stock update; a set dies with the process, a table does not. The `warehouseDown` flag simulates a dependency outage for the hands-on.
+
+## Retries, dead letters and poison messages
+
+With no error handler configured, the container uses a `DefaultErrorHandler` that retries a failing record nine times with no delay, logs it at `ERROR` and moves on. The event is gone. Every production listener needs a recoverer. In `KafkaErrorConfig.java`:
+
+```java
+package com.example.inventory;
+
+import java.util.Map;
+
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.apache.kafka.common.serialization.Serializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.ExponentialBackOffWithMaxRetries;
+import org.springframework.kafka.support.serializer.DelegatingByTypeSerializer;
+import org.springframework.kafka.support.serializer.JacksonJsonSerializer;
+
+@Configuration
+class KafkaErrorConfig {
+
+    @Bean
+    DefaultErrorHandler errorHandler(KafkaTemplate<String, Object> deadLetterTemplate) {
+        var recoverer = new DeadLetterPublishingRecoverer(deadLetterTemplate);
+        var backOff = new ExponentialBackOffWithMaxRetries(3);
+        backOff.setInitialInterval(1_000);
+        backOff.setMultiplier(2.0);
+        var handler = new DefaultErrorHandler(recoverer, backOff);
+        handler.addNotRetryableExceptions(IllegalArgumentException.class);
+        return handler;
+    }
+```
+
+Spring Boot sets any `CommonErrorHandler` bean on the listener container factory. On a failure, the handler seeks the consumer back to the failed record, so the next `poll()` redelivers it after 1, 2 and 4 seconds. After the third retry the recoverer publishes the record to `orders.order-placed-dlt`, on the same partition number, with headers carrying the exception class, message, stack trace and original topic, partition and offset; then the offset is committed and the partition moves on. Exceptions marked not retryable skip the retries. `DeserializationException` is on that list by default, which is how a poison message reaches the dead-letter topic on its first failure.
+
+The rest of the class: the template the recoverer publishes with, and the dead-letter topic.
+
+```java
+    @Bean
+    KafkaTemplate<String, Object> deadLetterTemplate(KafkaProperties properties) {
+        var valueSerializer = new DelegatingByTypeSerializer(Map.<Class<?>, Serializer<?>>of(
+                byte[].class, new ByteArraySerializer(),
+                OrderPlaced.class, new JacksonJsonSerializer<OrderPlaced>().noTypeInfo()));
+        var producerFactory = new DefaultKafkaProducerFactory<String, Object>(
+                properties.buildProducerProperties(), new StringSerializer(), valueSerializer);
+        return new KafkaTemplate<>(producerFactory);
+    }
+
+    @Bean
+    NewTopic orderPlacedDlt() {
+        return TopicBuilder.name("orders.order-placed-dlt").partitions(3).replicas(1).build();
+    }
+}
+```
+
+The template needs two serializers. A record that failed in your code is republished as the deserialized `OrderPlaced`, so it needs JSON. A record that failed to deserialize is republished as its original bytes, which must go out untouched. With a JSON serializer alone, the poison message `not-json` landed on the dead-letter topic as `"bm90LWpzb24="`, its bytes Base64-encoded into a JSON string. The dead-letter topic must have at least as many partitions as the source, because the recoverer keeps the partition number.
+
+Blocking retries hold up everything behind the failed record on that partition. For long backoffs, Spring's non-blocking retries move the record to retry topics instead. Replace the listener method with this (and remove the `errorHandler` bean, so the two mechanisms do not stack):
+
+```java
+    @RetryableTopic(attempts = "4", backOff = @BackOff(delay = 1_000, multiplier = 2.0),
+            exclude = IllegalArgumentException.class)
+    @KafkaListener(topics = "orders.order-placed")
+    void on(OrderPlaced event, @Header(KafkaHeaders.RECEIVED_TOPIC) String topic) {
+        log.info("OrderPlaced {} from {}", event.orderId(), topic);
+        stock.reserve(event);
+    }
+
+    @DltHandler
+    void deadLetter(OrderPlaced event, @Header(KafkaHeaders.EXCEPTION_MESSAGE) String error) {
+        log.error("OrderPlaced {} dead-lettered: {}", event.orderId(), error);
+    }
+```
+
+The imports are `org.springframework.kafka.annotation.RetryableTopic`, `BackOff` and `DltHandler` (in Spring for Apache Kafka 4, `@BackOff` is its own annotation, replacing Spring Retry's `@Backoff`). Run against the same broker, this created `orders.order-placed-retry-1000`, `-retry-2000` and `-retry-4000`, and the failing record visited each in turn before the `@DltHandler` logged it. The record leaves the main partition at once, so later events for the same order can overtake it.
+
+| Option | Behaviour | Use when |
+| --- | --- | --- |
+| Nothing configured | 9 instant retries, then `ERROR` log and commit: the event is lost | Never in production |
+| `DefaultErrorHandler` with backoff and `DeadLetterPublishingRecoverer` | Seeks back and redelivers; the partition waits; then publishes to `-dlt` and commits | Short transient faults, and per-key order matters |
+| `@RetryableTopic` | Republishes to delay topics, then `-dlt`; the main partition keeps moving | Backoffs of seconds to minutes, and order can bend |
+| Not-retryable exceptions | Straight to the recoverer on the first failure | Validation errors and bugs that a retry cannot fix |
+| `ErrorHandlingDeserializer` | Bad bytes become a `DeserializationException` routed to `-dlt` | Every consumer of JSON or Avro |
+
+<ArchDiagram
+  title="An OrderPlaced event, its retries and the dead-letter topic"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "orders", label: "Orders service", kind: "service", col: 2, row: 2, note: "key = order id" },
+    { id: "topic", label: "orders.order-placed", kind: "queue", col: 3, row: 2, note: "3 partitions" },
+    { id: "inventory", label: "Inventory listener", kind: "worker", col: 4, row: 2, note: "group inventory" },
+    { id: "retry", label: "Retry topics", kind: "queue", col: 4, row: 1, note: "1 s, 2 s, 4 s" },
+    { id: "dlt", label: "orders.order-placed-dlt", kind: "queue", col: 4, row: 3 },
+    { id: "oncall", label: "On-call engineer", kind: "client", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "orders", label: "POST" },
+    { from: "orders", to: "topic", label: "send", style: "async" },
+    { from: "topic", to: "inventory", label: "poll", both: true },
+    { from: "inventory", to: "retry", label: "republish", both: true, style: "async" },
+    { from: "inventory", to: "dlt", label: "recover", style: "async" },
+    { from: "dlt", to: "oncall", label: "alert" },
+  ]}
+  steps={[
+    { title: "Event published", text: "Orders saves the order, sends OrderPlaced keyed by order id and returns 201. One inventory thread owns that partition, reserves stock and commits the offset after the poll batch.", path: ["client", "orders", "topic", "inventory"] },
+    { title: "Blocking retry", text: "The listener throws. DefaultErrorHandler seeks back to the same offset, so the next poll redelivers it after 1, 2 and 4 seconds. Every later record on that partition waits.", path: ["topic", "inventory", "topic", "inventory", "topic", "inventory"] },
+    { title: "Non-blocking retry", text: "With @RetryableTopic the failed record is republished to a delay topic and the main partition moves on. The record comes back after its delay, out of order with newer events.", path: ["topic", "inventory", "retry", "inventory", "retry", "inventory"] },
+    { title: "Dead-lettered", text: "Retries are exhausted, or the exception is not retryable, or the bytes are not JSON. The record goes to the -dlt topic with the exception in its headers, the offset is committed, and an alert on that topic's growth pages someone.", path: ["topic", "inventory", "dlt", "oncall"] },
+  ]}
+  caption="A dead-letter topic nobody watches is a slower way to lose events. Alert on it."
+/>
+
+<Callout kind="production">
+Dead-lettering is not handling. Each record on the dead-letter topic is an order whose stock was never reserved. Teams that run this well alert on any new record there, keep a small tool that republishes chosen records to the main topic once the cause is fixed, and set retention on the dead-letter topic long enough to cover a holiday weekend.
+</Callout>
+
+## Evolving the event without breaking consumers
+
+Events outlive the code that wrote them: a consumer may read a record written months ago, and producer and consumers deploy on different days. Rules that keep JSON events safe:
+
+- **Additive changes only.** Add optional fields; never rename, remove or change the type of one. Jackson in Spring Boot ignores unknown properties, so old consumers skip new fields, and new consumers must treat a missing field as absent.
+- **A breaking change is a new type.** Publish `orderPlaced.v2` (a new token in the type mapping, or a new topic) alongside v1 until every consumer has moved, then stop producing v1.
+- **Deploy consumers first** when adding a field they need, producers first when adding one they may ignore.
+
+A schema registry enforces this instead of relying on review. Producers register an Avro, Protobuf or JSON Schema per topic, records carry a schema id, and the registry rejects a new version that breaks the configured compatibility mode; Confluent Schema Registry's default is `BACKWARD` (new readers can read old data). Confluent's registry and the Apache-licensed Apicurio Registry are the common choices. Once you have more than a handful of teams on a topic, it pays for itself.
+
+## Lag, and what transactions do and do not give you
+
+The one number to watch is **consumer lag**: per partition, log-end offset minus the group's committed offset. Growing lag means consumers are slower than producers or stuck on a retrying record, and it is visible long before customers notice. `kafka-consumer-groups.sh --describe` prints it per partition; in production you alert on lag in time (records behind divided by consume rate) rather than raw count.
+
+<Callout kind="failure">
+A listener that takes longer than `max.poll.interval.ms` (5 minutes by default) between polls is evicted from the group. Its partitions are reassigned, the record is redelivered to another consumer, which is also slow, and the group rebalances in a loop while lag climbs. Long blocking backoffs feed this: keep the total backoff of a `DefaultErrorHandler` well under the poll interval.
+</Callout>
+
+Kafka transactions let one producer write to several partitions, and commit a consumer's offsets, atomically: consumers with `isolation.level=read_committed` see all of those writes or none. That gives exactly-once processing for a read-from-Kafka, write-to-Kafka pipeline. It does not make a database write, an HTTP call or an email part of the transaction; a consumer that reserves stock in Postgres and then fails can still be redelivered after the reservation committed, and `read_uncommitted` consumers (the default) see aborted records too. For anything with side effects outside Kafka, idempotent consumers and the outbox remain the tools.
+
+## Hands-on
+
+Start from the order service built in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need Docker, a JDK 25 and `curl`. Allow 30 minutes.
+
+1. Start Kafka with the `docker run` command from the first section, then check it is up:
+
+```bash
+docker logs kafka 2>&1 | grep "Kafka Server started"
+```
+
+2. Add Kafka to the orders `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-kafka</artifactId>
+</dependency>
+```
+
+3. In orders, add `OrderPlaced.java` and `OrderEvents.java`, change `OrderService.java` as shown, and replace `application.properties` with the producer configuration above.
+
+4. Generate inventory beside orders, then add `spring-boot-starter-jackson` to its `pom.xml` the same way as step 2:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=inventory -d name=inventory -d packageName=com.example.inventory -d dependencies=kafka -o inventory.zip
+unzip inventory.zip -d inventory
+```
+
+5. In `inventory/src/main/java/com/example/inventory/`, add `OrderPlaced.java`, `OrderPlacedListener.java` (the `@KafkaListener` version), `StockService.java` and `KafkaErrorConfig.java` (both blocks), and set its `application.properties`.
+
+6. Start orders first, so it creates the topic, then inventory in a second terminal:
+
+```bash
+./mvnw spring-boot:run
+```
+
+Wait for `inventory: partitions assigned: [orders.order-placed-2]` (and `-0`, `-1`) in the inventory log.
+
+7. Place three orders, two for the same customer:
+
+```bash
+curl -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-7","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+```
+
+Orders logs where each event went, and inventory picks each up on the thread that owns that partition (timestamps and logger prefixes trimmed):
+
+```text
+OrderEvents           : OrderPlaced 2 written to partition 2 at offset 0
+OrderEvents           : OrderPlaced 3 written to partition 2 at offset 1
+OrderEvents           : OrderPlaced 1 written to partition 0 at offset 0
+[ntainer#0-0-C-1] OrderPlacedListener : OrderPlaced 1 from partition 0 offset 0
+[ntainer#0-2-C-1] OrderPlacedListener : OrderPlaced 2 from partition 2 offset 0
+[ntainer#0-2-C-1] StockService        : Reserved 2 x BOOK-1 for order 2
+[ntainer#0-2-C-1] OrderPlacedListener : OrderPlaced 3 from partition 2 offset 1
+[ntainer#0-2-C-1] StockService        : Reserved 2 x BOOK-1 for order 3
+```
+
+8. Read the topic with the console consumer, printing the key and headers, then look at the group's lag:
+
+```bash
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders.order-placed --from-beginning --formatter-property print.key=true --formatter-property print.headers=true --max-messages 3
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group inventory
+```
+
+```text
+__TypeId__:orderPlaced.v1	1	{"orderId":1,"customerId":"c-42","lines":[{"sku":"BOOK-1","quantity":2}],"placedAt":"2026-12-05T18:00:11.046660244Z"}
+GROUP     TOPIC               PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+inventory orders.order-placed 0          1               1               0
+inventory orders.order-placed 2          2               2               0
+```
+
+The group output is trimmed to its first columns and to the partitions that have data.
+
+9. Break the consumer. Stop inventory with Ctrl+C and restart it with the warehouse "down", then place an order:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments=--inventory.warehouse-down=true
+curl -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-9","items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}]}'
+```
+
+Inventory receives order 4 four times, 1, 2 and 4 seconds apart, seeking back before each redelivery:
+
+```text
+01:00:51.567 OrderPlacedListener : OrderPlaced 4 from partition 1 offset 0
+01:00:52.572 ClassicKafkaConsumer : Seeking to offset 0 for partition orders.order-placed-1
+01:00:52.577 OrderPlacedListener : OrderPlaced 4 from partition 1 offset 0
+01:00:54.585 OrderPlacedListener : OrderPlaced 4 from partition 1 offset 0
+01:00:58.600 OrderPlacedListener : OrderPlaced 4 from partition 1 offset 0
+```
+
+10. Read the dead-letter topic. The record is there, with the failure in its headers:
+
+```bash
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders.order-placed-dlt --from-beginning --formatter-property print.headers=true --max-messages 1
+```
+
+```text
+kafka_dlt-exception-fqcn:org.springframework.kafka.listener.ListenerExecutionFailedException,kafka_dlt-exception-cause-fqcn:java.lang.IllegalStateException,kafka_dlt-exception-message:Listener method 'void com.example.inventory.OrderPlacedListener.on(com.example.inventory.OrderPlaced,int,long)' threw exception; warehouse database unavailable,...,kafka_dlt-original-topic:orders.order-placed,...,kafka_dlt-original-consumer-group:inventory	{"orderId":4,"customerId":"c-9","lines":[{"sku":"MUG-3","quantity":1}],"placedAt":"2026-12-05T18:00:51.513958813Z"}
+```
+
+11. Send a poison message straight to the topic. Inventory does not retry it: the listener never runs, and the raw bytes appear on the dead-letter topic with `kafka_dlt-exception-fqcn:org.springframework.kafka.support.serializer.DeserializationException`. Rerun step 10 with `--max-messages 2` to see `not-json` as the second record.
+
+```bash
+echo 'not-json' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders.order-placed
+```
+
+Clean up with `docker rm -f kafka`.
+
+## Common mistakes
+
+**Advertised listener does not match how clients connect.** Symptom: the app logs `Connection to node 1 (localhost/127.0.0.1:9092) could not be established` from inside a container, or connects once and then times out. The first connection used your bootstrap address; every later one uses `KAFKA_ADVERTISED_LISTENERS`. Fix: advertise the address clients can reach, with one listener per network if you have two.
+
+**Starting the consumer before the topic exists.** Symptom: `{orders.order-placed=UNKNOWN_TOPIC_OR_PARTITION}` warnings, then a quiet consumer. It recovers once the topic appears, but on a broker with auto-creation the consumer may create a one-partition topic first. Fix: create topics explicitly (a `NewTopic` bean or your platform's tooling).
+
+**No recoverer.** Symptom: after nine instant retries, one `ERROR` log line and the event is never processed. Fix: a `DefaultErrorHandler` with a `DeadLetterPublishingRecoverer`, as above.
+
+**A JSON-only template for the dead-letter topic.** Symptom: poison messages arrive on the dead-letter topic as a quoted Base64 string such as `"bm90LWpzb24="`. Fix: a `DelegatingByTypeSerializer` that sends `byte[]` through `ByteArraySerializer`.
+
+**Class names in type headers.** Symptom: after the producer moves `OrderPlaced` to another package, every consumer fails with `The class 'com.example.orders.events.OrderPlaced' is not in the trusted packages`. Fix: type mappings with versioned tokens, or no type headers and a default type.
+
+**Retry topics with one partition.** Symptom: `Destination resolver returned non-existent partition orders.order-placed-retry-1000-1, KafkaProducer will determine partition to use`. Topics that `@RetryableTopic` created for us had a single partition, so retried records lost their partition and parallelism. Fix: set `numPartitions` on the annotation, or create the retry topics yourself.
+
+**More threads than partitions.** Symptom: `concurrency=12` on three partitions, nine threads idle and no faster. Fix: partitions set the ceiling; size them for peak consumers when you create the topic, because adding partitions later moves keys.
+
+## Checklist
+
+- [ ] Every event has a key chosen for the ordering it needs, usually the aggregate id.
+- [ ] Producers keep the default `acks=all` and idempotence, and check the result of every `send`.
+- [ ] Topics, including dead-letter and retry topics, are created explicitly with the intended partition count.
+- [ ] Every listener has a recoverer that publishes to a dead-letter topic, and the topic is alerted on.
+- [ ] Consumers use `ErrorHandlingDeserializer`, and the dead-letter template can publish raw bytes.
+- [ ] Consumers are idempotent, with processed-event ids stored in the same transaction as the effect.
+- [ ] Event types carry a version and changes to them are additive, or a registry enforces compatibility.
+- [ ] Consumer lag per group is on a dashboard with an alert, and total blocking backoff stays well under `max.poll.interval.ms`.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Inventory's listener throws IllegalStateException for every record because its database is down. The project has spring-boot-starter-kafka and no error handler bean. What happens to an OrderPlaced event?",
+      options: [
+        "It is redelivered forever until the database recovers",
+        "It is retried nine times with no delay, logged at ERROR and its offset committed, so it is never processed",
+        "It is published to orders.order-placed-dlt automatically",
+        "The consumer stops and the partition is reassigned",
+      ],
+      answer: 1,
+      why: "The container's default DefaultErrorHandler uses FixedBackOff(0, 9) and a recoverer that only logs. A dead-letter topic exists only if you configure DeadLetterPublishingRecoverer.",
+    },
+    {
+      q: "A topic has 3 partitions. You deploy inventory on 2 instances, each with spring.kafka.listener.concurrency=3. How many consumer threads receive records?",
+      options: ["6", "3", "2", "1"],
+      answer: 1,
+      why: "Each partition is assigned to one member of the group, so at most three threads are busy and three sit idle. Adding instances or threads beyond the partition count adds standby capacity, not throughput.",
+    },
+    {
+      q: "You switch a listener from DefaultErrorHandler with a 30-second backoff to @RetryableTopic. Order 42 is cancelled 2 seconds after it was placed, and the OrderPlaced handler fails once. What new risk appears?",
+      options: [
+        "The OrderCancelled event for 42 can be processed before the retried OrderPlaced",
+        "The OrderPlaced event will be lost after the retry",
+        "Retry topics disable idempotent producers",
+        "The main partition stops until the retry succeeds",
+      ],
+      answer: 0,
+      why: "Non-blocking retries move the failed record to a delay topic and the main partition keeps going, so later events for the same key overtake it. Blocking retries keep order but stall the partition.",
+    },
+    {
+      q: "Someone runs echo hello into the orders.order-placed topic. Inventory uses ErrorHandlingDeserializer and the DefaultErrorHandler from this lesson. What do you see?",
+      options: [
+        "Four attempts 1, 2 and 4 seconds apart, then the dead-letter topic",
+        "The listener is called with null and throws NullPointerException",
+        "No retries: the record goes straight to the dead-letter topic with a DeserializationException header",
+        "The consumer thread dies and the group rebalances",
+      ],
+      answer: 2,
+      why: "The deserializer failure becomes a DeserializationException, which DefaultErrorHandler treats as not retryable, so the recoverer publishes the original bytes at once. Without ErrorHandlingDeserializer the failure would happen inside poll() and repeat.",
+    },
+    {
+      q: "Inventory reads OrderPlaced, inserts a reservation in Postgres and produces StockReserved, all inside a Kafka transaction. The instance crashes after the Postgres commit and before the Kafka commit. What happens on restart?",
+      options: [
+        "Nothing: the Kafka transaction rolls back the Postgres insert",
+        "The event is redelivered and, without an idempotency check, stock is reserved twice",
+        "The event is skipped because its offset was committed in the transaction",
+        "Kafka replays only the StockReserved event",
+      ],
+      answer: 1,
+      why: "Kafka transactions cover Kafka writes and offset commits only. The aborted transaction means the offset was not committed, so the event is redelivered, and the database insert outside it has already happened.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Spring for Apache Kafka reference](https://docs.spring.io/spring-kafka/reference/index.html). Listener containers, ack modes, serialisation and transactions, for the version this lesson uses.
+- [Handling exceptions](https://docs.spring.io/spring-kafka/reference/kafka/annotation-error-handling.html), Spring for Apache Kafka. `DefaultErrorHandler`, the not-retryable exception list and `DeadLetterPublishingRecoverer`.
+- [Non-blocking retries](https://docs.spring.io/spring-kafka/reference/retrytopic.html), Spring for Apache Kafka. How `@RetryableTopic` names, creates and consumes retry topics.
+- [Apache Kafka for Spring Boot](https://docs.spring.io/spring-boot/reference/messaging/kafka.html), Spring Boot reference. The `spring.kafka.*` properties and what Boot auto-configures.
+- [Apache Kafka documentation](https://kafka.apache.org/documentation/). Producer and consumer configuration defaults, KRaft and transactions.
+- [Apache Kafka Docker image examples](https://github.com/apache/kafka/blob/trunk/docker/examples/README.md). The environment-variable rules and the single-node compose files behind the `docker run` command.

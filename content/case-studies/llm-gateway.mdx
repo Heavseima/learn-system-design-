@@ -1,0 +1,273 @@
+export const reviewed = "2026-12";
+
+Forty product teams call models from three providers and one self-hosted inference fleet. Each team wants its own quota, finance wants spend per team and feature, security wants provider keys in one place and prompts out of general logs, and everyone wants their calls to keep working when a provider has a bad hour. The answer is one internal gateway that every model call passes through.
+
+The [model gateway lesson](/learn/ai-systems/model-gateway) explains what a gateway owns. This case study designs one. The hard part is a rate limit counted in tokens when a request's size is unknown until its stream ends, enforced across a fleet of stateless replicas, while adding only milliseconds to a call that already takes seconds and while being a dependency that nothing else can work without.
+
+## Requirements
+
+**Functional**
+
+- A provider-compatible HTTP API, so existing SDKs work by changing the base URL and key.
+- Tenant keys issued by the gateway, each mapped to a team, a feature and the routes it may call.
+- Quotas per tenant and per route in requests per minute and in input and output tokens per minute.
+- Monthly cost budgets per tenant with alerts and a configured action at 100%.
+- Routes that map a logical name to an ordered list of provider targets, with health-aware fallback.
+- Streaming passed through token by token.
+- One usage record per call; content logging per route, opt-in, with redaction.
+- Hooks for exact-match response caching and provider prompt caching.
+
+**Quality targets**
+
+| Target | Value |
+| --- | --- |
+| Added latency before the request leaves for the provider, p99 | 10 ms |
+| Added latency per streamed chunk | Under 1 ms |
+| Availability of the gateway itself | 99.95%, above any single provider it fronts |
+| Tenant overshoot of a per-minute token limit | Bounded and measured; target under 10% over any minute |
+| Usage records lost | None; records are at-least-once and deduplicated by request id |
+| Attributed spend against provider invoices | Within 2% per month |
+
+**Non-goals.** Prompt management, evaluation tooling and agent orchestration live elsewhere. The gateway does not judge content quality. It does not fine-tune or host models; the self-hosted fleet is just another target.
+
+## Estimates
+
+Illustrative assumptions; replace them with your traffic and your providers' current prices.
+
+```text
+Traffic (assumed)
+  10M model requests/day -> average 10,000,000 / 86,400 = 116 requests/s
+  peak-to-average 2.5    -> 290 requests/s at peak
+  input  2,500 tokens/request (mixed chat, RAG, batch)
+  output   350 tokens/request
+
+Tokens
+  per day    input 25B, output 3.5B
+  peak/min   input  290 x 60 x 2,500 = 43.5M tokens/min
+             output 290 x 60 x   350 =  6.1M tokens/min
+
+Spend (assumed blended $2/M input, $8/M output)
+  25,000 x 2 + 3,500 x 8 = $50,000 + $28,000 = $78,000/day, about $2.3M/month
+
+Open streams (Little's law, assumed 6 s average duration)
+  290 x 6 = 1,740 concurrent streams at peak
+  assume 500 streams per replica comfortably -> 4 replicas; run 6 across three zones, plus a warm standby region
+
+Gateway overhead before the provider call (assumed)
+  key lookup in local memory                    about 0.05 ms
+  limit store script, one same-zone round trip  about 0.5 ms
+  route selection in memory                     about 0.05 ms
+  redaction on about 10 KB of text              about 1 ms
+  total about 2 ms, against a 10 ms p99 target
+
+Limit store load
+  2 scripts per request (reserve, reconcile) x 290 = 580 scripts/s at peak
+
+Usage records
+  10M x 1 KB = 10 GB/day of metadata
+  content logged on 10% of calls: 1M x (2,850 tokens x 4 bytes) = about 11.4 GB/day, kept 30 days
+```
+
+| Quantity | Estimate | What it drives |
+| --- | --- | --- |
+| Peak requests | 290/s | Small for a proxy; not the hard part |
+| Peak tokens | 43.5M input, 6.1M output per minute | Provider account limits, quota sizing |
+| Concurrent streams | About 1,740 | Replica count, connection limits, deploy draining |
+| Gateway overhead | About 2 ms | One limit-store round trip dominates the budget |
+| Limit store calls | 580/s | Trivial load; the store matters for availability, not throughput |
+| Spend | About $2.3M/month | Why attribution must reconcile to the invoice |
+
+The numbers say this is not a throughput problem. The design is driven by concurrency (long-lived streams), by the limit store being on every call's path, and by the size of the bill the usage records must explain.
+
+## Interface
+
+The data plane mirrors the most widely supported chat-completions shape. Uber's write-up on its GenAI Gateway describes the same choice: mirroring OpenAI's HTTP interface so teams can use existing clients and reach other vendors' models through it. The cost is a translation layer per provider, and provider-specific features need gateway extensions.
+
+| Call | Key fields | Notes |
+| --- | --- | --- |
+| `POST /v1/chat/completions` | `model` names a route, e.g. `route:ticket-summary`; `stream`; `max_tokens` | `Authorization: Bearer gwk_...` tenant key; optional `Idempotency-Key` for non-streaming calls |
+| Response headers | `x-gw-route`, `x-gw-target`, `x-gw-request-id`, rate-limit state | Callers see which target served them |
+| `429` | `reason`: `tenant_tokens`, `tenant_requests`, `budget` | `Retry-After` from the limiter; never a provider's 429 passed through raw |
+| `503` | `reason`: `all_targets_unavailable` | Distinct from 429, so callers back off instead of slowing down |
+| `GET /v1/usage` | tenant, route, time range, cursor | Paginated usage for the tenant's own key |
+| `PUT /admin/routes/{route}` | ordered targets, prompt variant per target, timeouts | Versioned; every change is audited |
+| `POST /admin/tenants/{id}/keys` | allowed routes, quotas | Key shown once; stored as a hash |
+
+## Data model
+
+| Data | Store | Key and layout | Why this store |
+| --- | --- | --- | --- |
+| Tenants, keys, routes, quotas, price table | Postgres, cached in every replica | Keys stored as SHA-256 hashes; price table rows carry effective dates | Small, relational, changes rarely; replicas reload on a change notification |
+| Token buckets and reservations | Redis cluster | `rl:{tenant}:in`, `rl:{tenant}:out`, `resv:{tenant}:{request_id}` | Atomic scripts in about 0.5 ms; the braces put a tenant's keys in one cluster slot so one script can touch them all |
+| Running monthly spend | Redis, rebuilt from usage records | `spend:{tenant}:2026-12` | Read on every call, updated on reconcile |
+| Usage records | Append-only stream, then a columnar warehouse | Partitioned by day, clustered by tenant | Billing queries scan by tenant and time |
+| Logged content | Object storage, encrypted per tenant | By day and request id; 30-day lifecycle rule | Large, rarely read, must be deletable |
+
+The usage record is the source of truth for cost: request id, tenant, key, route, target, model version, prompt variant, input, cached-input and output tokens, price-table version, computed cost, time to first token, total time, status, fallback taken. No prompt or response text.
+
+## Architecture
+
+<ArchDiagram
+  title="A multi-tenant LLM gateway"
+  nodes={[
+    { id: "teams", label: "Team services", kind: "client", col: 1, row: 3 },
+    { id: "gw", label: "Gateway replicas", kind: "gateway", col: 3, row: 3, note: "stateless, 3 zones" },
+    { id: "limits", label: "Limit store", kind: "cache", col: 3, row: 1, note: "token buckets" },
+    { id: "secrets", label: "Secret store", kind: "storage", col: 4, row: 1 },
+    { id: "provA", label: "Provider A", kind: "model", col: 5, row: 2 },
+    { id: "provB", label: "Provider B", kind: "model", col: 5, row: 4 },
+    { id: "stream", label: "Usage stream", kind: "queue", col: 3, row: 5 },
+    { id: "content", label: "Content store", kind: "storage", col: 2, row: 5, note: "redacted, 30 days" },
+    { id: "agg", label: "Usage aggregator", kind: "worker", col: 4, row: 5 },
+    { id: "wh", label: "Usage warehouse", kind: "database", col: 5, row: 5 },
+  ]}
+  edges={[
+    { from: "teams", to: "gw", label: "tenant key", both: true },
+    { from: "gw", to: "limits", label: "reserve, reconcile", both: true },
+    { from: "gw", to: "secrets", label: "load keys" },
+    { from: "gw", to: "provA", label: "primary", both: true },
+    { from: "gw", to: "provB", label: "fallback", both: true },
+    { from: "gw", to: "stream", label: "usage record", style: "async" },
+    { from: "stream", to: "content", label: "content", style: "async" },
+    { from: "stream", to: "agg", label: "consume", style: "async" },
+    { from: "agg", to: "wh", label: "write" },
+  ]}
+  steps={[
+    { title: "Streamed call", text: "The replica authenticates the key from memory, reserves estimated tokens in one script call, opens a stream to the primary target and forwards chunks as they arrive. At the end it reconciles the reservation with the provider's reported usage.", path: ["teams", "gw", "limits", "gw", "provA", "gw", "teams", "gw", "limits"] },
+    { title: "Usage written", text: "After the call the replica publishes one usage record. The aggregator prices it with the price-table version in force and writes the warehouse; content, if the route logs it, goes redacted to its own store.", path: ["gw", "stream", "agg", "wh"] },
+    { title: "Provider fails", text: "Provider A times out before the first token and its breaker opens. The replica sends the same request, with the fallback target's prompt variant, to provider B; the caller sees only the delay.", path: ["teams", "gw", "provA", "gw", "provB", "gw", "teams"] },
+    { title: "Limit store down", text: "The script call times out after 5 ms. Interactive routes fail open to a local per-replica bucket holding a share of the tenant's limit; batch routes fail closed with a 503.", path: ["teams", "gw", "limits", "gw", "provA", "gw", "teams"] },
+  ]}
+  caption="Only the limit-store round trip is on the request path; usage, pricing and content logging all happen after the response."
+/>
+
+A request is handled in this order: authenticate the tenant key against the in-memory key table; resolve the route; estimate tokens and reserve them; check the budget; pick a healthy target; apply redaction if the route requires it; call the provider with the key held in memory; forward the stream; reconcile; publish the usage record. Replicas hold no request state beyond open connections, so any replica serves any request, which is what lets them scale and deploy as [stateless services](/learn/scaling/stateless-services).
+
+**Deployment.** Six replicas run across three zones in the primary region, with the limit store replicated across zones. A standby region runs the same stack at minimum size with its own limit store; failover is a DNS or global load balancer change. Buckets in the standby start full, so a failover briefly gives every tenant a fresh minute of quota, an accepted cost. Tenants with residency requirements are served only by a gateway in their region, with routes that list only in-region targets.
+
+## Deep dives
+
+### Token rate limits: reserve, then reconcile
+
+A tenant's limit is in tokens, but the output count is known only when the stream ends. The gateway therefore reserves an estimate at admission and corrects it at completion, the approach the lesson introduces; here is the implementation.
+
+**Estimating.** Input is estimated from the request body using a characters-per-token ratio per model, measured from past usage records (tokenizers differ by provider, and running every provider's tokenizer in the gateway costs CPU on the hot path). Output is reserved at the route's measured 95th-percentile output, capped by `max_tokens`.
+
+**Reserving atomically.** Six replicas must not read a bucket, decide and write it back in interleaved order, so the read, check and write run as one Redis script. Redis documents that a script runs atomically, blocking other commands for its duration. The braces in the key names put all of a tenant's keys in one cluster slot, which a multi-key script requires.
+
+```lua
+-- KEYS: rl:{t}:in, rl:{t}:out, resv:{t}:<request_id>
+-- ARGV: cap_in, rate_in, cap_out, rate_out, est_in, est_out, resv_ttl_s
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1e6
+local function level(key, cap, rate)
+  local s = redis.call('HMGET', key, 'tokens', 'ts')
+  local tokens = tonumber(s[1]) or cap
+  return math.min(cap, tokens + (now - (tonumber(s[2]) or now)) * rate)
+end
+local cin, rin, cout, rout = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local ein, eout = tonumber(ARGV[5]), tonumber(ARGV[6])
+local lin, lout = level(KEYS[1], cin, rin), level(KEYS[2], cout, rout)
+if lin < ein or lout < eout then
+  return {0, math.ceil(math.max((ein - lin) / rin, (eout - lout) / rout))}
+end
+redis.call('HSET', KEYS[1], 'tokens', lin - ein, 'ts', now)
+redis.call('HSET', KEYS[2], 'tokens', lout - eout, 'ts', now)
+redis.call('EXPIRE', KEYS[1], 120); redis.call('EXPIRE', KEYS[2], 120)
+redis.call('SET', KEYS[3], ein .. ':' .. eout, 'EX', tonumber(ARGV[7]))
+return {1, 0}
+```
+
+The second return value is the wait in seconds, which becomes `Retry-After`. A request whose estimate exceeds the bucket's capacity can never be admitted, so the gateway rejects it up front with a clear error instead of a 429 the caller would retry forever.
+
+**Reconciling.** When the stream ends, a second script reads the reservation, adds the difference between actual and estimated tokens to each bucket (a refund if the estimate was high, a charge if low) and deletes the reservation. Buckets may go negative: that debt delays the tenant's next admissions until it refills. If a replica dies mid-stream, the reservation expires and the estimate stands as the charge, which is the conservative outcome.
+
+**The accuracy trade, in numbers.** Assume a tenant with an output limit of 300,000 tokens a minute, 100 streams in flight, each reserved at 600 output tokens. A prompt change makes answers run to 2,000 tokens.
+
+```text
+overshoot before any reconcile lands = 100 x (2,000 - 600) = 140,000 tokens
+as a share of one minute's limit     = 140,000 / 300,000   = 47%
+debt repaid at 300,000/60 = 5,000 tokens/s -> about 28 s of throttling
+```
+
+Exact enforcement would mean reserving `max_tokens`, which, as the lesson's arithmetic shows, admits a fraction of what the tenant is entitled to. The gateway accepts bounded overshoot, measures it (estimate against actual per route), and re-learns the percentile daily. The upstream provider limit is protected separately by keeping the sum of tenant limits per model below the account limit with headroom.
+
+**Latency.** The script is one round trip, about 0.5 ms in the same zone, and reconcile is off the critical path. The alternative of local buckets per replica synced every few hundred milliseconds removes the round trip but lets a tenant overshoot by one sync interval times the number of replicas; the comparison table in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure) applies unchanged. At this scale the round trip is cheap enough to keep.
+
+### Budgets and cost attribution from usage records
+
+Cost is computed from usage records, never from estimates. The aggregator prices each record with the price-table row in force at the request time, separating input, cached input and output tokens, because providers bill cached reads at a reduced rate. Keeping the price-table version on the record means a price change never rewrites history.
+
+Budgets are enforced from a running spend counter in Redis, incremented on reconcile with the computed cost. It is approximate in the moment and exact in the warehouse. At 50% and 80% the owning team gets alerts. At 100% the configured action runs per tenant: block, route to a cheaper target that has passed the same evals, or alert and allow for features that must not stop. Budget exhaustion never triggers fallback to another provider, because that would let a tenant spend past its cap on someone else's account.
+
+Each month the warehouse totals per provider are compared with the provider invoices. A gap over 2% usually means an unpriced feature (a new cached-token tier, a long-context surcharge) and is fixed in the price table, not explained away.
+
+### Routing, fallback, retries and the prompt problem
+
+A route is an ordered list of targets, each with a model, a prompt variant, a context limit, deadlines and residency tags. The replica picks the first target whose circuit breaker is closed. Breakers open on error rate or time-to-first-token over a threshold across the last 30 seconds, shared between replicas through the limit store so six replicas do not each rediscover an outage.
+
+**Fallback is a different prompt, not the same request elsewhere.** Prompts tuned on one model degrade on another, and tool-call and structured-output formats differ between provider APIs. Each target therefore has its own prompt variant, and the route only becomes active when every variant passes the route's eval set. A small share of live traffic (1%) runs on each fallback target so that the first time it serves real users is not during an incident. Fallback is also filtered by residency: a route tagged EU only lists targets that process in the EU.
+
+**Retries for non-streaming calls.** The gateway is the only layer that retries; tenant SDKs are configured with retries off, as the [timeouts and retries lesson](/learn/reliability/timeouts-retries-breakers) recommends for nested layers. It retries timeouts, overloads and 5xx with jittered backoff, honours the provider's `retry-after`, and stops at a retry budget of 10% of requests per target. An `Idempotency-Key` from the caller is stored with the completed response for 24 hours, keyed by tenant and key, so a caller retrying after a dropped connection gets the same answer instead of paying twice. One case stays unfixable: a provider call that times out may still have been generated and billed, and the gateway cannot know.
+
+**Streaming limits.** Retries and fallback happen only before the first chunk is forwarded. After that, an upstream failure becomes an in-band error event and the caller decides.
+
+### Keys, logs and caches: what the gateway keeps
+
+**Provider keys never leave the gateway.** They live in the secret store, are loaded into replica memory at start and on rotation, and are never written to logs, usage records or headers. Network egress to provider endpoints is allowed only from the gateway's subnet, so a provider key copied out of the gateway is less useful elsewhere and a service that tries to call a provider directly fails. Tenant keys carry a recognisable prefix so secret scanners catch them in repositories, are stored only as hashes, and can be revoked one at a time. [Secrets and encryption](/learn/security/secrets-and-encryption) covers rotation.
+
+**Content logging is opt-in per route.** Redaction of known patterns (emails, card numbers, credentials) runs before content is written, and before the request leaves for routes marked for it. Uber's write-up notes that its redactor costs both latency and result quality, which is why redaction before sending is per route rather than global. Content is encrypted with a per-tenant key and expires after 30 days; deleting a tenant's key makes its content unreadable, which meets the deletion duties described in [privacy and the data lifecycle](/learn/security/privacy-and-data-lifecycle).
+
+**Caching hooks.** An exact-match response cache, opt-in per route, keys on tenant, route, target model version and a hash of the normalised request, and never serves one tenant's response to another. It suits deterministic tasks such as classification; for open-ended chat it freezes one sample of a non-deterministic answer. Provider prompt caching needs the gateway to preserve the order of the stable prefix and pass cache markers through untouched, and to record cached-input tokens so they are priced correctly.
+
+**Fail open or fail closed, decided per feature in advance:**
+
+| Feature | When its dependency fails | Reason |
+| --- | --- | --- |
+| Tenant token limits | Interactive routes: open, to local per-replica buckets; batch: closed | Protects user-facing traffic without unbounded spend |
+| Budgets | Open for up to 15 minutes on the last known spend, then closed | A short outage costs little; a long one could cost a month |
+| Redaction on routes that require it | Closed | Sending unredacted data is the incident the feature exists to prevent |
+| Usage records | Buffered on local disk and replayed; requests continue | Records are deduplicated by request id |
+| Content logging | Dropped, with a counter | Debugging data is not worth an outage |
+| Response cache | Bypassed | It is an optimisation |
+
+## Failure modes
+
+**Limit store unreachable.** Callers see no change on interactive routes, and batch routes get 503s. Contained by the per-feature table above and an alert on fail-open time; the risk is overspend during the window, bounded by the local buckets.
+
+**Provider rate-limits the whole organisation.** One account's limit is hit and every tenant on that model sees slow fallbacks. Contained by keeping the sum of tenant quotas below the account limit and by provider 429s opening the breaker.
+
+**A replica hangs on slow streams.** Connections pile up on one replica. Contained by per-replica stream caps, load balancing on open connections rather than requests, and idle deadlines between chunks.
+
+**Deploys cut streams.** A replica drained too quickly kills answers mid-sentence. Contained by draining with a deadline longer than the p99 stream duration and by stopping new connections first.
+
+**Price table out of date.** Attributed spend drifts from the invoice. Contained by the monthly reconciliation and an alert on any usage record whose model has no price row.
+
+**Retry amplification.** An SDK with retries still on behind the gateway multiplies calls. Contained by the retry budget and by alerting on duplicate request bodies from one key within seconds.
+
+## Growing the system
+
+**At 10 times** (2,900 requests a second, about 435M input tokens a minute) provider account limits are the binding constraint long before the gateway is. Add provider accounts and regions as extra targets, and move batch traffic to provider batch interfaces or off-peak queues. The limit store, at about 5,800 scripts a second, still fits a small Redis cluster; tenants spread across slots by the hash tag.
+
+**At 100 times** the per-request script becomes the cost to remove. Replicas lease slices of a tenant's bucket (say 5% at a time) and spend them locally, cutting store calls by roughly the lease size and accepting overshoot of up to one lease per replica. Run the gateway active in several regions, each with its own limit store; split global tenant quotas between regions by recent traffic, refreshed every minute, because a cross-region round trip on every call would break the 10 ms target. Pin residency-bound tenants to their region. See [multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) for the failover side. At this size, cells (independent gateway stacks each serving a group of tenants) limit how many teams one bad deploy can affect.
+
+Order: provider capacity first, then batch separation, then leased limits, then cells.
+
+## What to monitor
+
+- **Tokens per minute by tenant and by model**, against tenant limits and against the provider account limit.
+- **429s split by origin**: from the gateway's own limiter (tenant behaviour) versus from providers (your capacity).
+- **Time to first token** p50 and p99 per route and target, and **gateway overhead** (request received to upstream sent) p99 against 10 ms.
+- **Fallback rate and breaker state** per target. A rising fallback rate is an incident in progress even when callers see success.
+- **Reservation error**: estimated against actual output per route, and the worst one-minute overshoot per tenant.
+- **Limit store latency and fail-open seconds.**
+- **Usage pipeline lag**, spend against budget per tenant, and the monthly invoice gap.
+
+## Further reading
+
+- [Navigating the LLM Landscape: Uber's Innovation with GenAI Gateway](https://www.uber.com/en-GB/blog/genai-gateway/), Uber Engineering, 2024. A published internal gateway: an interface that mirrors OpenAI's HTTP API, PII redaction before third-party calls and its costs, and how teams adopted it.
+- [Scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/), Redis documentation. The atomicity guarantee the reservation script depends on, and how keys must be passed.
+- [Rate limits](https://developers.openai.com/api/docs/guides/rate-limits), OpenAI API documentation. How a provider counts requests and tokens against limits, which shapes the gateway's own accounting.
+- [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), Claude API documentation. Separate input and output token limits and cache-aware counting.
+- [Usage-based rate limiting](https://aigateway.envoyproxy.io/docs/capabilities/traffic/usage-based-ratelimiting), Envoy AI Gateway documentation. Token-based limits on a general-purpose proxy, if you would rather run than build.
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), Amazon Builders' Library. Retry budgets and why one retrying layer is enough.

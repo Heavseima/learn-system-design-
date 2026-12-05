@@ -1,0 +1,317 @@
+export const reviewed = "2026-12";
+
+The order service runs as three containers on three virtual machines, started by a shell script that calls `docker run`. When one VM died last month, the service ran on two thirds of its capacity until someone noticed, SSHed into a spare machine and ran the script by hand. The team has decided to move it to Kubernetes, and you are the one who has to explain to everyone else what Kubernetes will actually do.
+
+By the end of this lesson you will have a three-node cluster on your laptop, the order service running as three replicas, and the experience of deleting one of them and watching the cluster put it back without being asked. Written against Kubernetes 1.37 (1.37.3 is the current patch release as of late November 2026), kind 0.33, whose default node image is Kubernetes 1.37.0, and kubectl 1.37.
+
+## You declare the state, the cluster maintains it
+
+The problem Kubernetes solves is narrow and hard: keep a declared number of containers running across a changing set of machines. You never tell it "start a container on VM 2". You tell it "three copies of `orders:1.0.0` should exist", and a set of programs works continuously to make that true, including after a machine disappears at 2 a.m.
+
+Everything you hand the cluster is an **API object**: a Deployment, a Pod, a Service, a Node. Almost every object has two halves:
+
+- `spec` is what you want. You write it.
+- `status` is what is currently true. The cluster writes it.
+
+A Deployment whose `spec.replicas` is 3 and whose `status.readyReplicas` is 2 is a gap, and closing gaps between `spec` and `status` is the only thing the system does. Every feature in the rest of this track (rollouts, autoscaling, Services, Gateways) is some program watching objects of one kind and acting until their status matches their spec.
+
+## The control plane and the nodes, one job each
+
+A cluster splits into the **control plane**, which stores and decides, and the **nodes**, which run your containers. Each component has one job, and every component talks to the API server and to nothing else. Only the API server talks to etcd.
+
+| Component | Runs on | Its one job | When it is down |
+| --- | --- | --- | --- |
+| kube-apiserver | Control plane | Validates, authorizes and stores every API object; serves watches | `kubectl` fails and nothing changes, but running containers keep running |
+| etcd | Control plane | Consistent key-value store holding every object | The API server cannot read or write; the cluster is frozen |
+| kube-scheduler | Control plane | Picks a node for each Pod that has none | New Pods stay `Pending` |
+| kube-controller-manager | Control plane | Runs the built-in controllers (Deployment, ReplicaSet, Node, EndpointSlice and more) | Nothing is replaced, scaled or re-pointed |
+| cloud-controller-manager | Control plane, optional | Talks to a cloud provider: load balancers, node lifecycle, routes | `LoadBalancer` Services get no address |
+| kubelet | Every node | Makes the containers of Pods bound to its node exist, and reports their status | The node goes `NotReady`; its Pods are later replaced elsewhere |
+| Container runtime | Every node | Pulls images and runs containers (containerd, CRI-O) | Nothing starts on that node |
+| kube-proxy | Every node, optional | Programs the node's packet rules so Service IPs reach Pods | New Service routing stops updating on that node |
+
+kube-proxy is marked optional in the Kubernetes components reference because some network plugins replace it: Cilium, for example, can implement Services in eBPF instead. [Networking and Ingress](/learn/kubernetes/networking-and-ingress) covers that data path. A cluster without a cloud, like the kind cluster you are about to build, runs no cloud-controller-manager at all.
+
+## The reconciliation loop explains everything else
+
+A **controller** is a loop: read the desired state, read the actual state, do one thing to move actual towards desired, repeat. Controllers do not receive commands. They watch the API server for changes to the objects they own, and they also resync periodically, so a missed event is corrected on the next pass. This is why Kubernetes is described as level-triggered: what matters is the current gap, not the history of how it opened.
+
+Follow one `kubectl apply` of a Deployment with three replicas:
+
+<ArchDiagram
+  title="Applying a Deployment with three replicas"
+  nodes={[
+    { id: "kubectl", label: "kubectl", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "API server", kind: "gateway", col: 3, row: 2, note: "the only door" },
+    { id: "etcd", label: "etcd", kind: "database", col: 3, row: 3, note: "every object" },
+    { id: "ctrl", label: "Controller manager", kind: "worker", col: 2, row: 1, note: "Deployment, RS, Node" },
+    { id: "sched", label: "Scheduler", kind: "worker", col: 4, row: 1 },
+    { id: "nodea", label: "kubelet on node A", kind: "service", col: 5, row: 1 },
+    { id: "nodeb", label: "kubelet on node B", kind: "service", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "kubectl", to: "api", label: "apply", both: true },
+    { from: "api", to: "etcd", label: "persist", both: true },
+    { from: "api", to: "ctrl", label: "watch, write", via: "v", both: true },
+    { from: "api", to: "sched", label: "watch, bind", via: "v", both: true },
+    { from: "api", to: "nodea", label: "watch, status", both: true },
+    { from: "api", to: "nodeb", label: "watch, status", both: true },
+  ]}
+  groups={[
+    { label: "Control plane", col: 2, row: 1, cols: 3, rows: 3 },
+    { label: "Worker nodes", col: 5, row: 1, cols: 1, rows: 3 },
+  ]}
+  steps={[
+    { title: "Apply", text: "The API server authenticates you, validates the Deployment against its schema, runs admission, writes it to etcd and answers created. No container exists yet.", path: ["kubectl", "api", "etcd"] },
+    { title: "Controllers close the gap", text: "The Deployment controller sees a Deployment with no ReplicaSet and creates one. The ReplicaSet controller sees zero of three Pods and creates three Pod objects with no node assigned.", path: ["api", "ctrl", "api", "etcd"] },
+    { title: "Schedule and run", text: "The scheduler sees unassigned Pods, scores the nodes and writes a binding for each. Each kubelet sees Pods bound to its node, has the runtime start the containers and reports status back.", path: ["api", "sched", "api", "nodea", "api"] },
+    { title: "Node B dies", text: "Node B's heartbeats stop. The node controller marks it NotReady and taints it; after the default 300-second toleration its Pods are evicted, the ReplicaSet controller creates replacements and the scheduler binds them to node A.", path: ["nodeb", "api", "ctrl", "api", "sched", "api", "nodea"] },
+  ]}
+  caption="Nothing calls anything else directly. Each component watches the API server and writes its own small piece of the state."
+/>
+
+Three consequences fall out of this design, and you will lean on them weekly:
+
+- **`kubectl apply` returning success means the object was stored, not that anything is running.** A typo in the image name is accepted happily; the failure shows up later in the Pod's status.
+- **Deleting a Pod that a controller owns is not a fix.** The ReplicaSet controller sees two of three and creates a new one. To get rid of Pods, change the object that wants them.
+- **A dead component stalls change, not traffic.** If the scheduler crashes, existing Pods keep serving and only new Pods wait. The control plane's job is convergence, and convergence can pause.
+
+<Callout kind="production">
+The 300-second wait before Pods leave an unreachable node comes from tolerations Kubernetes adds to every Pod for the `not-ready` and `unreachable` taints. Five minutes is a long time to run at two thirds of capacity, which is one reason to run more replicas than the minimum and spread them across nodes.
+</Callout>
+
+## Declarative files, imperative commands
+
+You can drive a cluster in two ways. Imperative commands say what to do: `kubectl create deployment orders --image=orders:1.0.0`, then `kubectl scale deployment orders --replicas=5`. Declarative use says what should exist: a YAML file in Git and `kubectl apply -f`, which computes the difference between the file and the live object and sends only that.
+
+Use imperative commands to explore and to debug. Use files for anything that should survive a teammate asking "why is it like this?". Mixing the two on one object causes the classic surprise: someone runs `kubectl scale` during an incident, and the next `kubectl apply` of the file quietly puts the old replica count back. [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) takes the declarative idea to its end: a controller that reconciles the cluster against a Git repository.
+
+## Labels, selectors and namespaces
+
+**Labels** are key-value pairs on any object, such as `app: orders`. A **selector** is a query over labels, and selectors are how objects find each other. A ReplicaSet does not keep a list of its Pods; it counts the Pods matching its selector. A Service does not know Pod names; it sends traffic to Pods matching its selector. Change a Pod's labels and you can detach it from its ReplicaSet (which then creates a replacement) while you debug it. [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services) shows what happens when a selector and a template disagree.
+
+**Namespaces** scope names: two teams can each have a Deployment called `orders` in different namespaces. They are also the unit for access control and quotas. They are not a network boundary: by default a Pod in one namespace can reach a Pod in any other. A fresh cluster has `default`, `kube-system` (the cluster's own components), `kube-public` and `kube-node-lease`. Some objects, such as Nodes and Namespaces themselves, are cluster-scoped and belong to no namespace.
+
+## kubectl in four verbs
+
+`kubectl` is an HTTP client for the API server, configured by `~/.kube/config`. Four verbs cover most of a working day:
+
+| Command | What it asks the API server | Use it to |
+| --- | --- | --- |
+| `kubectl get pods -o wide` | List objects, printed as a table | See what exists and where it runs |
+| `kubectl describe pod NAME` | One object plus the Events that mention it | Find out why something is `Pending` or restarting |
+| `kubectl apply -f FILE` | Create or patch objects to match the file | Change the desired state |
+| `kubectl explain deployment.spec.replicas` | The schema of a field, from the server's OpenAPI | Check a field name and type before you write it |
+
+Add `-n NAMESPACE` to target a namespace and `-o yaml` to see the full object, `status` included.
+
+## What Kubernetes does not do for you
+
+Kubernetes keeps containers running and connects them. It leaves a long list to you:
+
+- **Build and ship images.** It runs what you name; [CI pipelines](/learn/cicd/ci-pipeline-design) produce it.
+- **Know if your application works.** It restarts a process that exits. A process that is up but broken looks healthy until you add the probes from [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
+- **Secure anything by default.** Pods can reach each other across namespaces, Secrets are not encrypted in etcd unless you turn that on, and containers run as whatever user the image says.
+- **Add machines.** Node autoscaling is an add-on or a cloud feature, not part of the core.
+- **Back up your data**, run your database well, or make a stateful application safe to run more than once.
+
+## Hands-on
+
+You need Docker, [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) and [kubectl](https://kubernetes.io/docs/tasks/tools/). If you prefer [minikube](https://minikube.sigs.k8s.io/docs/start/), the alternative commands are given where they differ. You also need the order service source from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), or any Spring Boot project that builds a jar called `orders-0.0.1-SNAPSHOT.jar`.
+
+1. Describe a cluster with one control-plane node and two workers, in `kind-cluster.yaml`:
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+```
+
+2. Create it. Each node is a Docker container running a kubelet and containerd:
+
+```bash
+kind create cluster --config kind-cluster.yaml
+kubectl get nodes
+```
+
+```text
+NAME                 STATUS   ROLES           AGE   VERSION
+kind-control-plane   Ready    control-plane   <age> v1.37.0
+kind-worker          Ready    <none>          <age> v1.37.0
+kind-worker2         Ready    <none>          <age> v1.37.0
+```
+
+With minikube, `minikube start --nodes 3` gives a comparable cluster.
+
+3. Look at the control plane, which runs as Pods in `kube-system`:
+
+```bash
+kubectl get pods -n kube-system -o wide
+```
+
+You should see one each of `etcd-kind-control-plane`, `kube-apiserver-kind-control-plane`, `kube-controller-manager-kind-control-plane` and `kube-scheduler-kind-control-plane`; one `kube-proxy-<suffix>` and one `kindnet-<suffix>` (kind's network plugin) per node; and two `coredns-<hash>-<suffix>` Pods serving cluster DNS. There is no cloud-controller-manager.
+
+4. Build the image. In the order service project, create `Dockerfile` (a two-stage build; [writing good Dockerfiles](/learn/containers/writing-dockerfiles) improves on it):
+
+```dockerfile
+FROM eclipse-temurin:25-jdk AS build
+WORKDIR /src
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN ./mvnw -q -B dependency:go-offline
+COPY src/ src/
+RUN ./mvnw -q -B package -DskipTests
+
+FROM eclipse-temurin:25-jre
+WORKDIR /app
+RUN useradd --system --uid 10001 orders
+COPY --from=build /src/target/orders-0.0.1-SNAPSHOT.jar app.jar
+USER 10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+5. Build it and copy it into every node's container runtime, because the nodes cannot see your local Docker images:
+
+```bash
+docker build -t orders:1.0.0 .
+kind load docker-image orders:1.0.0
+```
+
+With minikube, the second command is `minikube image load orders:1.0.0`.
+
+6. Write a first Deployment in `orders-deployment.yaml`. The next lesson explains every field and grows this file:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  labels:
+    app: orders
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      containers:
+        - name: orders
+          image: orders:1.0.0
+          ports:
+            - containerPort: 8080
+```
+
+7. Apply it and look at the three layers it creates:
+
+```bash
+kubectl apply -f orders-deployment.yaml
+kubectl get deployments,replicasets,pods -l app=orders -o wide
+```
+
+After a few seconds the Deployment reports `3/3` ready, there is one ReplicaSet named `orders-<hash>`, and three Pods named `orders-<hash>-<suffix>` spread over `kind-worker` and `kind-worker2`. The control-plane node carries a taint that keeps ordinary Pods off it.
+
+8. In a second terminal, watch the Pods. In the first, delete one of them by name:
+
+```bash
+kubectl get pods -l app=orders --watch
+kubectl delete pod orders-<hash>-<suffix>
+```
+
+The watch shows the deleted Pod move to `Terminating` and, within a second or two, a new Pod with a new suffix go through `Pending` and `ContainerCreating` to `Running`. Ask the ReplicaSet what it did:
+
+```bash
+kubectl describe replicaset -l app=orders
+```
+
+At the bottom, the Events include a `SuccessfulCreate` from the `replicaset-controller` naming the new Pod. That event is the reconciliation loop, written down.
+
+Keep the cluster: the rest of the track builds on it.
+
+## Common mistakes
+
+**The image is not in the cluster.** Symptom: Pods show `ErrImagePull`, then `ImagePullBackOff`, and `kubectl describe pod` reports that pulling `orders:1.0.0` failed. The kind nodes have their own containerd and never see your Docker images. Fix: `kind load docker-image orders:1.0.0` (or `minikube image load`), and do not use the `latest` tag locally, because it defaults `imagePullPolicy` to `Always`.
+
+**Editing a Pod a Deployment owns.** Symptom: `kubectl edit pod` to change the image fails with `The Pod "orders-..." is invalid: spec: Forbidden: pod updates may not change fields other than` a short list, and deleting the Pod only brings back an identical one. Fix: change the Deployment's template.
+
+**Imperative drift.** Symptom: you scaled to six during a traffic spike, someone applied the manifest for an unrelated change, and you are back to three. Fix: change the file and apply it, or let an autoscaler own `replicas` and remove it from the file.
+
+**The wrong cluster or namespace.** Symptom: `Error from server (NotFound): deployments.apps "orders" not found` for a Deployment you can see in another terminal. Fix: `kubectl config current-context`, then check `-n`. Tools that show the context in your prompt prevent the expensive version of this mistake.
+
+**Reading `created` as `running`.** Symptom: a deploy script prints success while every Pod is crash-looping. Fix: follow `kubectl apply` with `kubectl rollout status deployment/orders`, which waits for the rollout and fails if it does not finish.
+
+## Checklist
+
+- [ ] Every workload is described in files under version control and changed with `kubectl apply` or a GitOps controller, never only by hand.
+- [ ] Every Deployment runs enough replicas, on enough nodes, to lose one node and still serve its traffic.
+- [ ] Image tags are immutable versions such as `1.0.0` or a digest, never `latest`.
+- [ ] Each team or application has its own namespace, and nobody relies on namespaces for network isolation.
+- [ ] Everyone's `kubectl` shows the current context before a command runs against production.
+- [ ] Deploy scripts wait on `kubectl rollout status` instead of trusting `kubectl apply` output.
+- [ ] You know who operates the control plane (you, or a managed service) and how etcd is backed up.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The kube-scheduler Pod on your control plane crashes and stays down for ten minutes. During that time, what do users of the order service notice?",
+      options: [
+        "All requests fail, because the cluster cannot route traffic",
+        "Nothing, unless a Pod needs to be created; new Pods would stay Pending",
+        "Existing Pods are evicted after the 300-second toleration",
+        "kubectl stops working",
+      ],
+      answer: 1,
+      why: "The scheduler only assigns nodes to Pods that have none. Running Pods are untouched and Services keep routing. The 300-second toleration is about unreachable nodes, not a missing scheduler.",
+    },
+    {
+      q: "You apply a Deployment whose image is ordrs:1.0.0, a typo. What does kubectl apply print, and where does the failure appear?",
+      options: [
+        "An error from the API server saying the image does not exist",
+        "deployment.apps/orders created; the Pods later show ErrImagePull and ImagePullBackOff",
+        "Nothing until you run kubectl rollout restart",
+        "A validation error from kubectl explain",
+      ],
+      answer: 1,
+      why: "The API server validates the object's shape, not whether an image exists. The kubelet discovers the problem when it asks the runtime to pull, and reports it in the Pod's status.",
+    },
+    {
+      q: "A teammate deletes all three order service Pods to force a restart. What happens next?",
+      options: [
+        "The service is down until someone re-applies the manifest",
+        "The Deployment is deleted along with its Pods",
+        "The ReplicaSet controller sees zero of three Pods and creates three new ones",
+        "The Pods are recreated with the same names and IPs",
+      ],
+      answer: 2,
+      why: "The ReplicaSet counts Pods matching its selector and creates the difference. The new Pods get new names and IPs. A rolling restart (kubectl rollout restart) does this without dropping to zero.",
+    },
+    {
+      q: "Node B loses power. Its two order service Pods are still listed as Running for several minutes before replacements start on node A. Why the wait?",
+      options: [
+        "The scheduler only runs every five minutes",
+        "Pods tolerate the unreachable taint for 300 seconds by default before they are evicted",
+        "The kubelet on node B must confirm the Pods are gone",
+        "The Deployment's rollout strategy limits replacements to one at a time",
+      ],
+      answer: 1,
+      why: "Kubernetes adds tolerations for the not-ready and unreachable taints with tolerationSeconds 300, so Pods stay bound for five minutes in case the node comes back. The kubelet on a powered-off node can confirm nothing.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Kubernetes components](https://kubernetes.io/docs/concepts/overview/components/), Kubernetes documentation. The official one-line definition of each control-plane and node component, including which are optional.
+- [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/), Kubernetes documentation. The control-loop pattern and how built-in controllers act through the API server.
+- [Objects in Kubernetes](https://kubernetes.io/docs/concepts/overview/working-with-objects/), Kubernetes documentation. `spec`, `status`, names, labels and namespaces as the API defines them.
+- [kind quick start](https://kind.sigs.k8s.io/docs/user/quick-start/), kind documentation. Installing kind, multi-node configuration and loading local images.
+- [Borg, Omega, and Kubernetes](https://queue.acm.org/detail.cfm?id=2898444), Burns, Grant, Oppenheimer, Brewer and Wilkes, ACM Queue, 2016. Why Kubernetes is built around an API server and independent reconciling controllers, from the people who designed it.

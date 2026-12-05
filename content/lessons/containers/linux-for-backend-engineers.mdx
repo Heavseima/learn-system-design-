@@ -1,0 +1,441 @@
+export const reviewed = "2026-12";
+
+The order service runs on a Linux box, or in a container on one, and something is wrong. Requests time out, the process restarts every few minutes, or the deploy says it stopped cleanly while the supervisor marks it failed. You have a shell and fifteen minutes before someone asks for a status update.
+
+This lesson is the working kit for that shell: processes and signals, permissions, file descriptors, disk, memory, CPU, networking, logs and systemd, each with the command you will type and what its output is telling you. By the end you will have run the order service, found it by port, watched its descriptors and memory, broken it with a file limit, and stopped it with both signals. Written against Ubuntu 26.04 LTS (kernel 7.0, systemd 259, procps-ng 4.0.4, iproute2's `ss`); every command here also works on Debian, RHEL and their derivatives.
+
+## Processes, signals and exit codes
+
+Everything you run is a process with a PID, a parent (PPID), an owner and a state. `ps` with explicit columns shows the ones that matter:
+
+```bash
+ps -o pid,ppid,user,stat,nlwp,rss,vsz,etime,cmd -p 521039
+```
+
+```text
+    PID    PPID USER     STAT NLWP   RSS    VSZ     ELAPSED CMD
+ 521039  521038 franklin Sl     59 259328 13671812    00:07 java -jar target/orders-0.0.1-SNAPSHOT.jar
+```
+
+`STAT` `S` is sleeping (waiting on I/O or a timer, which is normal for a server), `R` running, `D` uninterruptible disk wait, `Z` zombie; the `l` means multi-threaded. `NLWP` is the thread count: 59 threads for an idle Spring Boot service, most of them Tomcat and JVM housekeeping. `ps -ef --forest` or `pstree -p` shows the tree, which answers "who started this and who will restart it".
+
+PID 1 is special. On a host it is systemd; in a container it is whatever your `ENTRYPOINT` started. It is the parent of last resort: when a process dies, its children are re-parented to PID 1, which must `wait()` for them when they exit. A child that has exited but whose parent never called `wait()` is a **zombie**: it holds only a PID slot and its exit status. You can make one in a line, because `exec` replaces the parent with a `sleep` that never reaps:
+
+```bash
+bash -c 'sleep 1 & exec sleep 6' &
+ps -o pid,ppid,stat,cmd --ppid $!
+```
+
+```text
+    PID    PPID STAT CMD
+ 487802  487800 Z    [sleep] <defunct>
+```
+
+A few zombies are harmless. Thousands, from a PID 1 that never reaps, exhaust the PID limit and new processes fail to start. [How containers work](/learn/containers/how-containers-work) shows where this bites.
+
+### How a process is asked to stop
+
+A signal is a small number the kernel delivers to a process. Two matter most when stopping a service. `SIGTERM` (15) is a request: the process may catch it, finish in-flight work, close connections and exit. `SIGKILL` (9) cannot be caught: the kernel removes the process immediately, and nothing in your code runs. Every supervisor, whether systemd, Docker or Kubernetes, does the same thing: `SIGTERM`, a grace period, then `SIGKILL`.
+
+<SequenceDiagram
+  title="Stopping the order service: SIGTERM, then SIGKILL"
+  actors={["Supervisor", "Kernel", "JVM", "Client"]}
+  messages={[
+    { from: "Supervisor", to: "Kernel", label: "kill(pid, SIGTERM)" },
+    { from: "Kernel", to: "JVM", label: "deliver SIGTERM" },
+    { from: "JVM", to: "JVM", label: "shutdown hooks, graceful stop" },
+    { from: "JVM", to: "Client", label: "finish in-flight response", kind: "reply" },
+    { note: "Clean path: the JVM exits inside the grace period" },
+    { from: "JVM", to: "Kernel", label: "exit(143)", kind: "reply" },
+    { from: "Kernel", to: "Supervisor", label: "SIGCHLD, wait() returns 143", kind: "reply" },
+    { note: "Slow path: hooks still running when the grace period ends" },
+    { from: "Supervisor", to: "Kernel", label: "kill(pid, SIGKILL)" },
+    { from: "Kernel", to: "JVM", label: "destroy, no handler runs", kind: "fail" },
+    { from: "Kernel", to: "Client", label: "RST on open sockets", kind: "fail" },
+    { from: "Kernel", to: "Supervisor", label: "wait(): killed by signal 9 (137)", kind: "reply" },
+  ]}
+  caption="The grace period is the only time your code gets to clean up. Docker waits 10 s by default, systemd 90 s, Kubernetes 30 s."
+/>
+
+The exit status is how you tell these apart afterwards. A shell reports a process killed by signal N as `128 + N`, and the JVM deliberately exits with the same number after handling `SIGTERM`:
+
+| Exit status | Meaning | Typical cause |
+| --- | --- | --- |
+| 0 | Clean exit | The program finished |
+| 1 | Generic failure | An uncaught exception at startup, bad configuration |
+| 130 | `SIGINT` (2) | Ctrl+C in a terminal |
+| 137 | `SIGKILL` (9) | Grace period ran out, or the OOM killer |
+| 139 | `SIGSEGV` (11) | A native crash |
+| 143 | `SIGTERM` (15) | A normal stop request, handled |
+
+137 is the one to remember: on its own it does not say whether a human, a supervisor or the kernel's out-of-memory killer sent the signal. The memory section shows how to tell.
+
+## Files, permissions and users
+
+Every file has an owner, a group and nine mode bits: read, write and execute for the owner, the group and everyone else.
+
+```bash
+ls -l /etc/passwd /etc/shadow
+cat /etc/shadow
+```
+
+```text
+-rw-r--r-- 1 root root   3002 Oct  5 16:26 /etc/passwd
+-rw-r----- 1 root shadow 1392 Oct  5 16:26 /etc/shadow
+cat: /etc/shadow: Permission denied
+```
+
+`-rw-r-----` is mode `640`: root reads and writes, members of `shadow` read, everyone else gets nothing. The kernel checks the process's user and groups against these bits on every `open()`, so "Permission denied" from a service means the user it runs as, not the user you are logged in as. Check with `ps -o user` and `id <user>`.
+
+Services run as their own unprivileged user because a bug becomes whatever that user can do. A compromised process running as root can read every secret on the box, replace binaries and load kernel modules; one running as `orders` can read the order service's files. Unprivileged users also cannot bind ports below 1024 by default (`/proc/sys/net/ipv4/ip_unprivileged_port_start` is 1024 here), which is why Java services listen on 8080 behind a load balancer.
+
+## File descriptors and ulimit
+
+A file descriptor is the number a process uses for anything it has open: files, sockets, pipes, epoll handles. Each accepted connection is one. `/proc/<pid>/fd` lists them and `/proc/<pid>/limits` shows the ceiling:
+
+```bash
+ls -l /proc/521039/fd | head -6
+grep 'open files' /proc/521039/limits
+```
+
+```text
+total 0
+lr-x------  1 franklin franklin 64 Dec  6 01:02 0 -> /dev/null
+l-wx------  1 franklin franklin 64 Dec  6 01:02 1 -> .../orders/orders.log
+lrwx------  1 franklin franklin 64 Dec  6 01:02 10 -> anon_inode:[eventpoll]
+lrwx------  1 franklin franklin 64 Dec  6 01:02 11 -> anon_inode:[eventfd]
+l-wx------  1 franklin franklin 64 Dec  6 01:02 2 -> .../orders/orders.log
+Max open files            524288               524288               files
+```
+
+Descriptors 0, 1 and 2 are stdin, stdout and stderr; here stdout and stderr go to a log file (path trimmed). The limit is per process and set by whoever starts it: `ulimit -n` in a shell, `LimitNOFILE=` in a systemd unit, `--ulimit nofile=` for Docker. At the limit, `accept()` and `open()` fail with `EMFILE`, which Java reports as `java.io.IOException: Too many open files`. The service stays up but stops accepting connections, so health checks fail while the process looks alive. The hands-on reproduces this with a limit of 64.
+
+A count that only grows (`ls /proc/<pid>/fd | wc -l` once a minute) is a leak: unclosed HTTP clients, streams or JDBC connections.
+
+## Disk, memory and CPU
+
+**Disk.** `df -h` shows free space per filesystem; `du` finds what is using it. `df -i` shows inodes, which run out separately when something writes millions of small files:
+
+```bash
+df -h /
+du -h -d1 /var/log | sort -h | tail -3
+```
+
+```text
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/nvme0n1p2  468G  371G   74G  84% /
+5.5M	/var/log/sysstat
+3.2G	/var/log/journal
+3.2G	/var/log
+```
+
+If `df` says full but `du` cannot find the space, a process is holding a deleted file open, usually a log rotated away without the writer reopening it. `find /proc/[0-9]*/fd -lname '*(deleted)' 2>/dev/null` lists them with the PID in the path; restarting the process frees the space.
+
+**Memory.** `free -h` and two columns in `ps` tell most of the story:
+
+```text
+               total        used        free      shared  buff/cache   available
+Mem:            30Gi        20Gi       853Mi       2.0Gi        11Gi         9Gi
+Swap:          8.0Gi       4.6Gi       3.4Gi
+```
+
+Low `free` is normal. Linux uses spare memory as page cache (`buff/cache`) for recently read files and gives it back on demand, so `available` is the number that predicts trouble. For a process, `VSZ` is virtual address space reserved and `RSS` is physical memory actually resident. The order service above has a 13 GB `VSZ` and a 253 MB `RSS`: the JVM reserves address space for a maximum heap of a quarter of the machine's RAM up front, and touches pages only as it uses them. Alert on RSS, never on VSZ.
+
+When memory runs out, either for the whole machine or inside a cgroup limit (which is what a container memory limit is), the kernel's OOM killer picks a process and sends it `SIGKILL`. Your process gets exit status 137 and writes nothing, because it never ran again. The evidence is in the kernel log. You can trigger one safely inside a 100 MB transient cgroup:
+
+```bash
+systemd-run --user --scope -p MemoryMax=100M -p MemorySwapMax=0 python3 -c 'b = bytearray(300 * 1024 * 1024)'
+echo $?
+journalctl -k --since "-5min" | grep -i "killed process"
+```
+
+```text
+Running as unit: run-p488371-i497160.scope; invocation ID: 3d3bf39d39964d6793260ca670d5419e
+Killed
+137
+Dec 06 00:55:36 franklin kernel: Memory cgroup out of memory: Killed process 488371 (python3) total-vm:328504kB, anon-rss:102088kB, file-rss:6864kB, shmem-rss:0kB, UID:1000 pgtables:280kB oom_score_adj:100
+```
+
+"Memory cgroup out of memory" means a limit was hit; plain "Out of memory" means the whole machine ran out. Reading the kernel log needs membership of the `adm` or `systemd-journal` group, or `sudo`.
+
+**CPU.** `top` (or `htop`) sorted by CPU shows who is busy. The load average is something else: the number of tasks running or waiting to run, plus tasks in uninterruptible disk wait, averaged over 1, 5 and 15 minutes. Compare it to the core count:
+
+```text
+top - 00:55:40 up 4 days, 18:24,  1 user,  load average: 11.72, 9.94, 6.23
+%Cpu(s): 79.1 us,  8.4 sy,  0.0 ni, 12.6 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+```
+
+On this 16-core machine a load of 11.7 with 12.6% idle is busy but not saturated, and the rising 1-minute figure says it is getting busier. A load of 40 with 90% idle and high `wa` means processes are stuck on disk or a hung network filesystem, not on CPU. `%CPU` per process can exceed 100: a Java process at 316% is using about three cores. `st` (steal) above a few percent on a cloud VM means the hypervisor is giving your CPU time to someone else.
+
+## Networking from the box outward
+
+Four commands answer most network questions. `ip -brief addr` lists interfaces and addresses. `ss -ltnp` lists listening TCP sockets with the owning process (`-l` listening, `-t` TCP, `-n` numeric, `-p` process); drop `-l` and filter by state to see live connections:
+
+```bash
+ss -ltnp 'sport = :8080'
+ss -Htn state established '( sport = :8080 )' | wc -l
+```
+
+```text
+State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+LISTEN 0      100                *:8080             *:*    users:(("java",pid=521039,fd=9))
+```
+
+The second command counts live connections to the port (`-H` drops the header line). `*:8080` means every interface; `127.0.0.1:8080` means only connections from the same machine (or the same container), the classic reason a service works with `curl localhost` and not from outside. On a listening socket `Send-Q` is the accept backlog (100 here) and `Recv-Q` is how many connections are waiting to be accepted; a `Recv-Q` near the backlog means the application is not keeping up.
+
+`dig` checks name resolution and shows which resolver answered; `curl -v` shows resolution, connection and the HTTP exchange line by line. The way a connection fails tells you where to look:
+
+| curl says | Exit code | What happened | Look at |
+| --- | --- | --- | --- |
+| `Could not resolve host` | 6 | DNS gave no answer | `dig`, `/etc/resolv.conf`, the name itself |
+| `Failed to connect ... Could not connect to server` | 7 | Connection refused: the host answered with a reset because nothing listens on that port | `ss -ltnp` on the target, the bind address |
+| `Connection timed out after 3003 milliseconds` | 28 | No answer at all: packets dropped | Firewall, security group, routing, wrong IP |
+| `Empty reply from server` | 52 | Connected, then the process closed the socket | The service's own logs |
+
+Refused is good news: the machine is reachable and you know the port is wrong or the process is down. Timed out means something between you and it is silently dropping packets.
+
+## Logs and systemd
+
+A service's output goes one of three places. Under systemd it lands in the journal: `journalctl -u orders -f` follows it, `--since "10 min ago"` bounds it, `-p err` filters by priority, and `journalctl -k` is the kernel log. Applications that write their own files are read with `tail -F`, which, unlike `-f`, follows the file across rotation. In a container the contract is stdout and stderr: the runtime captures both, and `docker logs` and `kubectl logs` read them. A container app that logs to a file inside the container hides its logs from every tool you have.
+
+A minimal unit for the order service, in `/etc/systemd/system/orders.service`:
+
+```ini
+[Unit]
+Description=Order service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=orders
+Group=orders
+WorkingDirectory=/opt/orders
+ExecStart=/usr/bin/java -jar /opt/orders/orders.jar
+SuccessExitStatus=143
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`User` and `Group` drop root. `TimeoutStopSec` is the grace period between `SIGTERM` and `SIGKILL`. `Restart=on-failure` restarts on a non-zero exit or a signal. `LimitNOFILE` and `MemoryMax` are the descriptor ceiling and a cgroup memory limit. `SuccessExitStatus=143` matters for Java: without it, a routine `systemctl stop` is logged as a failure, because the JVM exits with 143 rather than dying from the signal. Started as a transient unit without it (`systemd-run --user --unit=orders java -jar ...`), `systemctl --user stop orders` logs this:
+
+```text
+orders.service: Main process exited, code=exited, status=143/n/a
+orders.service: Failed with result 'exit-code'.
+```
+
+`systemctl daemon-reload` after editing, `systemctl enable --now orders` to start it and on boot, `systemctl status orders` for state, main PID, memory and the last log lines. `systemd-analyze verify orders.service` catches typos before you reload.
+
+When something is wrong, start here:
+
+| Symptom | Command | What to look for |
+| --- | --- | --- |
+| Service will not start | `systemctl status`, `journalctl -u <unit> -n 50` | The first exception, `Permission denied`, `Address already in use` |
+| Keeps restarting, no error logged | `journalctl -k \| grep -i "killed process"` | OOM kill; exit status 137 |
+| Connection refused | `ss -ltnp` | Nothing listening, or bound to `127.0.0.1` |
+| Connections hang, process alive | `ls /proc/<pid>/fd \| wc -l`, the app log | Descriptor count at the limit, `Too many open files` |
+| Slow everything | `top`, `uptime`, `free -h` | CPU saturated, high `wa`, low `available`, swap in use |
+| Disk full | `df -h`, `df -i`, `du -h -d1` | A growing log directory, inodes, deleted-but-open files |
+
+<Callout kind="production">
+Write down the PID, the exit status and the time before you restart anything. A restart clears the descriptor table, the memory and the evidence; the kernel log and the journal are what is left.
+</Callout>
+
+## Hands-on
+
+You need Linux (a VM or WSL 2 works), a JDK 25 and the order service jar. If you have the project from [Building REST controllers](/learn/spring-core/rest-controllers), run `./mvnw -q package -DskipTests` in it. Every command runs as your own user.
+
+1. Start the service in the background, sending its output to a file, and keep its PID:
+
+```bash
+java -jar target/orders-0.0.1-SNAPSHOT.jar > orders.log 2>&1 &
+PID=$!
+```
+
+2. Wait ten seconds, then find it the way you would on a server you did not start: by port. Then look at the process:
+
+```bash
+ss -ltnp 'sport = :8080'
+ps -o pid,ppid,user,stat,nlwp,rss,vsz,cmd -p $PID
+```
+
+The `pid=` in the `ss` output matches `$PID`, and `ps` shows about 60 threads and an RSS around 250 MB.
+
+3. Count its descriptors and sockets:
+
+```bash
+ls /proc/$PID/fd | wc -l
+ls -l /proc/$PID/fd | grep -c socket
+```
+
+```text
+12
+2
+```
+
+4. Put 2,000 orders through it and watch resident memory move while virtual size does not:
+
+```bash
+grep -E 'VmSize|VmRSS|Threads' /proc/$PID/status
+for i in $(seq 2000); do curl -s -o /dev/null -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'; done
+grep -E 'VmSize|VmRSS|Threads' /proc/$PID/status
+```
+
+```text
+VmSize:	13671812 kB
+VmRSS:	  259328 kB
+Threads:	59
+VmSize:	13671812 kB
+VmRSS:	  279288 kB
+Threads:	50
+```
+
+5. Ask it to stop, and read the exit status and the last log lines:
+
+```bash
+kill -TERM $PID
+wait $PID; echo "exit=$?"
+tail -2 orders.log
+```
+
+```text
+exit=143
+... INFO 521039 --- [orders] [ionShutdownHook] o.s.boot.tomcat.GracefulShutdown : Commencing graceful shutdown. Waiting for active requests to complete
+... INFO 521039 --- [orders] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown : Graceful shutdown complete
+```
+
+6. Start it again with a descriptor limit of 64, open 80 connections from Python, and see what the service does:
+
+```bash
+(ulimit -n 64; exec java -jar target/orders-0.0.1-SNAPSHOT.jar > orders.log 2>&1) &
+PID=$!
+python3 -c 'import socket, time; s = [socket.create_connection(("127.0.0.1", 8080)) for _ in range(80)]; time.sleep(3)'
+ls /proc/$PID/fd | wc -l
+grep -m1 -B2 "Too many open files" orders.log
+```
+
+Run the Python line after the startup log appears. You should see the count pinned at the limit and Tomcat's acceptor failing:
+
+```text
+64
+... ERROR 541135 --- [orders] [o-8080-Acceptor] org.apache.tomcat.util.net.Acceptor : Socket accept failed
+
+java.io.IOException: Too many open files
+```
+
+7. Kill it without a grace period and compare:
+
+```bash
+kill -KILL $PID
+wait $PID; echo "exit=$?"
+```
+
+```text
+exit=137
+```
+
+No shutdown lines appear in the log this time. That missing log is how a `SIGKILL` looks from inside the application.
+
+## Common mistakes
+
+**Restarting before looking.** Symptom: the service is healthy again, and nobody knows whether it was memory, descriptors or a deadlock until it happens again. Fix: capture `ps`, `/proc/<pid>/fd` count, `ss` and the last log lines first; take a thread dump with `jcmd <pid> Thread.print` if it is hung.
+
+**Reading `free` as "out of memory".** Symptom: an alert fires at 95% used while `available` shows gigabytes. Page cache counts as used. Fix: alert on `available` and on per-process RSS.
+
+**Treating 137 as a crash in your code.** Symptom: the app restarts with no stack trace. Your code never got to log anything. Fix: check `journalctl -k` for an OOM kill, then check whether a supervisor's grace period expired.
+
+**`kill -9` as the first move.** Symptom: in-flight requests fail with connection resets, and temp files or locks are left behind. Fix: `SIGTERM`, wait for the grace period, then `SIGKILL`.
+
+**Binding to localhost in production.** Symptom: `curl localhost:8080` works on the box, but the load balancer gets `Connection refused`. `ss -ltnp` shows `127.0.0.1:8080`. Fix: bind to `0.0.0.0` (Spring Boot does by default unless `server.address` is set).
+
+**Running the service as root to fix a permission error.** Symptom: the error goes away. Fix: give the service user ownership of the one directory it writes to, and keep everything else root-owned and read-only.
+
+<Callout kind="failure">
+A Java service started under systemd without `SuccessExitStatus=143` shows `Failed with result 'exit-code'` on every deploy. Teams learn to ignore the red, and then miss the deploy that really failed.
+</Callout>
+
+## Checklist
+
+- [ ] The service runs as a dedicated non-root user and owns only the directories it writes to.
+- [ ] The descriptor limit (`LimitNOFILE` or the container's `nofile`) is set deliberately and the current count is graphed.
+- [ ] A memory limit is set, and OOM kills (exit 137 plus a kernel log line) raise an alert.
+- [ ] Stop sends `SIGTERM` first, and the grace period is longer than the slowest request plus shutdown hooks.
+- [ ] A Java unit has `SuccessExitStatus=143`, so a normal stop is not logged as a failure.
+- [ ] The service listens on `0.0.0.0` (or the right interface), verified with `ss -ltnp`.
+- [ ] Logs go to the journal or stdout, with rotation and retention configured.
+- [ ] Memory alerts use `available` and RSS, not `free` or VSZ.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The order service restarts every few hours. Its log ends mid-request with no exception, and the supervisor reports exit status 137. What do you check first?",
+      options: [
+        "The application log level, because the stack trace is being filtered",
+        "journalctl -k for an OOM kill, then whether a stop timed out",
+        "The JVM's -XX:+HeapDumpOnOutOfMemoryError output",
+        "The network, because 137 means the connection was reset",
+      ],
+      answer: 1,
+      why: "137 is 128 + 9: the process received SIGKILL and could not log. The kernel's OOM killer is the usual sender. A Java OutOfMemoryError is different: the JVM is alive to throw it, so there would be a stack trace and a heap dump.",
+    },
+    {
+      q: "From another host, curl to the service fails with 'Connection timed out'. On the box, curl localhost:8080 works. What is the most likely cause?",
+      options: [
+        "A firewall or security group dropping packets on the way in",
+        "The service is bound to 127.0.0.1",
+        "The service has run out of file descriptors",
+        "DNS returns the wrong address for localhost",
+      ],
+      answer: 0,
+      why: "Timed out means nothing answered at all, which is what a dropping firewall looks like. A service bound to 127.0.0.1 on a reachable host gives Connection refused instead, because the kernel answers with a reset.",
+    },
+    {
+      q: "free -h shows 30 GiB total, 900 MiB free, 11 GiB buff/cache and 9 GiB available. A teammate wants to add RAM. What do you tell them?",
+      options: [
+        "They are right: under 1 GiB free means the box is about to swap",
+        "Drop the page cache with a cron job to raise free memory",
+        "About 9 GiB is available for new allocations; free is low because spare RAM is used as page cache",
+        "Restart the services to release the cached memory",
+      ],
+      answer: 2,
+      why: "The kernel uses spare memory for page cache and reclaims it on demand, so available is the figure that matters. Dropping caches only makes the next reads slower.",
+    },
+    {
+      q: "The service accepts connections for a while, then health checks start failing although the process is up and CPU is idle. ls /proc/PID/fd | wc -l shows 65536. What is happening?",
+      options: [
+        "A thread deadlock in the controller",
+        "The service has hit its open-files limit, so accept() fails with Too many open files",
+        "The load average is too high",
+        "The kernel is out of memory",
+      ],
+      answer: 1,
+      why: "Every connection, file and pipe is a descriptor. At the limit Tomcat cannot accept new sockets, so new requests fail while the process looks alive. A count stuck exactly at a round number like 65536 is the tell; find what is leaking before raising the limit.",
+    },
+    {
+      q: "A box with 4 cores shows a load average of 24 while top shows 85% idle and 14% wa. What is the likely bottleneck?",
+      options: [
+        "CPU: 24 runnable tasks on 4 cores",
+        "Memory: the load average counts swapped pages",
+        "Network: load counts open sockets",
+        "Storage: tasks are blocked in uninterruptible I/O wait",
+      ],
+      answer: 3,
+      why: "Linux load counts tasks in uninterruptible disk wait as well as runnable ones. High load with idle CPUs and high wa points at slow storage or a hung network filesystem, not at compute.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html), Linux man-pages. Every signal, its default action, and which ones cannot be caught.
+- [proc(5)](https://man7.org/linux/man-pages/man5/proc.5.html), Linux man-pages. What `/proc/<pid>/status`, `fd`, `limits` and `/proc/loadavg` contain.
+- [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html), systemd documentation. `ExecStart`, `Restart`, `SuccessExitStatus` and the stop timeouts used in the unit above.
+- [Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), Linux kernel documentation. `memory.max`, memory events and what happens at the limit.
+- [Linux performance analysis in 60,000 milliseconds](https://netflixtechblog.com/linux-performance-analysis-in-60-000-milliseconds-accc10403c55), Netflix Technology Blog. Brendan Gregg's ten-command first look at a misbehaving Linux server.

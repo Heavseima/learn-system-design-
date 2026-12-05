@@ -1,0 +1,161 @@
+## The brief
+
+You work on search for an online marketplace. The search box has no suggestions; product research says users who pick a suggestion find what they want faster and misspell less. A first prototype ran `SELECT query FROM query_log WHERE query LIKE 'prefix%' GROUP BY query ORDER BY count(*) DESC LIMIT 10` on every keystroke and took 2 s on a copy of the logs. The product manager writes:
+
+> **Search suggestions as you type.**
+>
+> - 100 million searches a day, peak hour at three times the average. Web and mobile.
+> - Ten suggestions, shown within 150 ms of the user pausing, at p99, measured in the browser.
+> - Suggestions come from what people actually search, from the last 30 days of logs.
+> - Something that suddenly becomes popular (a product launch, a news event) should appear within 10 minutes.
+> - Three locales at launch: English, German and Japanese.
+> - Suggestions must never reveal what one person searched (a name, an email address, an order number), and must never show offensive or unsafe completions. Legal must be able to remove a suggestion within an hour.
+> - Personalised suggestions (your own recent searches) are a nice-to-have.
+
+A finished answer contains: the request rate and latency budget with arithmetic, the data structure and its memory, how the index is built and deployed, the trending path, caching on the client and at the edge, how the service scales, personalisation, filtering, multi-language input, and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "load", text: "Turns 100 million searches a day into suggestion requests per second at peak, stating the requests-per-search assumption after debouncing" },
+    { id: "latency-budget", text: "Splits the 150 ms into legs (debounce, network to the edge, edge to origin, lookup, render) with a number for each" },
+    { id: "structure", text: "Answers a prefix with a precomputed top-k list (a trie or prefix map with top-k per node, or a search engine's completion feature) and explains why ranking at query time is too slow" },
+    { id: "memory", text: "Sizes the index in bytes from stated assumptions about kept queries, distinct prefixes and bytes per entry" },
+    { id: "offline-build", text: "Builds the index offline from logs with normalisation, thresholds and recency weighting, and swaps versions without downtime with a way to roll back" },
+    { id: "trending", text: "Adds a faster path for trending queries (streaming counts over minutes) that is merged with the main index at serving time and passes the same filters" },
+    { id: "caching", text: "Caches responses at the edge keyed by locale and normalised prefix, debounces on the client, and discards responses that arrive out of order" },
+    { id: "sharding", text: "Says whether the index is replicated or sharded at this size, and if sharded by prefix, how skew toward short and common prefixes is handled" },
+    { id: "personalisation", text: "Keeps personalisation as a separate layer merged after the cacheable global response, so the shared cache never holds personal data" },
+    { id: "filtering", text: "Filters private and unsafe suggestions with specific rules (minimum distinct users, patterns for emails and numbers, a blocklist) and a serving-time denylist for fast removal" },
+    { id: "multi-language", text: "Builds a per-locale index with Unicode normalisation and handles input method composition for Japanese" },
+    { id: "measure", text: "Names what to measure: browser-side latency at p99, edge hit ratio, suggestion click-through, index age and removals served" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+searches:   100 million a day
+requests:   assume 5 suggestion requests per search after debouncing = 500 million a day
+average:    500,000,000 / 86,400 = about 5,800 a second; peak at 3x = about 17,400
+origin:     assume an 80% edge hit ratio: 17,400 * 0.2 = about 3,500 a second at peak
+```
+
+The hard numbers are latency, not throughput: 150 ms in the browser at p99, on mobile networks, after a pause.
+
+### The latency budget
+
+| Leg | Budget |
+| --- | --- |
+| Debounce: wait for a pause in typing | 50 ms |
+| Browser to CDN edge and back (assume mobile) | 40 ms |
+| Edge to origin and back, on a miss | 30 ms |
+| Lookup in the suggest service | 5 ms |
+| Render the list | 10 ms |
+| Headroom | 15 ms |
+
+The 5 ms lookup leaves no room for ranking at query time. The prototype's `LIKE` plus `GROUP BY` reads every matching log row per keystroke; the answer to each prefix has to be computed before anyone types it. See [latency and throughput](/learn/foundations/latency-and-throughput).
+
+### Data structure: precomputed top-k per prefix
+
+For every prefix of every kept query, store the ten best completions, already ranked. A lookup is one hash map get (or a trie walk of the prefix length) and returns a ready list. Lookups cost the same whether a prefix has ten or ten million matching queries.
+
+```text
+queries kept:  assume 10 million per locale after thresholds
+prefixes:      assume 60 million distinct prefixes of up to 20 characters
+per prefix:    assume 16 B key + 10 query ids * 4 B + 40 B overhead = about 100 B
+index:         60,000,000 * 100 B = 6 GB, plus 10,000,000 strings * 40 B = 0.4 GB
+```
+
+About 6.5 GB per locale fits in memory on one server, so I replicate the whole index to every node instead of sharding. Ten nodes per region at 3,500 lookups a second is mostly redundancy.
+
+The alternative is a search engine's completion feature, such as the Elasticsearch completion suggester, which keeps an in-memory structure built for prefix lookups. It saves writing the index builder and costs a cluster to run, with less control over ranking and filtering. A team that already runs that cluster should start there.
+
+### Building the index offline
+
+A daily batch job over the last 30 days of search logs:
+
+1. Normalise: Unicode NFKC, lowercase, collapse whitespace, strip trailing punctuation.
+2. Count each query by distinct users, weighting recent days more (a decay with a half-life of about a week).
+3. Keep a query only if at least 20 distinct users searched it and it passes the filters below.
+4. For each prefix, keep the top ten by weighted count, and write an immutable, versioned index file per locale to object storage.
+
+Servers load a new version beside the current one, check it (row counts, a fixed set of golden prefixes), then switch a pointer. The previous version stays on disk for a one-command rollback. Building versus serving is the same split as in [search, analytics and CDC](/learn/data/search-analytics-cdc).
+
+### Trending on a faster path
+
+A stream job consumes search events and counts queries over sliding 15-minute windows. A query whose rate is far above its 30-day baseline joins a small trending overlay, a few thousand entries rebuilt every minute and pushed to the suggest service. At lookup, the service merges overlay entries for the prefix into the precomputed list with a boost. The overlay passes the same filters with a higher distinct-user threshold, because a sudden spike is exactly what a coordinated prank looks like. See [queues and streams](/learn/distributed/queues-and-streams).
+
+### Architecture
+
+<ArchDiagram
+  title="Serving from memory, built offline and topped up by a stream"
+  nodes={[
+    { id: "browser", label: "Search box", kind: "client", col: 1, row: 2 },
+    { id: "cdn", label: "CDN edge", kind: "gateway", col: 2, row: 2, note: "TTL 10 min" },
+    { id: "svc", label: "Suggest service", kind: "service", col: 3, row: 2, note: "index in memory" },
+    { id: "trend", label: "Trending job", kind: "worker", col: 5, row: 2, note: "15 min windows" },
+    { id: "blob", label: "Index store", kind: "storage", col: 3, row: 3, note: "versioned files" },
+    { id: "events", label: "Search log stream", kind: "queue", col: 5, row: 3 },
+    { id: "builder", label: "Daily build", kind: "worker", col: 3, row: 4 },
+    { id: "logs", label: "Query log tables", kind: "database", col: 4, row: 4, note: "30 days" },
+  ]}
+  edges={[
+    { from: "browser", to: "cdn", label: "prefix", both: true },
+    { from: "cdn", to: "svc", label: "miss", both: true },
+    { from: "blob", to: "svc", label: "load version" },
+    { from: "builder", to: "blob", label: "publish" },
+    { from: "logs", to: "builder", label: "read" },
+    { from: "events", to: "logs", label: "archive", style: "async" },
+    { from: "events", to: "trend", label: "consume", style: "async" },
+    { from: "trend", to: "svc", label: "overlay" },
+  ]}
+  steps={[
+    { title: "Common prefix", text: "Most short prefixes are answered by the edge from a cached response, a single round trip of about 40 ms.", path: ["browser", "cdn"] },
+    { title: "Cache miss", text: "The edge asks the suggest service, which reads the precomputed list from memory and merges any trending entries.", path: ["browser", "cdn", "svc"] },
+    { title: "Nightly rebuild", text: "The build reads 30 days of logs, filters and ranks, and publishes a new version. Servers load it beside the old one and switch.", path: ["logs", "builder", "blob", "svc"] },
+    { title: "Something trends", text: "Stream counts spot a spike. The overlay reaches the service within a minute and the edge within its TTL.", path: ["events", "trend", "svc", "cdn", "browser"] },
+  ]}
+  caption="The request path only reads memory; every expensive step happens before anyone types."
+/>
+
+### Caching and the client
+
+The global response is identical for every user of a locale, so the edge caches it keyed by locale and normalised prefix with a 10-minute TTL. Short prefixes are few and hot, which is where most of the 80% hit ratio comes from. The TTL plus the one-minute overlay keeps trending inside the 10-minute target. The client waits 50 ms after the last keystroke, keeps recent responses in memory (backspace is free), and tags each request with a sequence number so a slow answer for "ip" never overwrites the answer for "iph". See [CDN and edge](/learn/scaling/cdn-and-edge).
+
+### Personalisation as a separate layer
+
+Recent searches live on the device (or in a per-user store for signed-in users) and are merged on the client above the global list. The cached global response never contains anything personal, so the edge cache stays shared.
+
+### Filtering
+
+At build time, a query needs 20 distinct users, which keeps one person's search for their own name or order number out. Patterns drop strings that look like email addresses, phone numbers, long digit runs and postcodes. A maintained blocklist removes offensive and unsafe terms and completions that pair a person's name with a damaging word. At serving time, a denylist pushed to every node with the trending overlay removes a suggestion within minutes, and the CDN entries for its prefixes are purged, inside legal's hour. See [privacy and data lifecycle](/learn/security/privacy-and-data-lifecycle).
+
+### Multi-language input
+
+One index per locale, chosen from the site locale, not guessed from the text. German needs folding rules decided with native speakers (does "strasse" match "straße"?). Japanese users type through an input method that composes text before committing it; the client sends no request between the browser's `compositionstart` and `compositionend` events, so nothing is fetched for half-formed input.
+
+### Sharding, later
+
+At ten times the queries, or with many more locales, the index outgrows one node and is sharded by prefix range. Ranges must be cut by measured traffic, not alphabet, because short prefixes and common letters are far hotter. One- and two-character prefixes stay replicated on every shard, since they are the hottest and the smallest. See [partitioning and sharding](/learn/data/partitioning-and-sharding).
+
+### What to measure
+
+Browser-side latency from pause to render at p99, edge hit ratio, suggestion click-through and how far down the list people click, index version age per node, trending overlay lag, and denylist removals served.
+
+### Where reasonable engineers differ
+
+Some teams rank by predicted conversion instead of popularity, which needs a model in the build. Some skip the trending path and rebuild hourly. Some put suggestions behind the search engine they already run and accept its ranking.
+
+</ModelAnswer>

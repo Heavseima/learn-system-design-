@@ -1,0 +1,456 @@
+export const reviewed = "2026-12";
+
+The order service needs Postgres, and the platform team has offered a Kubernetes namespace instead of a managed database. Someone has already tried the obvious thing: a Deployment running `postgres:19` with no volume. It worked for a week. Then the node was drained for an upgrade, the pod started on another node with an empty data directory, and the orders table was gone.
+
+By the end of this lesson you will have a claim that outlives its pod, a single-instance Postgres StatefulSet with its own disk, a clear picture of what happens to that disk when a pod, a claim or a node goes away, and a decision table for whether this database belongs in the cluster at all. Written against Kubernetes 1.37, PostgreSQL 19 (the official `postgres:19` image) and CloudNativePG 1.30. The hands-on part needs a free local cluster: `kind` (used below) or `minikube`.
+
+## Why the container filesystem is the wrong place for data
+
+A container writes to a thin writable layer on top of its image. That layer belongs to one container instance: when the container is replaced, the layer goes with it. A restart after a crash keeps the same container in the same pod, but a rescheduled pod gets new containers and a fresh layer. Kubernetes reschedules pods for ordinary reasons: a node drain, a rollout, an eviction under memory pressure.
+
+Volumes declared in the pod spec change the lifetime, but only as far as their type allows:
+
+| Where the bytes live | Container restart | Pod deleted or rescheduled | Node lost |
+| --- | --- | --- | --- |
+| Container writable layer | Kept | Lost | Lost |
+| `emptyDir` volume | Kept | Lost | Lost |
+| `hostPath` volume | Kept | Kept only if the pod lands on the same node | Lost |
+| PersistentVolume on a network disk | Kept | Kept, reattached wherever the pod runs | Kept, after the disk is detached |
+
+Only the last row decouples data from where the pod happens to run. Everything else in this lesson is about getting that row right.
+
+## Claims, volumes and classes
+
+Kubernetes splits persistent storage into three objects so that the person who needs a disk does not have to know how disks are made.
+
+- A **PersistentVolumeClaim** (PVC) is a request in your namespace: "10 GiB, mountable read-write by one node, of class `fast`". Pods refer to claims, never to disks.
+- A **PersistentVolume** (PV) is a cluster-scoped object representing one real piece of storage, with a handle the storage driver understands. A claim binds to exactly one PV.
+- A **StorageClass** says how to make a new PV on demand: which provisioner, with which parameters, and what happens at the end.
+
+With dynamic provisioning, nobody creates PVs by hand. The provisioner is a CSI (Container Storage Interface) driver: the cloud's block-storage driver in production, a local-path provisioner on `kind`. A StorageClass for the AWS EBS CSI driver, in `storageclass.yaml`:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3-retain
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+```
+
+`parameters` are passed through to the driver unread, so their names come from the driver's documentation. The other three fields are Kubernetes behaviour, and each one decides an outage.
+
+<ArchDiagram
+  title="From a claim to a cloud disk"
+  nodes={[
+    { id: "podA", label: "Pod on node A", kind: "service", col: 1, row: 1 },
+    { id: "pvc", label: "PVC data-postgres-0", kind: "service", col: 2, row: 1, note: "namespaced" },
+    { id: "pv", label: "PersistentVolume", kind: "service", col: 3, row: 1, note: "cluster-scoped" },
+    { id: "disk", label: "Cloud disk", kind: "storage", col: 4, row: 1, note: "one zone" },
+    { id: "podB", label: "Pod on node B", kind: "service", col: 1, row: 3 },
+    { id: "sc", label: "StorageClass", kind: "service", col: 2, row: 3 },
+    { id: "csi", label: "CSI driver", kind: "worker", col: 3, row: 3 },
+  ]}
+  edges={[
+    { from: "podA", to: "pvc", label: "mounts" },
+    { from: "podB", to: "pvc", label: "mounts", via: "v" },
+    { from: "pvc", to: "pv", label: "bound", both: true },
+    { from: "pv", to: "disk", label: "backs" },
+    { from: "pvc", to: "sc", label: "names class" },
+    { from: "sc", to: "csi", label: "calls" },
+    { from: "csi", to: "pv", label: "creates PV" },
+    { from: "csi", to: "disk", label: "create, attach" },
+  ]}
+  steps={[
+    { title: "Dynamic provisioning", text: "The scheduler places the first pod that uses the claim. The CSI driver then creates a disk in that node's zone, a PV is created for it, and the claim binds. Only then can the pod mount it.", path: ["pvc", "sc", "csi", "disk", "csi", "pv", "pvc", "podA"] },
+    { title: "Rescheduled to node B", text: "The pod moves. The driver must detach the disk from node A before attaching it to node B, because a block disk with ReadWriteOnce attaches to one node at a time. The data is all there; the wait is the detach.", path: ["podB", "pvc", "pv", "csi", "disk"] },
+    { title: "Claim deleted", text: "With reclaimPolicy Delete, deleting the claim deletes the PV and the driver deletes the disk. With Retain, the PV becomes Released and the disk survives until an administrator deals with it.", path: ["pvc", "pv", "csi", "disk"] },
+  ]}
+  caption="Pods only ever name a claim. Everything to the right of the claim can change without touching the pod spec."
+/>
+
+**Access modes** describe how a volume may be mounted, and the driver decides which it supports. `ReadWriteOnce` (RWO) means read-write by one node: several pods on that same node can still share it. `ReadWriteOncePod` (RWOP, stable since Kubernetes 1.29, CSI volumes only) means exactly one pod in the whole cluster, which is what a database actually wants. `ReadOnlyMany` and `ReadWriteMany` need a shared filesystem such as NFS or a cloud file service; a block disk cannot do them.
+
+**Reclaim policy** decides what happens when the claim is deleted. Dynamically provisioned volumes inherit it from the StorageClass, and the default is `Delete`: deleting the PVC deletes the PV and the cloud disk. That includes deleting the namespace the PVC lives in. `Retain` leaves the PV in a `Released` state with the data intact, for an administrator to recover or clean up. The third policy, `Recycle`, is deprecated.
+
+**Volume binding mode** decides when the disk is created. A cloud block disk lives in one zone and can only attach to nodes in that zone. With `Immediate` (the default when the field is unset), the disk is created as soon as the claim exists, in whatever zone the driver picks, and the pod may later be unschedulable because every node with spare capacity is elsewhere. `WaitForFirstConsumer` waits until the scheduler has placed the pod and creates the disk next to it. Use it for every zonal storage class.
+
+## A claim and the pod that uses it
+
+The smallest useful claim, in `pvc.yaml`. It names no class, so the cluster's default StorageClass provisions it:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: demo-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+A pod that mounts it, in `writer.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: writer
+spec:
+  terminationGracePeriodSeconds: 2
+  containers:
+    - name: writer
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: demo-data
+```
+
+The kubelet mounts the volume into the container at `/data` before the container starts. If the claim is not yet bound, or the disk is still attached somewhere else, the pod sits in `ContainerCreating` and its events say why. The short grace period is only there because `sleep` running as process 1 ignores SIGTERM, so deleting the pod would otherwise wait the full 30 seconds.
+
+## StatefulSets: a name, an order and a disk per pod
+
+A Deployment treats its pods as interchangeable: random names, created and replaced in any order, all sharing whatever volume the template names. A database replica is not interchangeable. It needs to come back with the same name and the same disk. That is what a StatefulSet adds:
+
+- **Stable identity.** Pods are named `<statefulset>-<ordinal>`: `postgres-0`, `postgres-1`. A replacement gets the same name.
+- **Stable network address.** A headless Service (one with `clusterIP: None`) gives each pod a DNS name, `postgres-0.postgres.<namespace>.svc.cluster.local`, instead of a load-balanced virtual IP.
+- **A disk per pod.** Each entry in `volumeClaimTemplates` produces one PVC per ordinal, named `<template>-<statefulset>-<ordinal>`: `data-postgres-0`. A replacement `postgres-0` mounts the same claim.
+- **Order.** With the default `OrderedReady` policy, pods are created 0, 1, 2, each waiting for its predecessor to be Running and Ready, and terminated in reverse. Rolling updates also go from the highest ordinal down, one pod at a time.
+
+The headless Service, in `postgres-service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+```
+
+The StatefulSet, in `postgres-statefulset.yaml`. The first block is the identity and the start of the container:
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgres
+          image: postgres:19
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: orders
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: password
+```
+
+The second block continues the same container entry and closes the file:
+
+```yaml
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "orders"]
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+```
+
+Three lines carry more weight than they look. The mount point is `/var/lib/postgresql`, not the `/var/lib/postgresql/data` you see in older examples: since PostgreSQL 18 the official image keeps its data in a version-specific subdirectory (`/var/lib/postgresql/19/docker` here) and refuses to start if it finds a mount at the old path. The readiness probe uses `-h 127.0.0.1` because during first-time initialisation the image runs a temporary server on a Unix socket only; checking over TCP keeps the pod unready until the real server is listening. And `persistentVolumeClaimRetentionPolicy` (stable since 1.32) says explicitly that deleting or scaling down the StatefulSet keeps the claims, which is the default, written down so nobody changes it casually. The password comes from a Secret; [ConfigMaps, Secrets and configuration](/learn/kubernetes/configuration-and-secrets) covers managing it properly.
+
+<Callout kind="failure">
+A StatefulSet stuck mid-rollout on a pod that never becomes Ready does not recover when you fix the template. The Kubernetes documentation calls this out: revert the template, then delete the broken pod yourself so the controller recreates it from the good revision.
+</Callout>
+
+## What a StatefulSet does not give you
+
+The manifest above is one Postgres server with one disk. Raise `replicas` to 3 and you get three independent, empty databases that know nothing about each other. A StatefulSet provides names, order and disks. It does not provide:
+
+- **Replication.** Configuring standbys to stream WAL from a primary is Postgres's job, and somebody has to set it up.
+- **Failover.** If the primary's node dies, nothing promotes a standby or repoints clients. Kubernetes will restart the pod, but only once the disk can be reattached, which can take minutes (see the last section).
+- **Backups and point-in-time recovery.** A disk is not a backup.
+
+The usual answer is an operator: a controller that encodes a database expert's runbook. CloudNativePG, a CNCF project, describes itself as managing a `Cluster` resource with a single primary and optional replicas, with automated failover that promotes the most up-to-date replica, read-write and read-only Services, and continuous backup with point-in-time recovery through plugins (the Barman Cloud plugin for object storage) or volume snapshots. Its documentation also notes that it does not use StatefulSets at all: it manages pods and PVCs directly, because a database cluster needs finer control over which pod is primary than ordered ordinals give. [Replication](/learn/data/replication) explains the lag and split-brain problems the operator is handling for you.
+
+Whether to run it in the cluster at all is a business decision as much as a technical one:
+
+| Consideration | In the cluster, with an operator | Managed service (RDS, Cloud SQL and similar) |
+| --- | --- | --- |
+| Failover and replication | The operator does it; you own the operator | The provider does it |
+| Backups and PITR | You configure, store and test them | Built in; you still test restores |
+| Major version upgrades | Your runbook, operator-assisted | Provider tooling, scheduled windows |
+| Who is paged at 3 a.m. | Your team, for the database too | Your team, for your service |
+| Cost shape | Nodes and disks you already pay for | A premium per instance, less people time |
+| Dev and preview environments | Cheap, identical, disposable | Slow and costly to create per branch |
+| Skills needed | Postgres internals and Kubernetes storage | Postgres usage |
+
+<Callout kind="decision">
+Default to a managed database for production unless you already run stateful systems on Kubernetes well, or a constraint (data residency, an on-premises cluster, cost at large scale) rules managed services out. Use in-cluster Postgres freely for development, CI and preview environments, where losing it costs a re-seed.
+</Callout>
+
+## Snapshots, backups and resizing
+
+A VolumeSnapshot asks the CSI driver for a point-in-time copy of a claim's disk. It is a CRD (`snapshot.storage.k8s.io/v1`) that needs a snapshot controller installed by the cluster distribution and a VolumeSnapshotClass for your driver. In `snapshot.yaml`, with your cluster's class name in place of `csi-snapclass`:
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: postgres-before-migration
+spec:
+  volumeSnapshotClassName: csi-snapclass
+  source:
+    persistentVolumeClaimName: data-postgres-0
+```
+
+Restoring means creating a new claim whose `dataSource` points at the snapshot, in `restore.yaml`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-restored
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: postgres-before-migration
+```
+
+A snapshot of a running database is crash-consistent at best: what you would have if the power had failed at that instant. Postgres recovers from that, but the snapshot usually lives in the same account and region as the disk, so it protects against a bad migration, not against losing the account or the region. Real backups for Postgres are base backups plus archived WAL in separate storage, which is exactly what the operators automate. [Multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) covers choosing the recovery point and time.
+
+**Resizing** works upward only. If the StorageClass has `allowVolumeExpansion: true`, edit the claim's `spec.resources.requests.storage` to the new size; the driver grows the disk and the kubelet grows the filesystem while the pod keeps running (stable since 1.24). Kubernetes does not shrink claims. For a StatefulSet, `volumeClaimTemplates` cannot be edited after creation, so you patch each existing PVC, and new replicas still get the template's old size until the StatefulSet is recreated.
+
+## When the node holding the disk dies
+
+This is the failure that surprises people. The node stops responding. The node controller marks it unreachable, and every pod on it carries a default toleration of 300 seconds for that condition, so for five minutes nothing moves. Then the pods are marked for deletion, but the kubelet that would confirm the deletion is dead, so they stay `Terminating`.
+
+For a StatefulSet, that is where it stops: the controller will not create a second `postgres-0` while the first one might still be running, because two Postgres processes writing to one disk would corrupt it. For a Deployment, the replacement pod is created but waits in `ContainerCreating` with a `Multi-Attach error` event, because the RWO disk is still attached to the dead node. Kubernetes force-detaches a volume after the pod's deletion has failed for 6 minutes on an unhealthy node, and the documentation warns this can corrupt data if the node was in fact still writing.
+
+The supported fast path, once you have confirmed the node is really powered off, is to taint it out of service:
+
+```bash
+kubectl taint nodes <node-name> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+```
+
+The pods are force-deleted, the volumes detach immediately, and `postgres-0` starts on a healthy node in the same zone with its data. Remove the taint once the node is recovered. Your recovery time for a single-instance database is therefore minutes plus a human decision, which belongs in your [availability math](/learn/foundations/availability-math).
+
+## Hands-on
+
+You need Docker, `kind` and `kubectl`. Nothing here was run on a live cluster while writing; commands and manifests are checked against the Kubernetes 1.37 documentation, and the Postgres container behaviour was run locally with the same image.
+
+1. Create a cluster and look at its default StorageClass:
+
+```bash
+kind create cluster --name storage-lab
+kubectl get storageclass standard -o jsonpath='{.provisioner} {.volumeBindingMode}{"\n"}'
+```
+
+```text
+rancher.io/local-path WaitForFirstConsumer
+```
+
+2. Save `pvc.yaml` from above, apply it and check its phase. It stays `Pending` because nothing consumes it yet:
+
+```bash
+kubectl apply -f pvc.yaml
+kubectl get pvc demo-data -o jsonpath='{.status.phase}{"\n"}'
+```
+
+3. Save `writer.yaml`, start the pod, write a line, then delete the pod and start a new one:
+
+```bash
+kubectl apply -f writer.yaml
+kubectl wait --for=condition=Ready pod/writer --timeout=60s
+kubectl exec writer -- sh -c 'echo "order 42 written at $(date)" >> /data/orders.log'
+kubectl delete pod writer
+kubectl apply -f writer.yaml
+kubectl wait --for=condition=Ready pod/writer --timeout=60s
+kubectl exec writer -- cat /data/orders.log
+```
+
+You should see your line with the time you wrote it, and `kubectl get pvc demo-data` now shows `Bound`. The pod is new; the claim, and the directory behind it, are not.
+
+4. Create the database password, then apply `postgres-service.yaml` and `postgres-statefulset.yaml` (both blocks in one file):
+
+```bash
+kubectl create secret generic postgres-credentials --from-literal=password=change-me-locally
+kubectl apply -f postgres-service.yaml -f postgres-statefulset.yaml
+kubectl rollout status statefulset/postgres --timeout=180s
+kubectl get pvc data-postgres-0 -o jsonpath='{.status.phase} {.spec.volumeName}{"\n"}'
+```
+
+The last line prints `Bound` and a generated PV name starting `pvc-`. That claim was created by the StatefulSet from its template.
+
+5. Write a row, delete the pod, and read it back from the replacement:
+
+```bash
+kubectl exec postgres-0 -- psql -U postgres -d orders -c "create table notes (id int primary key, body text); insert into notes values (1, 'survives restarts');"
+kubectl delete pod postgres-0
+kubectl wait --for=condition=Ready pod/postgres-0 --timeout=120s
+kubectl exec postgres-0 -- psql -U postgres -d orders -c "select * from notes;"
+```
+
+```text
+ id |       body
+----+-------------------
+  1 | survives restarts
+(1 row)
+```
+
+`kubectl logs postgres-0` on the new pod includes `Skipping initialization`: the image found an existing database on the claim.
+
+6. Delete the StatefulSet, confirm `data-postgres-0` is still there with `kubectl get pvc`, then remove everything with `kind delete cluster --name storage-lab`.
+
+## Common mistakes
+
+**Production data on a `Delete` class.** Symptom: someone deletes a namespace to clean up a failed release, and the database disks go with it. Fix: a `Retain` StorageClass for anything you cannot re-create, and a tested backup regardless.
+
+**`Immediate` binding with zonal disks.** Symptom: the pod stays `Pending` and its events say `0/3 nodes are available: 3 node(s) had volume node affinity conflict`. The disk was created in a zone with no room for the pod. Fix: `volumeBindingMode: WaitForFirstConsumer`.
+
+**A Deployment with an RWO claim.** Symptom: every rollout hangs, with the new pod in `ContainerCreating` and a `Multi-Attach error for volume` event, because the default rolling update starts the new pod before the old one releases the disk on another node. Fix: a StatefulSet, or `strategy.type: Recreate` if one pod is all you want.
+
+**The old Postgres mount path.** Symptom: `CrashLoopBackOff`, and the log starts `Error: in 18+, these Docker images are configured to store database data in a format which is compatible with "pg_ctlcluster"`. Fix: mount at `/var/lib/postgresql`.
+
+**Expecting a scale-down to wipe data.** Symptom: you scale to 0, back to 1, and yesterday's data is back. Retained claims are reattached by name. Fix: that is the intended behaviour; delete the PVC explicitly when you mean it.
+
+**Raising `replicas` on a database StatefulSet.** Symptom: reads return different answers depending on which pod the client hits. Each pod is a separate, unreplicated database. Fix: an operator, or one replica.
+
+## Checklist
+
+- [ ] Every StorageClass used for production data has the reclaim policy you intend, and stateful claims use a `Retain` class.
+- [ ] Zonal storage classes use `volumeBindingMode: WaitForFirstConsumer`.
+- [ ] Access modes match the workload: RWO or RWOP for databases, a shared filesystem only where many writers really exist.
+- [ ] Each StatefulSet has its headless Service, explicit `persistentVolumeClaimRetentionPolicy`, and a readiness probe that reflects the real server.
+- [ ] Replication, failover and backups are provided by an operator or a managed service, not assumed from the StatefulSet.
+- [ ] Backups go to separate storage and a restore has been tested this quarter.
+- [ ] `allowVolumeExpansion` is enabled where disks will grow, and disk usage has an alert well before full.
+- [ ] The runbook covers a dead node holding a disk, including when to apply the out-of-service taint.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A team deletes the staging namespace to start fresh. The Postgres PVC used the cluster's default StorageClass with no reclaim policy set. What happened to the cloud disk?",
+      options: [
+        "It was deleted, because dynamically provisioned volumes inherit Delete by default",
+        "It still exists in a Released state, waiting for an administrator",
+        "It is reattached automatically when a new claim with the same name appears",
+        "It was snapshotted before deletion",
+      ],
+      answer: 0,
+      why: "Deleting the namespace deletes the PVC, and a Delete reclaim policy then deletes the PV and the disk. Released is what Retain gives you, and nothing reattaches or snapshots automatically.",
+    },
+    {
+      q: "A pod using a new PVC stays Pending with the event 'volume node affinity conflict'. The cluster spans three zones. What is the most likely cause?",
+      options: [
+        "The PVC requests more storage than the node has",
+        "The StorageClass uses Immediate binding, so the disk was created in a zone where the pod cannot be scheduled",
+        "The access mode should be ReadWriteMany",
+        "The CSI driver is not installed",
+      ],
+      answer: 1,
+      why: "Immediate binding creates the zonal disk before the scheduler has chosen a node. WaitForFirstConsumer creates it in the zone of the node the pod lands on. A missing driver would leave the claim Pending rather than produce an affinity conflict.",
+    },
+    {
+      q: "You scale the postgres StatefulSet from 1 to 3 replicas. What do you get?",
+      options: [
+        "A primary and two streaming standbys",
+        "Three pods sharing the data-postgres-0 disk",
+        "Three independent databases, each on its own new claim, with no replication",
+        "An error, because StatefulSets with volumeClaimTemplates cannot scale",
+      ],
+      answer: 2,
+      why: "Each ordinal gets its own claim from the template, and nothing configures replication between them. Streaming standbys need Postgres configuration, which is what an operator such as CloudNativePG provides.",
+    },
+    {
+      q: "The node running postgres-0 loses power. Ten minutes later postgres-0 is still Terminating and no new pod exists. What should you do first?",
+      options: [
+        "Delete the PVC so a fresh one can attach elsewhere",
+        "Scale the StatefulSet to 2 so another pod takes over",
+        "Wait: the StatefulSet controller will create the replacement after the grace period",
+        "Confirm the node is really off, then apply the node.kubernetes.io/out-of-service taint",
+      ],
+      answer: 3,
+      why: "The controller will not create a second postgres-0 while the first might still be running, so waiting does not help. The out-of-service taint force-deletes the pod and detaches the volume. Deleting the PVC would throw the data away; scaling up adds an empty database.",
+    },
+    {
+      q: "Why does the readiness probe in this lesson's StatefulSet run pg_isready with -h 127.0.0.1?",
+      options: [
+        "During first-time initialisation the image runs a temporary server on the Unix socket only, so a TCP check stays unready until the real server listens",
+        "pg_isready cannot use Unix sockets inside Kubernetes",
+        "It makes the probe check the headless Service",
+        "It is required because the container runs as root",
+      ],
+      answer: 0,
+      why: "A socket check can pass against the temporary init server, marking the pod ready before the database accepts network connections. Checking TCP on localhost matches what clients will use; the Service is never involved in a probe.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/), Kubernetes documentation. Binding, access modes, reclaim policies, expansion and protection finalizers.
+- [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/), Kubernetes documentation. Provisioners, volume binding mode and allowed topologies.
+- [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/), Kubernetes documentation. Identity, ordering, update strategies, retention policy and the forced rollback caveat.
+- [Node Shutdowns](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/), Kubernetes documentation. Graceful and non-graceful shutdown, the out-of-service taint and forced detach.
+- [CloudNativePG documentation](https://cloudnative-pg.io/docs/current), the operator's own description of failover, services, backup and recovery.

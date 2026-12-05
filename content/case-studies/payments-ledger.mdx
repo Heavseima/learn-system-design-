@@ -1,0 +1,312 @@
+export const reviewed = "2026-12";
+
+A marketplace takes card payments from buyers through a payment provider, keeps a balance for each of its sellers, takes a fee, and pays sellers out weekly. The system that records all of this is the ledger. Every other system in the company may be eventually consistent, approximately right and occasionally retried twice. This one may not create or destroy a single cent, and it must be able to explain, years later, why every balance is what it is.
+
+The hard part is not storing numbers. It is that the money actually moves somewhere else, at a provider you call over a network that times out, and that tells you what happened through webhooks that arrive late, twice or not at all. The ledger has to stay exact while its most important input is unreliable.
+
+## Requirements
+
+**Functional**
+
+- Accept a payment from a buyer: authorise the card, capture it (immediately or later), and refund it fully or partially.
+- Credit the seller, minus the platform fee, when a payment is captured. Debit them when a refund is issued.
+- Show each seller their pending and available balances and a statement of every movement.
+- Pay sellers out from their available balance, never below zero.
+- Reconcile every movement against the provider's reports every day.
+
+**Quality targets**
+
+| Target | Value | Why |
+| --- | --- | --- |
+| Money conservation | Every ledger transaction sums to zero, enforced by the database | A bug must fail loudly, not leak money |
+| Duplicate effects | Zero: each idempotency key moves money at most once | Retries happen on every path |
+| Payment API latency (our part) | p99 under 150 ms, excluding the provider call | The provider dominates; we must not add to it |
+| Availability of payment acceptance | 99.95% a month (about 22 minutes of downtime) | Checkout down costs revenue, but wrong money costs more |
+| Durability of committed entries | No loss of a committed entry (RPO zero) | An acknowledged payment that vanishes is unrecoverable |
+| Reconciliation | 100% of provider transactions matched or explained within one business day | The control that catches everything else |
+
+**Non-goals.** Storing card numbers (the provider tokenises them, keeping us out of most PCI scope), currency conversion, tax, fraud scoring, and routing across several providers. Payouts to bank accounts appear only as ledger movements; the bank transfer itself is another provider integration with the same shape as this one.
+
+## Estimates
+
+Assumptions: 2 million payments a day, a peak-to-average ratio of 10 for sales events, four ledger transactions per payment over its life (capture, fee, settlement, payout share) averaging three entries each, 400 bytes per entry including indexes, three provider webhooks per payment, and a seven-year retention requirement (a common figure for financial records; check yours with your finance and legal teams).
+
+```text
+payments:      2,000,000 / 86,400 s        = about 23 per s average
+peak:          23 x 10                     = about 230 per s
+
+entries:       2,000,000 x 4 x 3           = 24 million per day
+peak inserts:  230 x 12                    = about 2,800 per s
+
+storage:       24 M x 400 B                = 9.6 GB per day
+per year:      9.6 GB x 365                = about 3.5 TB
+retained:      3.5 TB x 7                  = about 25 TB
+
+webhooks:      2,000,000 x 3 / 86,400 s    = about 70 per s, 700 at peak
+
+hot account:   every capture touches the platform fee account
+               230 updates per s on one row at peak
+               if each transaction holds the row lock about 5 ms,
+               one row serialises at most 1 / 0.005 = 200 per s
+```
+
+| Quantity | Average | Peak |
+| --- | --- | --- |
+| Payments | 23 per s | 230 per s |
+| Ledger entry inserts | 280 per s | 2,800 per s |
+| Webhooks received | 70 per s | 700 per s |
+| Updates to the platform fee account | 23 per s | 230 per s |
+| Entry storage | 9.6 GB per day | 25 TB over seven years |
+
+Two numbers drive the design. The write rate, 2,800 inserts a second at peak, fits comfortably on one well-provisioned Postgres primary, so there is no reason to shard on day one and give up single-database transactions. The hot account does not fit: 230 updates a second on a row that serialises at about 200 is a queue that grows during exactly the sale you care about. The 5 ms lock hold is an assumption (a commit that waits for a synchronous standby in the same region), but the shape holds for any plausible value. That shapes the data model below.
+
+## Interface
+
+Every request that moves money requires an `Idempotency-Key` header. The server stores the key with a hash of the request and the response, as described in the [delivery and idempotency lesson](/learn/distributed/delivery-and-idempotency); a retry returns the stored response, and the same key with a different body returns `422`.
+
+| Endpoint | Key fields | Notes |
+| --- | --- | --- |
+| `POST /payments` | `amount_minor`, `currency`, `payment_method`, `seller_id`, `capture: auto or manual` | Idempotency key required. Returns `201` with a status, or `202` with `processing` when the outcome is unknown |
+| `POST /payments/{id}/capture` | `amount_minor` (up to the authorised amount) | Idempotency key required |
+| `POST /payments/{id}/refunds` | `amount_minor`, `reason` | Idempotency key required; total refunds cannot exceed the captured amount |
+| `GET /payments/{id}` | | Current state and its history |
+| `GET /accounts/{id}/entries` | `cursor`, `limit` | Cursor-paginated statement, newest first |
+| `POST /provider/webhooks` | Raw body, signature header | Verifies the signature, stores the event, returns `200` at once |
+
+Amounts are integers in the currency's minor unit with an ISO 4217 code: `{"amount_minor": 1999, "currency": "USD"}` is 19.99 dollars. Floating point cannot represent 0.10 exactly, and a ledger that sums millions of rounded floats drifts. Not every currency has two decimal places (the Japanese yen has none), so the number of minor units per major unit comes from a currency table, never from a hard-coded 100.
+
+## Data model
+
+The model is double-entry bookkeeping. An **account** is anything that can hold value: a seller's pending balance, a seller's available balance, the platform's fee revenue, the money the provider owes us. A **ledger transaction** is one business event. It has two or more **entries**, each moving a signed amount into or out of one account, and the entries of a transaction always sum to zero per currency. Money is never created; it only moves between accounts.
+
+We use one sign convention throughout, as Square describes doing in its Books service: a debit is positive and a credit is negative. A seller's account is a liability (money we owe them), so its balance is negative while we owe them; the API negates it for display.
+
+```sql
+CREATE TABLE accounts (
+  id             bigint  PRIMARY KEY,
+  owner_type     text    NOT NULL,  -- 'seller', 'platform', 'provider'
+  owner_id       bigint,
+  kind           text    NOT NULL,  -- 'pending', 'available', 'fees', 'clearing'
+  currency       char(3) NOT NULL,
+  balance_minor  bigint  NOT NULL DEFAULT 0,  -- maintained only where a floor is checked
+  floor_checked  boolean NOT NULL DEFAULT false
+);
+
+CREATE TABLE ledger_transactions (
+  id              bigint PRIMARY KEY,
+  idempotency_key text   NOT NULL UNIQUE,
+  kind            text   NOT NULL,  -- 'capture', 'refund', 'settlement', 'payout', 'correction'
+  payment_id      bigint,
+  reverses_id     bigint REFERENCES ledger_transactions (id),
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE entries (
+  id             bigserial PRIMARY KEY,
+  transaction_id bigint  NOT NULL REFERENCES ledger_transactions (id),
+  account_id     bigint  NOT NULL REFERENCES accounts (id),
+  amount_minor   bigint  NOT NULL CHECK (amount_minor <> 0),
+  currency       char(3) NOT NULL,
+  created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX entries_by_account ON entries (account_id, created_at, id);
+CREATE INDEX entries_by_transaction ON entries (transaction_id);
+```
+
+A `CHECK` constraint sees one row, so the zero-sum rule needs a deferred constraint trigger that runs at commit, after all of a transaction's entries are in:
+
+```sql
+CREATE FUNCTION assert_balanced() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM entries
+    WHERE transaction_id = NEW.transaction_id
+    GROUP BY currency
+    HAVING sum(amount_minor) <> 0
+  ) THEN
+    RAISE EXCEPTION 'ledger transaction % does not balance', NEW.transaction_id;
+  END IF;
+  RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER entries_balanced
+  AFTER INSERT ON entries
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION assert_balanced();
+
+REVOKE UPDATE, DELETE, TRUNCATE ON entries, ledger_transactions FROM payments_app;
+```
+
+The last line makes immutability a property of the database, not a convention. The application role can only insert. A wrong entry is corrected by a new transaction that reverses it (`reverses_id`) and, if needed, another that posts the right amounts. The history shows the mistake, the reversal and who made both, which is what an auditor wants and what you want during an incident.
+
+**Balances, derived or maintained.** A balance is by definition the sum of an account's entries. For a seller's available balance we also maintain `balance_minor` in the same transaction that inserts the entries, because a payout or refund must check it and a `SUM` over years of entries on every check is too slow. The platform fee account and the provider clearing account have no floor, so we never maintain their balance: their entries are append-only inserts that take no row lock, and their balance is derived from a nightly snapshot plus the entries since. That single decision removes the hot row from the estimate.
+
+**Store.** Postgres, one primary with a synchronous standby in another zone. The reasons are the ones in [choosing a datastore](/learn/data/choosing-a-datastore): multi-row ACID transactions, deferred constraints, row locks with well-defined semantics, and a write rate that fits one node. The payment state machine lives in a `payments` table in the same database, so a state change and its ledger entries commit together.
+
+## Architecture
+
+<ArchDiagram
+  title="Payments ledger with a provider in the loop"
+  nodes={[
+    { id: "client", label: "Checkout", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Payments API", kind: "service", col: 2, row: 2, note: "idempotency keys" },
+    { id: "provider", label: "Card provider", kind: "external", col: 4, row: 2 },
+    { id: "hooks", label: "Webhook receiver", kind: "service", col: 5, row: 2 },
+    { id: "recon", label: "Reconciler", kind: "worker", col: 1, row: 4 },
+    { id: "db", label: "Ledger Postgres", kind: "database", col: 2, row: 4, note: "sync standby" },
+    { id: "processor", label: "Event processor", kind: "worker", col: 5, row: 4 },
+    { id: "reports", label: "Provider reports", kind: "storage", col: 1, row: 5, note: "daily" },
+    { id: "resolver", label: "Unknown-outcome resolver", kind: "worker", col: 3, row: 5 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "pay", both: true },
+    { from: "api", to: "provider", label: "authorise, capture", both: true },
+    { from: "api", to: "db", label: "state + entries", both: true },
+    { from: "provider", to: "hooks", label: "webhooks", style: "async" },
+    { from: "hooks", to: "processor", label: "inbox", style: "async" },
+    { from: "processor", to: "db", label: "apply transition" },
+    { from: "resolver", to: "db", label: "find unknown", both: true },
+    { from: "resolver", to: "provider", label: "retry same key", both: true },
+    { from: "recon", to: "db", label: "match", both: true },
+    { from: "reports", to: "recon", label: "settled" },
+  ]}
+  steps={[
+    { title: "Pay and post", text: "The API stores the key and a payment in state authorising, calls the provider with the same key, then commits the new state and the balanced entries in one transaction.", path: ["client", "api", "db", "api", "provider", "api", "db"] },
+    { title: "Read a balance", text: "A seller's available balance is one indexed row; the statement is a cursor over entries by account. No provider call is involved.", path: ["client", "api", "db"] },
+    { title: "Provider timeout", text: "The capture call times out. The API marks the payment capture_unknown and answers processing. The resolver later retries with the same provider key, which returns the original outcome instead of charging again.", path: ["client", "api", "provider", "api", "db", "resolver", "provider"] },
+    { title: "Late webhook", text: "A webhook arrives, possibly twice or out of order. It is stored by event id, then the processor applies only a legal state transition.", path: ["provider", "hooks", "processor", "db"] },
+  ]}
+  caption="Three independent paths (the API, webhooks and the resolver) converge on one state machine in one database; reconciliation checks all of them against the provider's own report."
+/>
+
+The synchronous path is short on purpose. The API writes its intent before it calls the provider, so a crash at any point leaves a row that says what was being attempted. Webhooks never touch the ledger directly: the receiver verifies the signature, inserts the raw event keyed by the provider's event id, and returns `200`, which is what Stripe's webhook documentation asks of receivers. The event processor and the resolver are both just callers of the same state machine. The reconciler reads the provider's daily settlement report and compares it with the ledger, and it is the only component allowed to post correction transactions automatically, within limits.
+
+## Deep dives
+
+### The payment state machine with a provider in the loop
+
+A payment is a row with a state, and every change is a conditional update that names the state it expects. This is the "conditional write" technique from the idempotency lesson, and it is what makes three concurrent writers safe.
+
+| From | To | Triggered by | Ledger effect |
+| --- | --- | --- | --- |
+| `created` | `authorising` | API, before calling the provider | None |
+| `authorising` | `authorised` or `declined` | Provider response, webhook or resolver | None: an authorisation reserves the buyer's funds but moves nothing |
+| `authorising` | `auth_unknown` | Provider call timed out | None |
+| `authorised` | `capturing`, then `captured` | Capture call, webhook or resolver | Capture transaction: provider clearing up, seller pending and fees down |
+| `authorised` | `voided` or `expired` | Explicit void, or the authorisation window passes | None |
+| `captured` | `partially_refunded` or `refunded` | Refund call, webhook or resolver | Refund transaction reversing the seller and fee shares |
+
+```sql
+UPDATE payments
+SET status = 'captured', provider_charge_id = $2, updated_at = now()
+WHERE id = $1 AND status IN ('capturing', 'capture_unknown');
+-- zero rows: someone else already moved it; read the row and do nothing
+```
+
+Authorisation and capture are separate because the provider treats them separately: Stripe's documentation describes placing a hold that is typically valid for seven days for an online card payment, after which the funds are released and the payment is cancelled. A scheduled job therefore captures or voids every `authorised` payment well before its expiry, and an `authorised` payment older than five days is an alert.
+
+**The unknown outcome.** The capture call times out after the [timeout you derived from the provider's latency](/learn/reliability/timeouts-retries-breakers). You do not know whether the buyer was charged. There are three tempting wrong answers. Treating it as a failure and telling the buyer to try again risks a double charge. Treating it as a success posts entries for money that may never arrive. Retrying with a fresh request is the duplicate-charge bug itself.
+
+The right answer is to record `capture_unknown`, tell the client the payment is processing, and resolve it with the same key. Every provider call carries an idempotency key derived from our own (`cap:` plus the payment id), and Stripe's API documentation says a repeated request with the same key returns the original result, including the original error. The resolver picks up unknown payments with exponential backoff and repeats the call; whatever comes back is the truth. If a webhook resolves it first, the resolver's conditional update affects zero rows and it moves on. This is the pattern Airbnb describes in its write-up on avoiding double payments, which splits each request into pre-RPC, RPC and post-RPC phases around the call to the external system.
+
+<Callout kind="rule">
+A timeout is a third outcome, not a failure. Any money movement whose call can time out needs a state that means "we asked and do not know", a job that resolves it, and an alert on how old the oldest one is.
+</Callout>
+
+### Webhooks are an unreliable, duplicated, out-of-order input
+
+Stripe's documentation is explicit on all three properties: it retries undelivered events for up to three days in live mode, an endpoint may receive the same event more than once, and it does not guarantee that events arrive in the order they were generated. Design for each.
+
+- **Duplicated.** The receiver inserts the event with `ON CONFLICT (provider_event_id) DO NOTHING`. A second delivery is a no-op. The processor marks events done in the same transaction as their effect.
+- **Out of order.** A `charge.refunded` can arrive before `charge.captured`. The processor does not apply the event's payload as a diff. It treats the event as a hint that the object changed, fetches the current object from the provider's API, and drives the state machine forward to match, applying each intermediate transition and its ledger effect in order. States only move forward, so an old event can never move a payment backwards.
+- **Missing.** Some events never arrive, because the endpoint was down for longer than the retry window or a deploy dropped them. The resolver and reconciliation catch these; nothing depends on a webhook arriving.
+- **Forged.** Verify the signature against the raw body before parsing, and reject stale timestamps to prevent replay.
+
+The inbox table here is the consumer half of the pattern in [the outbox and sagas lesson](/learn/distributed/outbox-and-sagas): durable receipt first, processing second.
+
+### Isolation and locking for balance checks
+
+The dangerous operation is a debit against a floor: a refund or payout that must not take a seller's available balance past zero. Two refunds of 60 against a balance of 100 must not both succeed.
+
+Computing `SUM(amount_minor)` and then inserting under read committed is the write-skew anomaly from [the transactions and isolation lesson](/learn/data/transactions-and-isolation): both transactions read 100, both decide there is room, both insert. Instead, the posting transaction updates the maintained balance with the floor in the `WHERE` clause, in the same transaction as the entries:
+
+```sql
+BEGIN;  -- read committed
+INSERT INTO ledger_transactions (id, idempotency_key, kind, payment_id)
+VALUES (90017, 'refund:rf_3381', 'refund', 812);
+
+-- Seller balances are negative while we owe them. A refund debits the seller (+).
+UPDATE accounts SET balance_minor = balance_minor + 6000
+WHERE id = 5001 AND balance_minor + 6000 <= 0;   -- floor: we may not owe them less than zero
+-- zero rows: insufficient balance; ROLLBACK and return 409
+
+INSERT INTO entries (transaction_id, account_id, amount_minor, currency) VALUES
+  (90017, 5001,  6000, 'USD'),   -- seller available
+  (90017, 3,      180, 'USD'),   -- platform fee returned
+  (90017, 1,    -6180, 'USD');   -- provider clearing
+COMMIT;
+```
+
+In Postgres at read committed, an `UPDATE` that waits on a row lock re-evaluates its `WHERE` clause against the newly committed row once the lock is released, so the second refund sees the first's effect and updates zero rows. When a transaction touches several floor-checked accounts (a transfer between two sellers), it updates them in ascending id order so two opposite transfers cannot deadlock.
+
+| Option | What it costs | Verdict |
+| --- | --- | --- |
+| Conditional `UPDATE` on a maintained balance, read committed | A row lock held for one transaction | Chosen for floor-checked accounts |
+| `SUM` over entries, then insert, read committed | Nothing, and it is wrong | Rejected: write skew |
+| Serializable for every posting | Aborts and retries under contention, worst on hot accounts | Rejected as the default; fine for rare multi-account admin operations |
+| Optimistic version column | Retry loops when two writers race on one account | Rejected: contention is the normal case for a busy seller |
+| Derived balance only, no floor | No locks at all | Chosen for system accounts that have no floor |
+
+### Reconciliation, the control that catches everything else
+
+Idempotency keys, state machines and signature checks prevent the failures you thought of. Reconciliation finds the rest: a webhook lost for four days, a bug that posted a fee twice, a refund issued by a support agent in the provider's dashboard that never went through our API, a provider fee that changed.
+
+Every night the reconciler downloads the provider's settlement report for the previous day and matches each line to our ledger by the provider's charge, refund or payout id. Each line lands in one of five buckets: matched, amount mismatch, in the report but not in our ledger, in our ledger but not in the report (outside the expected settlement delay), and fee mismatch. Stripe's engineering write-up on its own Ledger system describes the same principle from the other side: intermediate clearing accounts should reach zero once a flow completes, and a leftover balance points at a missing, late or mismatched event. Our provider clearing account works that way. When settlement lands, the provider's payout to our bank clears it; residue that persists past the settlement delay is a break, with the offending payment ids attached.
+
+Breaks go to a queue owned by the finance operations team. Small, well-understood categories (a known fee rounding rule) are corrected automatically with a `correction` transaction that references the break. Everything else is fixed by a person, through the same posting API, with their identity on the transaction. Nothing is edited.
+
+## Failure modes
+
+**Provider timeout.** The buyer sees "processing" for seconds to minutes. Contained by the unknown states, the resolver and same-key retries. The order system waits for the final state before shipping.
+
+**Provider outage.** Authorisations fail or time out at a high rate. A circuit breaker opens and checkout shows "payment unavailable, try again shortly" instead of piling up unknown payments. We do not accept the order and charge later unless the business has decided to take that credit risk explicitly.
+
+**Primary database failure.** Payment acceptance returns `503` until the synchronous standby is promoted (budget a minute or two with automated promotion, and measure yours in a drill). Because the standby acknowledged every commit, no committed entry is lost. This is the consistency-over-availability choice made concrete: we never accept a payment into a node that might be behind, as discussed in [consistency models](/learn/data/consistency-models).
+
+**Duplicate or reordered webhooks.** Absorbed by the event-id unique key and forward-only transitions. The user sees nothing.
+
+**A posting bug.** A deploy books fees at the wrong rate. The zero-sum trigger does not catch it, because the wrong entries still balance. Reconciliation flags fee mismatches the next morning; correction transactions fix the balances, and the original entries stay as evidence.
+
+**Hot account contention.** If someone adds a floor check to the fee account, lock waits climb at every sale. The monitor on lock wait time per account catches it; the fix is the derived balance, or splitting the account into several sub-accounts chosen at random.
+
+**Authorisation expiry.** A capture job falls behind and holds expire; the payments become uncollectable. The alert on the oldest `authorised` payment fires days before the window closes.
+
+## Growing the system
+
+**At 10 times** (2,300 payments and 28,000 entry inserts a second at peak), one primary is near its comfortable limit. In order: partition `entries` by month and move closed months to cheaper storage, since 35 TB a year of hot index is mostly never read; serve statements from replicas with a visible "as of" time; split any account that has become hot into sub-accounts. Make the deferred balance check cheaper by validating in the posting service before insert and keeping the trigger as the backstop.
+
+**At 100 times**, a single database no longer holds the write rate. Shard by seller, so each seller's accounts and their floor checks live on one shard ([partitioning and sharding](/learn/data/partitioning-and-sharding)). The platform-side legs of each transaction post to a per-shard clearing account, so every transaction still balances inside one shard, and a periodic inter-shard transaction sweeps those clearing accounts into the platform's real accounts. The alternative is a distributed SQL database that keeps multi-row transactions across nodes; Square's write-up on Books describes running its ledger on Cloud Spanner. Either way, add a second provider at this scale, which multiplies the reconciliation work and is the reason to have made reconciliation a first-class service early.
+
+## What to monitor
+
+- **Age of the oldest payment in an unknown state.** The resolver's SLO: none older than 15 minutes.
+- **Reconciliation breaks**, by count and by total amount, per category. The SLO is zero unexplained breaks older than one business day.
+- **Clearing account residue** past the expected settlement delay.
+- **Global invariant**: a nightly query that the sum of all entries per currency is zero. It has never failed; the day it does is an incident.
+- **Webhook processing lag** from receipt to applied, and the count of events that failed processing.
+- **Lock wait time** per account on floor-checked accounts, and the deadlock count.
+- **Provider error rate and p99 latency**, which also feed the circuit breaker.
+- **Standby replication state**: alert if the synchronous standby drops out, because the RPO-zero promise has silently gone with it.
+
+Set the payment acceptance SLO against these with an error budget, as in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets), but treat any money-conservation breach as an incident regardless of budget.
+
+## Further reading
+
+- [Idempotent requests](https://docs.stripe.com/api/idempotent_requests), Stripe API documentation. The contract for idempotency keys on a payment API, including replayed errors and key expiry.
+- [Receive Stripe events in your webhook endpoint](https://docs.stripe.com/webhooks), Stripe documentation. Retries for up to three days, duplicate deliveries, no ordering guarantee, and signature verification.
+- [Place a hold on a payment method](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method), Stripe documentation. Separate authorisation and capture, and the validity window of a hold by card network.
+- [Implementing Stripe-like idempotency keys in Postgres](https://brandur.org/idempotency-keys) (Brandur Leach). Atomic phases and recovery points for requests that call a foreign system.
+- [Avoiding double payments in a distributed payments system](https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb) (Jon Chew, Airbnb Engineering, 2019). The Orpheus idempotency library and its pre-RPC, RPC and post-RPC phases.
+- [Books, an immutable double-entry accounting database service](https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service/) (Square, 2019). Append-only entries, a single sign convention and corrections as new entries.
+- [Ledger: Stripe's system for tracking and validating money movement](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement) (Stripe, 2024). Clearing accounts that should reach zero and data quality checks as the reconciliation control.
+- [Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html), PostgreSQL documentation. How an `UPDATE` at read committed re-checks its condition after waiting on a lock.

@@ -1,0 +1,612 @@
+export const reviewed = "2026-12";
+
+The order service works, until it restarts. Every order lives in a `ConcurrentSkipListMap`, so a deploy deletes the morning's sales, and two instances behind a load balancer each see half the orders. The task: keep the HTTP contract exactly as it is and put the orders in Postgres.
+
+By the end you will have the service from [REST controllers](/learn/spring-core/rest-controllers) running against a real Postgres in Docker, with `Order` and its line items mapped as entities, a Spring Data repository in place of the in-memory one, and every SQL statement Hibernate sends visible in the log. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4, PostgreSQL JDBC driver 42.7), Java 25 and PostgreSQL 18.
+
+## Three layers with three jobs
+
+Three names get used interchangeably, and keeping them apart tells you where to look when something goes wrong.
+
+- **Jakarta Persistence (JPA)** is a specification: the annotations (`@Entity`, `@Id`, `@OneToMany`), the `EntityManager` interface and the query language. Version 3.2 is what Boot 4.2 ships. It contains no implementation.
+- **Hibernate ORM** implements JPA. It reads your annotations at startup, builds the SQL, tracks loaded objects and decides when to talk to the database. When a query is slow or a statement surprises you, Hibernate wrote it.
+- **Spring Data JPA** sits on top. It turns a repository interface into a working class at startup, derives queries from method names, and ties the `EntityManager` to Spring's transactions.
+
+Spring Boot wires the three together: one starter brings them all, a `DataSource` backed by the HikariCP pool, and a transaction manager.
+
+## Dependencies, datasource and a local Postgres
+
+Add the starter and the driver to `pom.xml`, inside `<dependencies>`. Boot's parent POM manages both versions:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-jpa</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.postgresql</groupId>
+    <artifactId>postgresql</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
+
+The driver is `runtime` scope because your code only ever sees JDBC and JPA interfaces. Start a throwaway Postgres in Docker:
+
+```bash
+docker run -d --name orders-db -e POSTGRES_USER=orders -e POSTGRES_PASSWORD=orders -e POSTGRES_DB=orders -p 5432:5432 postgres:18
+```
+
+Then replace `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=orders
+spring.datasource.url=jdbc:postgresql://localhost:5432/orders
+spring.datasource.username=orders
+spring.datasource.password=orders
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.open-in-view=false
+spring.jpa.properties.hibernate.jdbc.batch_size=50
+logging.level.org.hibernate.SQL=debug
+logging.level.org.hibernate.orm.jdbc.bind=trace
+```
+
+The three `spring.datasource` lines are all Boot needs to build the pool; it infers the driver from the URL. `spring.jpa.properties.*` passes any setting straight to Hibernate, here turning on JDBC batching of up to 50 statements. The last two lines make Hibernate log every statement and every bound parameter. The remaining two settings get their own section below.
+
+## Mapping the order as entities
+
+The exemplar's `Order` is a record, and JPA cannot use one: an entity needs a no-argument constructor and mutable state that Hibernate fills in after it creates the object. So `Order` becomes a class. The trick that keeps every API record unchanged is to give the class the same accessor names a record would have: `id()`, `customerId()`, `lineItems()`. `CreateOrderRequest`, `OrderResponse` and `OrderPage` compile against it untouched.
+
+Replace `Order.java`, starting with the imports:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import jakarta.persistence.CascadeType;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.OneToMany;
+import jakarta.persistence.SequenceGenerator;
+import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+```
+
+The class and its mapped fields come next:
+
+```java
+@Entity
+@Table(name = "orders")
+public class Order {
+
+    public enum Status { NEW, PAID, SHIPPED, CANCELLED }
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.SEQUENCE)
+    @SequenceGenerator(sequenceName = "orders_seq", allocationSize = 50)
+    private Long id;
+
+    @Version
+    private Long version;
+
+    private String customerId;
+
+    @Enumerated(EnumType.STRING)
+    private Status status;
+
+    private Instant createdAt;
+
+    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<LineItem> lineItems = new ArrayList<>();
+```
+
+What each line decides:
+
+- **`@Table(name = "orders")`**, because `ORDER` is a reserved word in SQL and a table called `order` breaks every hand-written query. Columns need no annotations: Boot's naming strategy turns `customerId` into `customer_id`.
+- **Sequence ids.** With `GenerationType.IDENTITY`, Postgres assigns the id during the `INSERT`, so Hibernate must send each insert the moment you call `persist` to learn the id, and the Hibernate user guide states that this disables JDBC insert batching. A sequence hands out the id before the insert, so inserts can wait for the flush and go in batches. `allocationSize = 50` lets Hibernate reserve 50 ids per `nextval` call; the sequence must be created with `increment by 50` to match.
+- **`EnumType.STRING`** stores `NEW`, not the ordinal `0`. With the default ordinal, inserting a constant at the start of the enum silently renumbers every row already stored.
+- **`Instant`** maps to `timestamp(6) with time zone`, an absolute point in time. Postgres keeps microseconds, so the service truncates `Instant.now()` to micros before saving, or the create response would show nanoseconds that a later fetch does not return.
+- **`@Version`** adds optimistic locking: every update runs `where id=? and version=?` and increments the version. [Transactions in Spring](/learn/spring-data/transactions-in-spring) shows what a conflict looks like.
+
+The constructors and the record-style accessors, next in `Order.java`:
+
+```java
+    protected Order() {
+    }
+
+    public Order(String customerId, List<LineItem> lineItems, Instant createdAt) {
+        this.customerId = customerId;
+        this.status = Status.NEW;
+        this.createdAt = createdAt;
+        lineItems.forEach(this::addLineItem);
+    }
+
+    void addLineItem(LineItem item) {
+        item.order = this;
+        lineItems.add(item);
+    }
+
+    public void cancel() {
+        status = Status.CANCELLED;
+    }
+
+    public Long id() { return id; }
+
+    public String customerId() { return customerId; }
+
+    public List<LineItem> lineItems() { return Collections.unmodifiableList(lineItems); }
+
+    public Status status() { return status; }
+
+    public Instant createdAt() { return createdAt; }
+
+    public BigDecimal total() {
+        return lineItems.stream()
+                .map(LineItem::subtotal)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+```
+
+The protected constructor is for Hibernate only. `addLineItem` sets both ends of the link, because the line item's `order` field is what Hibernate writes to the `order_id` column. Line items stay a nested class so `CreateOrderRequest` can still call `new Order.LineItem(...)`; Jakarta Persistence allows a static nested entity class. The end of `Order.java`:
+
+```java
+    @Entity
+    @Table(name = "order_line_items")
+    public static class LineItem {
+
+        @Id
+        @GeneratedValue(strategy = GenerationType.SEQUENCE)
+        @SequenceGenerator(sequenceName = "order_line_items_seq", allocationSize = 50)
+        private Long id;
+
+        @ManyToOne(fetch = FetchType.LAZY, optional = false)
+        @JoinColumn(name = "order_id")
+        private Order order;
+
+        private String sku;
+        private int quantity;
+        private BigDecimal unitPrice;
+
+        protected LineItem() {
+        }
+
+        public LineItem(String sku, int quantity, BigDecimal unitPrice) {
+            this.sku = sku;
+            this.quantity = quantity;
+            this.unitPrice = unitPrice;
+        }
+
+        public String sku() { return sku; }
+
+        public int quantity() { return quantity; }
+
+        public BigDecimal unitPrice() { return unitPrice; }
+
+        public BigDecimal subtotal() {
+            return unitPrice.multiply(BigDecimal.valueOf(quantity));
+        }
+    }
+}
+```
+
+`mappedBy`, cascade, orphan removal and the `LAZY` on `@ManyToOne` are the subject of [relationships and fetching](/learn/spring-data/relationships-and-fetching). For now: saving an order saves its items, and loading an order does not load its items until something touches the list.
+
+## The persistence context does the work
+
+Hibernate never writes on `save` or reads on every `find`. Between your code and the database sits the persistence context: one per transaction, a map from entity id to the single Java object that represents that row, plus a snapshot of the row as loaded.
+
+<ArchDiagram
+  title="A save, a commit and a find through the persistence context"
+  nodes={[
+    { id: "controller", label: "OrderController", kind: "client", col: 1, row: 2 },
+    { id: "service", label: "OrderService", kind: "service", col: 2, row: 2, note: "@Transactional" },
+    { id: "tx", label: "Transaction manager", kind: "gateway", col: 2, row: 1 },
+    { id: "repo", label: "OrderRepository", kind: "service", col: 3, row: 2, note: "SimpleJpaRepository" },
+    { id: "pc", label: "Persistence context", kind: "cache", col: 4, row: 2, note: "first-level cache" },
+    { id: "db", label: "Postgres", kind: "database", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "controller", to: "service", label: "call", both: true },
+    { from: "service", to: "tx", label: "begin", both: true },
+    { from: "service", to: "repo", label: "save", both: true },
+    { from: "repo", to: "pc", label: "persist", both: true },
+    { from: "pc", to: "db", label: "SQL", both: true },
+    { from: "tx", to: "pc", label: "flush at commit" },
+  ]}
+  steps={[
+    { title: "Save a new order", text: "save() sees a null version, so it calls persist. Hibernate takes an id from the sequence (one nextval per 50 ids) and queues the inserts. No INSERT has been sent yet.", path: ["controller", "service", "repo", "pc", "db"] },
+    { title: "Commit", text: "When the service method returns, the transaction manager flushes: Hibernate compares every managed entity with its snapshot, sends the queued inserts and any updates in JDBC batches, then commits.", path: ["service", "tx", "pc", "db"] },
+    { title: "Find by id", text: "findById asks the persistence context first. A miss becomes one SELECT and the row becomes a managed entity; a second findById for the same id in the same transaction returns the same object with no SQL.", path: ["controller", "service", "repo", "pc", "db", "pc", "repo", "service"] },
+  ]}
+  caption="The repository is a thin layer. The persistence context decides when SQL is sent, and that is usually later than the line that caused it."
+/>
+
+Every entity object is in one of four states relative to a persistence context:
+
+| State | Meaning | How it gets there |
+| --- | --- | --- |
+| Transient (new) | A plain object; Hibernate does not know it | `new Order(...)` |
+| Managed | Tracked; changes are written at flush | `persist`, `save`, any `find` or query inside a transaction |
+| Detached | Was managed, the context has closed; changes are ignored | The transaction ends, or `detach` / `clear` |
+| Removed | Scheduled for `DELETE` at flush | `remove`, `deleteById` |
+
+Three consequences follow, and most JPA surprises are one of them.
+
+**Dirty checking.** A managed entity needs no `save` call after you change it. At flush Hibernate compares each field with the snapshot and writes an `UPDATE` for anything that differs. The `cancel` method below has no `save` at all.
+
+**Flush timing.** Hibernate's default flush mode, `AUTO`, flushes before commit and before any query whose result the pending changes could affect. SQL errors such as a constraint violation therefore surface at commit, after your method's last line, not at the `save` that caused them.
+
+**First-level cache.** Within one transaction, loading the same id twice returns the same object without a second `SELECT`. It is per transaction, not shared: the next request starts empty. A shared cache is a different tool; see [caching with Redis](/learn/spring-data/caching-with-redis).
+
+Replace `OrderService.java`. Transactions decide how long a persistence context lives, so the service now declares them:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Optional;
+
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+@Transactional(readOnly = true)
+public class OrderService {
+
+    private final OrderRepository orders;
+
+    public OrderService(OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    @Transactional
+    public OrderResponse place(String customerId, List<Order.LineItem> lineItems) {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        Order order = orders.save(new Order(customerId, lineItems, now));
+        return OrderResponse.from(order);
+    }
+
+    public Optional<OrderResponse> find(long id) {
+        return orders.findById(id).map(OrderResponse::from);
+    }
+```
+
+The rest of the class:
+
+```java
+    public OrderPage list(int page, int size) {
+        Page<Order> result = orders.findAll(PageRequest.of(page, size, Sort.by("id")));
+        List<OrderResponse> items = result.map(OrderResponse::from).getContent();
+        return new OrderPage(items, page, size, result.getTotalElements());
+    }
+
+    public List<OrderResponse> recent(String customerId) {
+        return orders.findTop10ByCustomerIdOrderByCreatedAtDesc(customerId).stream()
+                .map(OrderResponse::from)
+                .toList();
+    }
+
+    @Transactional
+    public Optional<OrderResponse> cancel(long id) {
+        return orders.findById(id).map(order -> {
+            order.cancel();
+            return OrderResponse.from(order);
+        });
+    }
+
+    @Transactional
+    public boolean delete(long id) {
+        if (!orders.existsById(id)) {
+            return false;
+        }
+        orders.deleteById(id);
+        return true;
+    }
+}
+```
+
+The service now returns response records instead of entities. Mapping happens inside the transaction, while the line items can still be loaded; the open-in-view section below explains why that matters.
+
+## Repositories and what Spring generates
+
+Delete `InMemoryOrderRepository.java` and replace `OrderRepository.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface OrderRepository extends JpaRepository<Order, Long> {
+
+    List<Order> findTop10ByCustomerIdOrderByCreatedAtDesc(String customerId);
+}
+```
+
+At startup Spring Data finds the interface and registers a proxy backed by `SimpleJpaRepository`, which implements `save`, `findById`, `findAll(Pageable)`, `existsById`, `deleteById` and the rest with the `EntityManager`. What those inherited methods do is worth knowing, because the log shows it:
+
+- `save` calls `persist` when the entity is new and `merge` otherwise. With a `Long` version field, new means the version is null.
+- `existsById` runs `select count(*) ... where id=?`.
+- `deleteById` loads the entity first, then removes it, so cascades and the version check apply. That costs a `SELECT` before the `DELETE`.
+
+For a method you declare, Spring Data parses the name: `findTop10By` limits to 10 rows, `CustomerId` becomes a `where customer_id=?` predicate, `OrderByCreatedAtDesc` sorts. The parsing happens at startup, so a typo such as `findTop10ByCustomerIDOrderByCreatedAtDesc` fails the boot with `No property 'customerID' found for type 'Order'; Did you mean 'customerId'`, not the first request. Names longer than this are a sign to write the query yourself; [queries and projections](/learn/spring-data/queries-and-projections) covers `@Query`.
+
+## Schema generation, open-in-view and the SQL log
+
+`spring.jpa.hibernate.ddl-auto` decides whether Hibernate touches the schema at startup:
+
+| Value | What Hibernate does | Use it for |
+| --- | --- | --- |
+| `none` | Nothing. Boot's default for a non-embedded database such as Postgres | Production, with a migration tool |
+| `validate` | Checks that tables and columns exist for every mapping; fails startup if not | Production, as a guard behind migrations |
+| `update` | Creates missing tables and columns; never drops or alters types | Local experiments only |
+| `create-drop` | Creates the schema at start, drops it at shutdown | Tests; Boot's default for embedded H2 |
+
+This lesson uses `update` so you can see a running service in minutes. It is not a migration tool: it never renames a column, never changes a type, never backfills data, and nobody reviews what it ran. Production schemas change through versioned scripts, which is [database migrations](/learn/spring-data/database-migrations).
+
+`spring.jpa.open-in-view` is `true` by default, and Boot logs a warning saying so at startup. Open-in-view keeps the persistence context open for the whole HTTP request, including JSON serialisation in the controller. Lazy loading then works anywhere, which is the trap: queries fire from the controller or the serialiser, outside any transaction, and once the request has touched the database it keeps that pooled connection until the response is written (Spring configures Hibernate to acquire a connection lazily and hold it until the persistence context closes). With it off, the persistence context closes when the service method returns. Touch an unloaded collection after that and you get a `LazyInitializationException` at once, in development, which is the point. That is why `OrderService` maps to `OrderResponse` before returning.
+
+<Callout kind="production">
+Set `spring.jpa.open-in-view=false` in every new service on day one. Turning it off later means finding every controller and serialiser that relied on lazy loading, usually one `LazyInitializationException` at a time.
+</Callout>
+
+`logging.level.org.hibernate.SQL=debug` logs each statement through your logging system; `org.hibernate.orm.jdbc.bind=trace` adds the values. Prefer these to `spring.jpa.show-sql=true`, which prints to standard output and bypasses log levels. Bind logging prints customer data, so keep it out of production configuration.
+
+## Hands-on
+
+Start from the finished project of [REST controllers](/learn/spring-core/rest-controllers). You need Docker running.
+
+1. Add the two dependencies to `pom.xml`, start Postgres with the `docker run` command, and replace `application.properties`, all from the sections above.
+
+2. Replace `Order.java` (its four blocks in order), `OrderRepository.java` and `OrderService.java` (two blocks), and delete `InMemoryOrderRepository.java`. Leave `CreateOrderRequest.java`, `OrderResponse.java` and `OrderPage.java` exactly as they are.
+
+3. The service now returns records, so the controller gets simpler. Replace `OrderController.java`; the imports and the first two methods:
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+import java.util.List;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriComponentsBuilder;
+
+@RestController
+@RequestMapping("/orders")
+public class OrderController {
+
+    private final OrderService orders;
+
+    public OrderController(OrderService orders) {
+        this.orders = orders;
+    }
+
+    @GetMapping("/{id}")
+    public ResponseEntity<OrderResponse> get(@PathVariable long id) {
+        return ResponseEntity.of(orders.find(id));
+    }
+
+    @PostMapping
+    public ResponseEntity<OrderResponse> create(@RequestBody CreateOrderRequest request,
+                                                UriComponentsBuilder uris) {
+        OrderResponse order = orders.place(request.customerId(), request.toLineItems());
+        URI location = uris.path("/orders/{id}").buildAndExpand(order.id()).toUri();
+        return ResponseEntity.created(location).body(order);
+    }
+```
+
+The rest of the class, including a cancel endpoint and the customer's recent orders, which the mapping selects when a `customerId` parameter is present:
+
+```java
+    @GetMapping
+    public OrderPage list(@RequestParam(defaultValue = "0") int page,
+                          @RequestParam(defaultValue = "20") int size) {
+        return orders.list(Math.max(page, 0), Math.clamp(size, 1, 100));
+    }
+
+    @GetMapping(params = "customerId")
+    public List<OrderResponse> recent(@RequestParam String customerId) {
+        return orders.recent(customerId);
+    }
+
+    @PostMapping("/{id}/cancel")
+    public ResponseEntity<OrderResponse> cancel(@PathVariable long id) {
+        return ResponseEntity.of(orders.cancel(id));
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> delete(@PathVariable long id) {
+        return orders.delete(id)
+                ? ResponseEntity.noContent().build()
+                : ResponseEntity.notFound().build();
+    }
+}
+```
+
+4. Start the service with `./mvnw spring-boot:run`. Before `Started OrdersApplication` you should see the DDL that `update` ran (log prefixes trimmed here and below):
+
+```text
+create table order_line_items (id bigint not null, quantity integer not null, sku varchar(255), unit_price numeric(38,2), order_id bigint not null, primary key (id))
+create table orders (id bigint not null, created_at timestamp(6) with time zone, customer_id varchar(255), status varchar(255) check ((status in ('NEW','PAID','SHIPPED','CANCELLED'))), version bigint not null, primary key (id))
+create sequence order_line_items_seq start with 1 increment by 50
+create sequence orders_seq start with 1 increment by 50
+alter table if exists order_line_items add constraint FKdjnh2emxm9tt6mrpfabdvbs0c foreign key (order_id) references orders
+```
+
+Notice what is missing: no index on `order_line_items.order_id`, and every string is `varchar(255)`. Generated DDL is a starting point, not a schema.
+
+5. In a second terminal, create an order with two items:
+
+```bash
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50},{"sku":"PEN-9","quantity":1,"unitPrice":3.20}]}'
+```
+
+The response is the same JSON as before, and the log shows the work (the line item bind lines are cut):
+
+```text
+select nextval('orders_seq')
+select nextval('order_line_items_seq')
+select nextval('order_line_items_seq')
+insert into orders (created_at,customer_id,status,version,id) values (?,?,?,?,?)
+binding parameter (1:TIMESTAMP_UTC) <- [2026-12-05T18:07:01.631460Z]
+binding parameter (2:VARCHAR) <- [c-42]
+binding parameter (3:VARCHAR) <- [NEW]
+binding parameter (4:BIGINT) <- [0]
+binding parameter (5:BIGINT) <- [1]
+insert into order_line_items (order_id,quantity,sku,unit_price,id) values (?,?,?,?,?)
+insert into order_line_items (order_id,quantity,sku,unit_price,id) values (?,?,?,?,?)
+```
+
+Ids come first, inserts last, at commit. The line item sequence is called twice because the very first value, 1, covers only id 1; the second returns 51 and covers ids 2 to 51. Create another order and neither sequence is called again until 50 ids are used.
+
+6. Fetch it, then cancel it:
+
+```bash
+curl -s localhost:8080/orders/1
+curl -s -X POST localhost:8080/orders/1/cancel
+```
+
+```text
+select o1_0.id,o1_0.created_at,o1_0.customer_id,o1_0.status,o1_0.version from orders o1_0 where o1_0.id=?
+select li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price from order_line_items li1_0 where li1_0.order_id=?
+select o1_0.id,o1_0.created_at,o1_0.customer_id,o1_0.status,o1_0.version from orders o1_0 where o1_0.id=?
+select li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price from order_line_items li1_0 where li1_0.order_id=?
+update orders set created_at=?,customer_id=?,status=?,version=? where id=? and version=?
+```
+
+The fetch is two statements: the order, then its items when `OrderResponse.from` touched the lazy list. The cancel has an `UPDATE` that no line of your code asked for: dirty checking found the changed status at commit, and `@Version` added the `and version=?`.
+
+7. Look at the row directly:
+
+```bash
+docker exec orders-db psql -U orders -c 'select id, customer_id, status, version from orders'
+```
+
+```text
+ id | customer_id |  status   | version 
+----+-------------+-----------+---------
+  1 | c-42        | CANCELLED |       1
+(1 row)
+```
+
+Stop and restart the service and fetch order 1 again: it is still there. When you are done with the track, `docker rm -f -v orders-db` removes the container and its data.
+
+## Common mistakes
+
+**Naming the entity's table `order`.** Symptom: hand-written SQL and some tools fail with `ERROR: syntax error at or near "order"`. Fix: `@Table(name = "orders")`, or any name that is not a reserved word.
+
+**`GenerationType.IDENTITY` with `batch_size` set.** Symptom: inserts still go one round trip at a time and batching appears to do nothing. Fix: sequence ids, as above, or accept unbatched inserts for that entity.
+
+**Ordinal enums.** Symptom: after someone adds `PENDING` before `NEW`, every existing order reads back with the wrong status, and nothing fails. Fix: `@Enumerated(EnumType.STRING)` from the first commit.
+
+**Calling `save` on a managed entity and expecting the write to happen there.** Symptom: a unique constraint violation arrives as an exception from the transaction commit, after the method body, with a stack trace that never mentions your line. Fix: expect it at commit, or call `saveAndFlush` where you need the error at that line.
+
+**`LazyInitializationException` after turning open-in-view off.** Symptom: `Cannot lazily initialize collection of role 'com.example.orders.Order.lineItems' with key '1' (no session)`. Fix: map to the response inside the transactional service method, or fetch what you need in the query. Do not turn open-in-view back on.
+
+**Leaving `ddl-auto=update` in a deployed profile.** Symptom: the schema in staging differs from production in ways nobody can explain, because each environment ran whatever the entities of the day asked for. Fix: migrations plus `validate`.
+
+## Checklist
+
+- [ ] Entities use sequence ids with `allocationSize` matching the sequence's `increment by`.
+- [ ] Every enum column uses `EnumType.STRING`.
+- [ ] Entities that are updated concurrently have a `@Version` field.
+- [ ] No entity or table is named with a SQL reserved word.
+- [ ] `spring.jpa.open-in-view=false` is set explicitly.
+- [ ] Controllers receive response records, never entities.
+- [ ] `ddl-auto` is `validate` or `none` outside a developer's machine, and the schema comes from migrations.
+- [ ] SQL logging is on in development, and bind-parameter logging is off in production.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service method loads an Order with findById, sets a new status, and returns without calling save. The method is @Transactional. What happens?",
+      options: [
+        "Nothing is written, because save was never called",
+        "Hibernate writes an UPDATE at commit, because the entity is managed and dirty checking finds the change",
+        "Hibernate writes the UPDATE immediately when the setter runs",
+        "Spring Data throws, because entities must be saved explicitly",
+      ],
+      answer: 1,
+      why: "A managed entity is compared with its snapshot at flush, and the commit flushes. Setters do not issue SQL; the change waits for the flush. save is only needed for new entities.",
+    },
+    {
+      q: "You switch Order to GenerationType.IDENTITY and keep hibernate.jdbc.batch_size=50. A bulk import inserts 10,000 orders. What do you expect?",
+      options: [
+        "200 batched round trips",
+        "10,000 separate INSERT round trips, because each insert must run immediately to return its id",
+        "The import fails because IDENTITY is not supported on Postgres",
+        "One round trip, because Hibernate merges the inserts",
+      ],
+      answer: 1,
+      why: "With IDENTITY the database assigns the id during the INSERT, so Hibernate executes each insert at persist time and cannot batch them. A sequence gives the id up front, which is what makes batching possible.",
+    },
+    {
+      q: "Inside one transaction, code calls orders.findById(7) twice and both calls return an Order. How many SELECT statements against orders does the log show?",
+      options: [
+        "Two, one per call",
+        "None, Spring Data caches repository results across requests",
+        "One, the second call is answered by the persistence context",
+        "One per line item",
+      ],
+      answer: 2,
+      why: "The persistence context holds one object per id for the life of the transaction, so the second lookup is a map hit. It is not a cross-request cache: the next transaction starts empty.",
+    },
+    {
+      q: "With spring.jpa.open-in-view=false, a controller calls a @Transactional service method that returns an Order entity, then maps it with OrderResponse.from. What happens on a GET?",
+      options: [
+        "A 500 with LazyInitializationException, because lineItems is touched after the transaction and its persistence context closed",
+        "The response is correct, Hibernate opens a new session automatically",
+        "The items list comes back empty",
+        "A 404, because the entity is detached",
+      ],
+      answer: 0,
+      why: "The lazy collection was never loaded, and the persistence context closed when the service method returned. Hibernate refuses to load it with no session. Mapping inside the service avoids it.",
+    },
+    {
+      q: "Production runs with ddl-auto=update. A developer renames the field customerId to customerRef and deploys. What happens to the data?",
+      options: [
+        "Hibernate renames the column and the data follows",
+        "Startup fails because the column is missing",
+        "Hibernate adds an empty customer_ref column, the old column keeps the data, and new orders write only to the new one",
+        "Hibernate drops customer_id and recreates it",
+      ],
+      answer: 2,
+      why: "update only adds what is missing; it never renames or drops. The service now reads null for every existing order's customer. A migration would have renamed the column, and validate would have caught the mismatch.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [SQL databases](https://docs.spring.io/spring-boot/reference/data/sql.html), Spring Boot reference. Datasource configuration, the connection pool, JPA auto-configuration, open-in-view and `ddl-auto` defaults.
+- [JPA query methods](https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html), Spring Data JPA reference. The full grammar of derived method names and how `@Query` overrides it.
+- [Persisting entities](https://docs.spring.io/spring-data/jpa/reference/jpa/entity-persistence.html), Spring Data JPA reference. How `save` decides between persist and merge, including the version-field rule.
+- [A Short Guide to Hibernate 7](https://docs.hibernate.org/orm/7.4/introduction/html_single/), Hibernate ORM documentation. The persistence context, flush modes, id generators and fetching from the people who write Hibernate.
+- [Hibernate ORM User Guide](https://docs.hibernate.org/orm/7.4/userguide/html_single/), Hibernate ORM documentation. The reference for every mapping annotation, including why IDENTITY disables insert batching.

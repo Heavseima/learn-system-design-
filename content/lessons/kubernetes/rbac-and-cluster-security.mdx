@@ -1,0 +1,471 @@
+export const reviewed = "2026-12";
+
+The order service is moving into a shared cluster, in its own namespace `shop`. Security review hands you three findings before launch: the CI pipeline deploys with a `cluster-admin` kubeconfig, every pod in the namespace has a mounted API token it never uses, and the container runs as root with a writable filesystem. You have a week to fix all three without breaking the deploy.
+
+By the end you will have a pipeline identity that can ship the order service and nothing else, an application identity that can read one ConfigMap, a namespace that refuses pods which could escape their container, and the commands to prove each claim. Written against Kubernetes 1.37 (the current minor release in December 2026, at patch 1.37.3), `kubectl` 1.37 and `kind` 0.33. Nothing in this lesson needs a cloud account.
+
+## How the API server decides whether to accept a request
+
+Every `kubectl` command, every controller and every pipeline step is an HTTPS request to the API server, and each one passes three gates in order. Knowing which gate said no tells you which object to change.
+
+<ArchDiagram
+  title="One request through the API server's three gates"
+  nodes={[
+    { id: "client", label: "kubectl or CI job", kind: "client", col: 1, row: 2 },
+    { id: "idp", label: "OIDC or cloud IAM", kind: "external", col: 2, row: 1 },
+    { id: "authn", label: "Authentication", kind: "gateway", col: 2, row: 2, note: "who? else 401" },
+    { id: "authz", label: "Authorization (RBAC)", kind: "service", col: 3, row: 2, note: "may they? else 403" },
+    { id: "admit", label: "Admission", kind: "service", col: 4, row: 2, note: "PSA, policies" },
+    { id: "hooks", label: "Admission webhooks", kind: "external", col: 4, row: 3, note: "Kyverno, Gatekeeper" },
+    { id: "etcd", label: "etcd", kind: "database", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "client", to: "authn", label: "HTTPS", both: true },
+    { from: "authn", to: "idp", label: "verify token", both: true },
+    { from: "authn", to: "authz", label: "user", both: true },
+    { from: "authz", to: "admit", label: "allowed", both: true },
+    { from: "admit", to: "hooks", label: "review", both: true },
+    { from: "admit", to: "etcd", label: "persist", both: true },
+  ]}
+  steps={[
+    { title: "Allowed deploy", text: "The CI token authenticates as system:serviceaccount:shop:ci-deployer. RBAC finds a rule allowing patch on deployments in shop, admission accepts the object, and it is written to etcd.", path: ["client", "authn", "authz", "admit", "etcd"] },
+    { title: "Forbidden by RBAC", text: "The same identity asks to read Secrets. No rule in any of its bindings grants get on secrets, so the API server answers 403 Forbidden. Admission never sees the request.", path: ["client", "authn", "authz", "authn", "client"] },
+    { title: "Rejected by admission", text: "A user allowed to create pods submits one that runs as root. RBAC says yes, then Pod Security Admission checks the namespace label, finds a restricted violation and rejects the pod with 403.", path: ["client", "authn", "authz", "admit", "authz", "authn", "client"] },
+  ]}
+  caption="RBAC decides who may touch which kind of object. Admission decides whether this particular object is acceptable."
+/>
+
+**Authentication** establishes who is calling. Kubernetes has no user objects: a human arrives with a client certificate or an OIDC token from your identity provider, a workload with a ServiceAccount token, and the authenticator turns either into a username plus groups. Failure is `401 Unauthorized`.
+
+**Authorization** asks whether that username or any of its groups may perform this verb on this resource in this namespace. With RBAC the answer comes from bindings you write. RBAC is purely additive, so there are no deny rules: if nothing grants the request, it is refused with `403 Forbidden`. One exception overrides everything: members of the group `system:masters` bypass RBAC entirely, and you cannot revoke that by deleting a binding.
+
+**Admission** sees the object itself. Mutating admission can change it (inject defaults, add a sidecar); validating admission can only accept or reject. Pod Security Admission, ValidatingAdmissionPolicy, ResourceQuota and any webhooks run here. Admission only applies to writes: a `get` or `list` that RBAC allows is never checked by it.
+
+## RBAC in four objects
+
+RBAC has two kinds of rule set and two kinds of binding:
+
+| Object | Scope | What it does | Typical use |
+| --- | --- | --- | --- |
+| Role | One namespace | Lists verbs on resources inside that namespace | What a service or a pipeline may do in its namespace |
+| ClusterRole | Cluster | Same, for any namespace, or for cluster-scoped resources such as nodes | Reusable role definitions, cluster operators |
+| RoleBinding | One namespace | Grants a Role or a ClusterRole to subjects, in that namespace only | Almost every grant you write |
+| ClusterRoleBinding | Cluster | Grants a ClusterRole to subjects in every namespace | Cluster administrators and cluster-wide controllers |
+
+A rule names `apiGroups` (`""` is the core group: pods, services, configmaps, secrets), `resources` (the plural name that appears in the URL, with subresources written as `pods/log` or `pods/exec`) and `verbs` (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection`, plus special verbs such as `escalate`, `bind` and `impersonate`). Subjects are `User`, `Group` or `ServiceAccount`. A ServiceAccount authenticates as the username `system:serviceaccount:<namespace>:<name>`, which is the string you pass to `--as` when testing.
+
+The pipeline needs to apply the order service's manifests and watch the rollout. In `ci-deployer-role.yaml`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ci-deployer
+  namespace: shop
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: [""]
+  resources: ["services", "configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: ["autoscaling"]
+  resources: ["horizontalpodautoscalers"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: ["apps"]
+  resources: ["replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "events"]
+  verbs: ["get", "list", "watch"]
+```
+
+What is missing is the point. No `delete` (add it deliberately if you use `kubectl apply --prune`). No `secrets`: secret values arrive through your secrets store, as [ConfigMaps, Secrets and configuration](/learn/kubernetes/configuration-and-secrets) describes. No `pods/exec`, no `roles` or `rolebindings`, nothing outside `shop`. Read access to pods, ReplicaSets, logs and events lets the pipeline log explain a failed rollout.
+
+The binding and the identities, in `ci-deployer-binding.yaml`:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ci-deployer
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ci-deployer
+  namespace: shop
+subjects:
+- kind: ServiceAccount
+  name: ci-deployer
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ci-deployer
+```
+
+`roleRef` is immutable: changing which role a binding points to means deleting and recreating the binding. On a managed cluster the pipeline usually authenticates with its cloud identity mapped to a Kubernetes user or group rather than a ServiceAccount token; the Role stays the same and only the subject changes.
+
+Now suppose the order service reads its feature flags from the ConfigMap `orders-config` through the API, so it can reload them without a restart. It needs one verb on one object. In `orders-rbac.yaml`:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: orders-config-reader
+  namespace: shop
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["orders-config"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: orders-config-reader
+  namespace: shop
+subjects:
+- kind: ServiceAccount
+  name: orders
+  namespace: shop
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: orders-config-reader
+```
+
+`resourceNames` narrows the rule to one object. It cannot restrict `create` or `deletecollection`, and if you add `list` or `watch` the client must send a `metadata.name` field selector to be authorised, which some libraries do not. If the application only needs the values, mount the ConfigMap as a volume instead: the kubelet reads it, and the pod needs no API permission at all.
+
+Check any grant before you trust it. `kubectl auth can-i` asks the API server's real authorizer, using impersonation (which your own identity must be allowed to do):
+
+```bash
+kubectl auth can-i patch deployments -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i get secrets -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i --list -n shop --as=system:serviceaccount:shop:orders
+```
+
+The first prints `yes`, the second `no`, and the third a table of every resource and verb the identity holds in `shop`.
+
+## Permissions that are admin in disguise
+
+Some grants look narrow and are not. The RBAC good-practices page in the Kubernetes documentation lists these as privilege-escalation risks:
+
+| Permission | Why it is more than it looks |
+| --- | --- |
+| `*` in resources or verbs | Covers every resource that exists, and every custom resource installed later |
+| `get`, `list` or `watch` on `secrets` | A list response contains every Secret's data, including tokens for other identities |
+| `create` on pods or any workload in a namespace | The pod can mount any Secret and run as any ServiceAccount in that namespace, so it inherits all of their permissions |
+| `pods/exec`, `pods/attach` | A shell inside a running container, with its token and its network access |
+| `escalate` on roles | Lets the holder write roles with permissions they do not have |
+| `bind` on roles | Lets the holder grant roles they do not hold themselves |
+| `impersonate` on users, groups or ServiceAccounts | Become anyone the rule allows, including an administrator |
+| `create` on `serviceaccounts/token` | Mint tokens for existing ServiceAccounts |
+| `patch` on the namespace | Change the Pod Security labels and switch enforcement off |
+
+The workload-creation row is why the CI deployer above is still sensitive. It can create a Deployment whose pods use the `orders` ServiceAccount, so anything `orders` can read, the pipeline can read. Keep powerful ServiceAccounts out of namespaces that pipelines and developers can deploy into, and use namespaces as the trust boundary: the docs describe boundaries inside one namespace as weak.
+
+<Callout kind="failure">
+`kubectl auth can-i` answers for direct permissions only. It says `no` to `get secrets` for the CI deployer, while the same identity can deploy a pod that mounts those Secrets. Review roles against the table above, not only against `can-i`.
+</Callout>
+
+## Service accounts and short-lived tokens
+
+Every namespace gets a ServiceAccount named `default`, and every pod that does not name one runs as it. Since Kubernetes 1.22 the kubelet obtains the pod's token through the TokenRequest API and mounts it as a projected volume at `/var/run/secrets/kubernetes.io/serviceaccount/token`. That token is bound to the pod (deleting the pod invalidates it), has an expiry, and is rotated by the kubelet once it is older than 80% of its lifetime or 24 hours. Since 1.24 Kubernetes no longer creates the old, never-expiring token Secrets automatically; if your cluster is older than that, look for them and delete the ones nothing uses.
+
+Most applications never call the Kubernetes API, so the token is just something an attacker could steal. Turn automounting off for the namespace's default identity:
+
+```bash
+kubectl patch serviceaccount default -n shop -p '{"automountServiceAccountToken": false}'
+```
+
+A pod spec can still set `automountServiceAccountToken: true` (the pod field wins over the ServiceAccount's), so workloads that need the API opt in deliberately, with their own ServiceAccount.
+
+For calls to cloud APIs (object storage, a queue, a secrets manager), do not put cloud keys in a Secret. Each managed offering federates the ServiceAccount identity with its cloud IAM: EKS Pod Identity or IAM roles for service accounts on AWS, Workload Identity Federation for GKE on Google Cloud, Microsoft Entra Workload ID on AKS. The pod gets a short-lived cloud credential scoped to one role, and nothing long-lived sits in etcd.
+
+## Pod Security Standards and the restricted profile
+
+RBAC decides who may create a pod; it says nothing about what the pod asks for. A pod that sets `privileged: true` or mounts the node's filesystem with `hostPath` can take over the node, and with it every other pod there. The Pod Security Standards define three profiles:
+
+| Profile | What it allows | Use for |
+| --- | --- | --- |
+| `privileged` | Everything | System components you trust: CNI, storage and logging agents |
+| `baseline` | Blocks known escalations: privileged containers, host namespaces, `hostPath`, added capabilities beyond a safe list | Third-party workloads you cannot change yet |
+| `restricted` | Baseline, plus non-root, no privilege escalation, `ALL` capabilities dropped, a seccomp profile, a short list of volume types | Your own services, including the order service |
+
+Pod Security Admission, built in and stable since 1.25 (it replaced PodSecurityPolicy, removed in the same release), enforces them per namespace through labels. Each of the three modes takes a profile: `enforce` rejects violating pods, `warn` returns a warning to the client, and `audit` annotates the audit log event. Pin the version so a cluster upgrade cannot tighten the policy underneath you. In `shop-namespace.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.37
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: v1.37
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: v1.37
+```
+
+`enforce` applies to pods, not to Deployments. A Deployment with a non-compliant template is accepted (with a warning, if `warn` is set), and its ReplicaSet then fails to create every pod. The order service's Deployment, written to pass `restricted`, in `orders-deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+    spec:
+      serviceAccountName: orders
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: orders
+        image: orders:1.0.0
+        ports:
+        - containerPort: 8080
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+```
+
+Line by line: `runAsNonRoot` makes the kubelet refuse to start a container whose user is root, and `runAsUser: 1000` gives it a numeric user to check (an image whose `USER` is a name cannot be verified and is refused). `allowPrivilegeEscalation: false` sets the kernel's `no_new_privs`, so a setuid binary cannot raise privileges. Dropping `ALL` capabilities removes root-like powers such as changing file ownership; a Java service on port 8080 needs none. `RuntimeDefault` applies the container runtime's seccomp filter, which blocks rarely used system calls.
+
+`readOnlyRootFilesystem` is not required by `restricted`, but it stops an attacker writing binaries into the image's filesystem. Spring Boot's embedded Tomcat needs a writable `java.io.tmpdir`, hence the `emptyDir` at `/tmp`. Without it the service fails at startup with:
+
+```text
+Caused by: org.springframework.boot.web.server.WebServerException: Unable to create tempDir. java.io.tmpdir is set to /tmp
+Caused by: java.nio.file.FileSystemException: /tmp/tomcat.8080.15428607820853300115: Read-only file system
+```
+
+Resources and probes are left out here to keep the security fields visible; [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) adds them.
+
+## Policy beyond the built-in profiles
+
+Pod Security Admission covers pod-level escalation and nothing else. Rules such as "images come from our registry" or "every Deployment has an `owner` label" need a policy layer. ValidatingAdmissionPolicy, stable since 1.30, evaluates CEL expressions inside the API server with no webhook to run; a binding selects namespaces and sets the action (`Deny`, `Warn` or `Audit`). MutatingAdmissionPolicy, stable since 1.36, does the same for defaults. Kyverno and OPA Gatekeeper run as admission webhooks and add reporting and policy libraries. A webhook with `failurePolicy: Fail` is a dependency of every write: if it is down, deploys stop cluster-wide.
+
+## The rest of the perimeter
+
+**Network policy.** By default any pod can reach any other pod. A default-deny NetworkPolicy per namespace plus explicit allows is the network half of least privilege: see [Networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress).
+
+**Secrets encryption at rest.** Base64 is an encoding, not encryption. A self-managed API server needs an `EncryptionConfiguration`; its default `identity` provider gives no confidentiality, and the documentation rates the `kms` v2 provider as the strongest. Managed offerings encrypt etcd storage and offer envelope encryption with a key you control; check what yours enables by default.
+
+**Audit logging.** The audit log records who did what, at levels from `Metadata` to `RequestResponse`. Self-managed, it is off until you pass `--audit-policy-file`; managed, it is a setting that ships control-plane logs to the provider's logging service. Log Secrets at `Metadata` only.
+
+**Image policy.** Which images may run, and whether they are signed, is decided in the pipeline: see [Securing the pipeline and supply chain](/learn/cicd/pipeline-security).
+
+| Control | What it stops |
+| --- | --- |
+| RBAC with namespaced RoleBindings | A stolen pipeline or app credential reaching other namespaces or Secrets |
+| No token automount, workload identity | A compromised pod calling the Kubernetes or cloud API with long-lived keys |
+| Pod Security Admission `restricted` | A container breaking out to its node through privileges, host namespaces or `hostPath` |
+| ValidatingAdmissionPolicy or a policy engine | Objects that break your own rules: unapproved registries, missing owners, public load balancers |
+| NetworkPolicy default deny | Lateral movement from one compromised pod to every service in the cluster |
+| Encryption at rest with KMS | Secrets read from an etcd backup or disk snapshot |
+| Audit logging | An incident you cannot reconstruct afterwards |
+
+## Hands-on
+
+You need Docker, `kind` 0.33 (its default node image is Kubernetes 1.37.0), `kubectl` 1.37 and the `orders:1.0.0` image built in [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers). The steps take about 20 minutes. Save the YAML files from the sections above into one directory first.
+
+1. Create a cluster and load the image into its node, since kind cannot pull from your local Docker:
+
+```bash
+kind create cluster --name security-lab
+kind load docker-image orders:1.0.0 --name security-lab
+```
+
+2. Create the namespace without any labels yet, then the identities and roles:
+
+```bash
+kubectl create namespace shop
+kubectl apply -f ci-deployer-role.yaml -f ci-deployer-binding.yaml -f orders-rbac.yaml
+kubectl patch serviceaccount default -n shop -p '{"automountServiceAccountToken": false}'
+```
+
+3. Test each grant from the outside:
+
+```bash
+kubectl auth can-i patch deployments -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i delete services -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i create pods/exec -n shop --as=system:serviceaccount:shop:ci-deployer
+kubectl auth can-i get configmaps/orders-config -n shop --as=system:serviceaccount:shop:orders
+kubectl auth can-i get configmaps/payments-config -n shop --as=system:serviceaccount:shop:orders
+kubectl auth can-i patch deployments -n default --as=system:serviceaccount:shop:ci-deployer
+```
+
+You should see `yes`, `no`, `no`, `yes`, `no`, `no`: one verb on one object for the service, and nothing outside `shop` for the pipeline.
+
+4. Turn on `restricted` enforcement. This is the same labelling as `shop-namespace.yaml`, applied to the existing namespace:
+
+```bash
+kubectl label --overwrite namespace shop pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.37 pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/warn-version=v1.37
+```
+
+5. Try a pod written the way most first manifests are. In `orders-pod.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: orders-debug
+  namespace: shop
+spec:
+  containers:
+  - name: orders
+    image: orders:1.0.0
+```
+
+```bash
+kubectl apply -f orders-pod.yaml
+```
+
+It is refused. The message has this documented shape, with one entry per violated control:
+
+```text
+Error from server (Forbidden): error when creating "orders-pod.yaml": pods "orders-debug" is forbidden: violates PodSecurity "restricted:v1.37": allowPrivilegeEscalation != false (container "orders" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "orders" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "orders" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "orders" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+```
+
+6. Fix it with the compliant template: apply `orders-deployment.yaml` and watch the pods start.
+
+```bash
+kubectl apply -f orders-deployment.yaml
+kubectl get pods -n shop -l app=orders
+```
+
+Both pods reach `Running` with `READY 1/1`. Then confirm the service runs as user 1000:
+
+```bash
+kubectl exec -n shop deploy/orders -- id
+```
+
+The output starts with `uid=1000`. If your image is distroless and has no `id` binary, skip this; [Debugging workloads in Kubernetes](/learn/kubernetes/debugging-kubernetes) shows how to look inside such a container. Delete the cluster with `kind delete cluster --name security-lab` when you are done.
+
+## Common mistakes
+
+**Pipeline on `cluster-admin`.** Symptom: nothing fails, which is the problem; a leaked CI secret owns the cluster. Fix: a namespaced Role like `ci-deployer`, bound with a RoleBinding per target namespace.
+
+**`runAsNonRoot` with a named user.** Symptom: the pod sits in `CreateContainerConfigError` and its events say `container has runAsNonRoot and image has non-numeric user (spring), cannot verify user is non-root`. Fix: set a numeric `runAsUser`, or use a numeric `USER` in the Dockerfile.
+
+**Read-only root without a writable `/tmp`.** Symptom: CrashLoopBackOff with `Unable to create tempDir. java.io.tmpdir is set to /tmp`. Fix: an `emptyDir` mounted at `/tmp`.
+
+**Expecting `enforce` to reject a Deployment.** Symptom: `kubectl apply` of a non-compliant Deployment succeeds, zero pods appear, and `kubectl describe replicaset` shows `FailedCreate` events quoting `violates PodSecurity`. Fix: set `warn` alongside `enforce` so the client sees the problem at apply time, and read ReplicaSet events when a Deployment has no pods.
+
+**Letting teams patch their own namespace.** Symptom: a namespace you labelled `restricted` is `privileged` a month later. Fix: no `patch` or `update` on `namespaces` for anyone but cluster operators, and alert on changes to `pod-security.kubernetes.io` labels from the audit log.
+
+## Checklist
+
+- [ ] No human or pipeline uses `cluster-admin` or `system:masters` for routine work.
+- [ ] Every pipeline identity has a namespaced Role without `secrets`, `pods/exec`, `roles` or `rolebindings`.
+- [ ] Every grant has been checked with `kubectl auth can-i`, including a `no` for something nearby.
+- [ ] Each namespace's `default` ServiceAccount has `automountServiceAccountToken: false`.
+- [ ] Workloads reach cloud APIs through workload identity, with no cloud keys in Secrets.
+- [ ] Application namespaces enforce `restricted` with a pinned version; exceptions are documented per namespace.
+- [ ] Containers set `readOnlyRootFilesystem: true` with explicit writable `emptyDir` mounts.
+- [ ] Secrets are encrypted at rest with a KMS key, and audit logs are shipped somewhere you can query.
+- [ ] Admission webhooks have replicas, a PodDisruptionBudget and a reviewed `failurePolicy`.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A developer is bound in shop to the ci-deployer Role from this lesson. kubectl get secrets -n shop returns Forbidden. Which statement is true?",
+      options: [
+        "They cannot read Secrets in shop in any way",
+        "They can read any Secret in shop by deploying a pod that mounts it",
+        "They can read Secrets in every namespace by deploying to them",
+        "They can read Secrets only through kubectl exec",
+      ],
+      answer: 1,
+      why: "Creating Deployments means creating pods, and a pod can mount any Secret and run as any ServiceAccount in its namespace. The RoleBinding still limits this to shop, and the Role grants no pods/exec at all.",
+    },
+    {
+      q: "The shop namespace enforces restricted. A pipeline applies a Deployment whose template has no securityContext. What does the pipeline log show?",
+      options: [
+        "The apply fails with 403 violates PodSecurity",
+        "The apply succeeds, and the Deployment shows 0 of 2 pods ready because the ReplicaSet cannot create them",
+        "The pods start, because enforcement only applies to pods created by users",
+        "The pods are created and then evicted",
+      ],
+      answer: 1,
+      why: "enforce applies to Pod objects only. The Deployment is stored and the ReplicaSet controller's pod creations are rejected, visible as FailedCreate events. With warn set, the apply would also print a warning.",
+    },
+    {
+      q: "kubectl auth can-i get configmaps --as=system:serviceaccount:shop:orders -n shop prints no, yet the service reads orders-config fine. Why?",
+      options: [
+        "can-i ignores ServiceAccounts",
+        "The Role uses resourceNames, so get on configmaps in general is no while get on configmaps/orders-config is yes",
+        "The service is reading the ConfigMap through the API server cache, which skips RBAC",
+        "Impersonation always returns no",
+      ],
+      answer: 1,
+      why: "A rule with resourceNames only matches requests naming that object. Ask can-i about configmaps/orders-config to test the real request. There is no cache that bypasses authorization.",
+    },
+    {
+      q: "You give a platform team escalate on roles so they can manage RBAC for app teams. What have you granted in practice?",
+      options: [
+        "The ability to write a Role containing any permission, including ones they do not hold",
+        "Nothing extra, because RBAC prevents users from creating roles beyond their own permissions",
+        "Permission to raise their pods' priority class",
+        "The ability to bind existing roles only",
+      ],
+      answer: 0,
+      why: "RBAC normally refuses to let you create a role with permissions you lack; escalate is the explicit exception. Binding existing roles beyond your own permissions is the separate bind verb.",
+    },
+    {
+      q: "The order service runs with readOnlyRootFilesystem: true and no volumes. What happens at startup?",
+      options: [
+        "It starts normally; Spring Boot keeps everything in memory",
+        "Pod Security Admission rejects the pod",
+        "Spring Boot fails to start the web server because Tomcat cannot create its temp directory under /tmp",
+        "The kubelet mounts /tmp automatically",
+      ],
+      answer: 2,
+      why: "Embedded Tomcat creates a work directory in java.io.tmpdir, which is /tmp. A read-only root makes that fail with a FileSystemException. Admission does not care, because restricted does not require a writable filesystem either way.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Using RBAC authorization](https://kubernetes.io/docs/reference/access-authn-authz/rbac/), Kubernetes documentation. The full object reference, default roles, aggregation and the escalation-prevention rules behind `escalate` and `bind`.
+- [Role-based access control good practices](https://kubernetes.io/docs/concepts/security/rbac-good-practices/), Kubernetes documentation. The list of privilege-escalation risks this lesson's table is drawn from.
+- [Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/), Kubernetes documentation. Every control in each profile, with the exact fields and allowed values.
+- [Pod Security Admission](https://kubernetes.io/docs/concepts/security/pod-security-admission/), Kubernetes documentation. Modes, version pinning, exemptions and what is and is not checked.
+- [Service accounts](https://kubernetes.io/docs/concepts/security/service-accounts/), Kubernetes documentation. Token types, bound tokens and when to use a dedicated ServiceAccount.
+- [Encrypting confidential data at rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/), Kubernetes documentation. The providers compared, and how to rotate keys.

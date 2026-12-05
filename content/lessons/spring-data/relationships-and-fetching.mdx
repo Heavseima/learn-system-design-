@@ -1,0 +1,329 @@
+export const reviewed = "2026-12";
+
+The order list endpoint is fine in the demo. Then the mobile team raises the page size from 20 to 100, and the endpoint's latency moves with it. The SQL log explains why: one query for the page of orders, one for the count, and then one more for every order on the page, to load its line items. Twenty orders cost 22 statements; a hundred cost 102. Each one is a network round trip and a trip through the connection, and none of them is visible in the Java code.
+
+This lesson starts from the service built in [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), whose `Order` already maps its line items. By the end you will have reproduced that N+1 pattern against Postgres, counted the statements with Hibernate's own metrics, and brought them down to three with two different fixes. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), Java 25 and PostgreSQL 18.
+
+## Owning side, inverse side and what cascades
+
+Two fields in `Order.java` from the previous lesson describe one foreign key. The collection, on `Order`:
+
+```java
+    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<LineItem> lineItems = new ArrayList<>();
+```
+
+And the reference back, on `Order.LineItem`:
+
+```java
+        @ManyToOne(fetch = FetchType.LAZY, optional = false)
+        @JoinColumn(name = "order_id")
+        private Order order;
+```
+
+The table has one column, `order_line_items.order_id`, and JPA needs exactly one field to be responsible for it. That is the **owning side**: the `@ManyToOne`, because its table holds the column. `mappedBy = "order"` marks the collection as the **inverse side**, a read-only mirror. Hibernate writes `order_id` from `LineItem.order` and ignores the list when deciding what to store. Add an item to the list without setting its `order` field and the insert fails with `not-null property references a null or transient value for entity com.example.orders.Order$LineItem.order`. That is why `Order.addLineItem` sets both ends, and why it is the only way to add an item.
+
+The other attributes say who owns whose lifecycle:
+
+- **`cascade = CascadeType.ALL`** passes `persist`, `merge` and `remove` from the order to its items, so `save(order)` inserts them and deleting the order deletes them. Cascade from the aggregate root down to things that cannot exist without it. Never cascade up a `@ManyToOne`: `CascadeType.REMOVE` there deletes the parent when one child goes.
+- **`orphanRemoval = true`** deletes an item's row when it leaves the collection, so removing an element from the list is a delete, not an update that leaves `order_id` dangling.
+
+Two shapes cause most of the mapping pain teams inherit:
+
+**`@ManyToMany` for a link that has data.** A many-to-many join table cannot hold columns of its own. The moment the link needs a quantity, a price or a timestamp, it is an entity with two `@ManyToOne` fields. A line item is exactly that: the link between an order and a product, with a quantity and a price. Teams that started with `@ManyToMany` rewrite it as soon as the first such column appears.
+
+**Bidirectional sprawl.** Map the reverse direction only when code navigates it. Each bidirectional pair must be kept in sync by hand, invites cycles in `toString` and JSON, and gives another place for a lazy load to fire. A `Customer` with a `@OneToMany` of every order they ever placed is a collection nobody should load; a repository query for a customer's recent orders is what you want.
+
+## Lazy and eager: the defaults are not symmetric
+
+The `fetch` attribute decides whether loading an entity also loads an association. Jakarta Persistence sets the defaults by association type:
+
+| Association | JPA default | What to set |
+| --- | --- | --- |
+| `@ManyToOne` | `EAGER` | `LAZY`, always |
+| `@OneToOne` | `EAGER` | `LAZY` |
+| `@OneToMany` | `LAZY` | Leave it |
+| `@ManyToMany` | `LAZY` | Leave it |
+| `@ElementCollection` | `LAZY` | Leave it |
+
+`LAZY` gives you a proxy or an unloaded collection that Hibernate fills on first access, as long as the persistence context is open. `EAGER` loads the association every time the owner is loaded, by every query, in every use case, and there is no way to switch it off for one query. A lazy association, by contrast, can be fetched eagerly for one query when that query needs it. Hibernate's own guide calls the eager default for `@ManyToOne` "a very unfortunate misfeature of JPA" and warns that eager mappings lead to simple operations that fetch almost the entire database. So: map everything lazy, then fetch what each use case needs in the query that serves it.
+
+## The N+1 select problem, step by step
+
+`OrderService.list` loads a page of orders with `findAll(Pageable)`, then maps each to `OrderResponse` inside the transaction. Mapping calls `order.lineItems()`, which touches the lazy collection, and each touch is one more `SELECT`.
+
+<SequenceDiagram
+  title="Listing 20 orders: N+1 selects versus two queries"
+  actors={["OrderService", "Hibernate", "Postgres"]}
+  messages={[
+    { from: "OrderService", to: "Hibernate", label: "findAll(page 0, size 20)" },
+    { from: "Hibernate", to: "Postgres", label: "select orders ... fetch first 20" },
+    { from: "Hibernate", to: "Postgres", label: "select count(*) from orders" },
+    { from: "OrderService", to: "Hibernate", label: "order 1: lineItems()" },
+    { from: "Hibernate", to: "Postgres", label: "select items where order_id=?" },
+    { from: "OrderService", to: "Hibernate", label: "order 2: lineItems()" },
+    { from: "Hibernate", to: "Postgres", label: "select items where order_id=?" },
+    { note: "18 more round trips, one per order: 22 statements in all" },
+    { note: "The fix: ids first, then one joined query" },
+    { from: "OrderService", to: "Hibernate", label: "findIds(page 0, size 20)" },
+    { from: "Hibernate", to: "Postgres", label: "select id from orders ... first 20" },
+    { from: "Hibernate", to: "Postgres", label: "select count(*) from orders" },
+    { from: "OrderService", to: "Hibernate", label: "findWithLineItems(20 ids)" },
+    { from: "Hibernate", to: "Postgres", label: "orders left join items where id in" },
+    { note: "3 statements whatever the page size" },
+  ]}
+  caption="The N+1 version issues one query per row on the page, so its cost grows with the page size. The joined version does not."
+/>
+
+The name counts the queries: 1 for the list and N for the children. Nothing in the code loops over SQL, which is why it ships. The cost per statement is small in a test against localhost and adds up in production, where each is a network round trip, and the same loop runs on every request to the endpoint.
+
+To make it visible you need a number, not a feeling. Hibernate keeps one: add two lines to `application.properties` and it logs, at the end of every session, how many JDBC statements that session executed:
+
+```properties
+spring.jpa.properties.hibernate.generate_statistics=true
+logging.level.org.hibernate.session.metrics=debug
+```
+
+The hands-on below reproduces the 22.
+
+## Four ways to fetch the collection up front
+
+Every fix does the same thing: tell Hibernate in advance that this use case needs the line items, so it can load them in bulk.
+
+| Fix | How you write it | Statements for a page of 20 | Watch out for |
+| --- | --- | --- | --- |
+| `JOIN FETCH` | `@Query` with `left join fetch o.lineItems` | 1 per query, joined | Duplicated parent columns per child; paging needs care |
+| `@EntityGraph` | `attributePaths = "lineItems"` on a repository method | Same as `JOIN FETCH` | Same; it generates the join for you |
+| Batch fetching | `hibernate.default_batch_fetch_size` or `@BatchSize` | 1 for orders, 1 per batch of items | Still lazy; one extra statement per batch |
+| DTO projection | `select new ...(...)` or an interface projection | 1 | Read-only; no entities, no dirty checking |
+
+**Batch fetching** is the cheapest change. With `spring.jpa.properties.hibernate.default_batch_fetch_size=20`, the first time code touches one uninitialised `lineItems` collection, Hibernate loads the items for up to 20 orders in the persistence context in one statement, `where order_id = any (?)` with an array parameter on Postgres. The global property applies to every lazy association; `@BatchSize(size = 20)` from `org.hibernate.annotations` on the `lineItems` field applies it to one. It turns N+1 into 1 + N/20 without changing a query, which makes it a sensible default for the whole service.
+
+**`@EntityGraph`** names associations to load with a join for one repository method. Fetching one order with its items, in `OrderRepository.java`:
+
+```java
+    @EntityGraph(attributePaths = "lineItems")
+    Optional<Order> findWithLineItemsById(Long id);
+```
+
+Spring Data treats the words between `find` and `By` as a description, so this is still a lookup by id, now issued as one `select ... from orders o1_0 left join order_line_items li1_0 on ... where o1_0.id=?`.
+
+**DTO projections** skip entities entirely and select exactly the columns a screen needs. They are the right tool for read-only lists and reports; [queries and projections](/learn/spring-data/queries-and-projections) covers them.
+
+<Callout kind="decision">
+Set `default_batch_fetch_size` once for the service, so an unplanned lazy load costs one extra query instead of one per row. Then write a `JOIN FETCH` or an `@EntityGraph` for the endpoints that always need the association.
+</Callout>
+
+## Pagination and collection fetches do not mix
+
+`JOIN FETCH` returns one row per line item, not one per order. An order with three items is three rows. So a `limit 20` in SQL would cut through the middle of an order's items, and Hibernate has never let that happen. Through Hibernate 7.3, a query with both a collection fetch and `setMaxResults` (which is what a Spring Data `Pageable` becomes) logs `HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory`, then runs the query with no limit at all, loads every matching order and every item, and drops all but one page in Java. On a table with a million orders, that is a page of 20 that reads a million rows. Setting `hibernate.query.fail_on_pagination_over_collection_fetch=true` turns the warning into an exception, which is the safer setting for those versions.
+
+Hibernate 7.4 (the version Boot 4.2 ships, change HHH-19933) handles the simple case differently on databases that allow a limit inside a subquery, Postgres among them. An `@EntityGraph` on a paged query now produces this, captured from this lesson's project:
+
+```text
+select o1_0.id,o1_0.created_at,o1_0.customer_id,li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price,o1_0.status,o1_0.version from (select o1_0.id,o1_0.version,o1_0.created_at,o1_0.customer_id,o1_0.status from orders o1_0 order by o1_0.id offset ? rows fetch first ? rows only) o1_0(id,version,created_at,customer_id,status) left join order_line_items li1_0 on o1_0.id=li1_0.order_id order by o1_0.id
+```
+
+The limit applies to orders in the inner query and the join happens outside it. That is correct, but it depends on your Hibernate version and dialect, and services on Spring Boot 3 (Hibernate 6) still page in memory. The portable fix, and the one to reach for whenever the query has more than one fetch or extra joins, is two queries: page through ids, which is cheap and uses the primary key index, then load exactly those orders with their items. Add both to `OrderRepository.java`, below `findWithLineItemsById`:
+
+```java
+    @Query("select o.id from Order o")
+    Page<Long> findIds(Pageable pageable);
+
+    @Query("select o from Order o left join fetch o.lineItems where o.id in :ids")
+    List<Order> findWithLineItems(Collection<Long> ids, Sort sort);
+```
+
+`left join fetch` keeps orders with no items. Since Hibernate 6 the duplicate parent rows are collapsed into one `Order` per id automatically, so no `distinct` is needed. Spring Data derives the count query for `findIds` from the JPQL, and appends the `Sort` to the second query as an `order by`.
+
+## LazyInitializationException is a boundary report
+
+With [open-in-view](/learn/spring-data/jpa-and-repositories) off, touching an unloaded association after the transaction ends gives:
+
+```text
+org.hibernate.LazyInitializationException: Cannot lazily initialize collection of role 'com.example.orders.Order.lineItems' with key '3' (no session)
+```
+
+Read it as a report, not a bug: some code used data that the transactional method never loaded. The persistence context that could have loaded it closed when the `@Transactional` method returned. The fixes, in order of preference: fetch what the use case needs inside the transaction (a fetch join, an entity graph, batch fetching), and return a DTO rather than an entity, so nothing lazy escapes. The non-fixes are turning open-in-view back on, marking the association `EAGER`, and `hibernate.enable_lazy_load_no_trans`, which opens a new session and connection for every lazy access: all three bring N+1 back, in places harder to see. [Transactions in Spring](/learn/spring-data/transactions-in-spring) covers where the boundary belongs.
+
+## Hands-on
+
+Start from the finished project of [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), with its Postgres container running.
+
+1. Add the two statistics lines to `application.properties`, and delete the `logging.level.org.hibernate.orm.jdbc.bind=trace` line so the log stays readable.
+
+2. Start the service and keep a copy of its log:
+
+```bash
+./mvnw spring-boot:run | tee app.log
+```
+
+3. In a second terminal, seed 20 orders with two line items each:
+
+```bash
+for i in $(seq 1 20); do curl -s -o /dev/null -X POST localhost:8080/orders -H 'Content-Type: application/json' -d "{\"customerId\":\"c-$i\",\"items\":[{\"sku\":\"BOOK-1\",\"quantity\":1,\"unitPrice\":12.50},{\"sku\":\"MUG-3\",\"quantity\":2,\"unitPrice\":8.00}]}"; done
+```
+
+4. List the first page and count the statements:
+
+```bash
+curl -s -o /dev/null 'localhost:8080/orders?page=0&size=20'
+grep 'executing [0-9]* JDBC statements' app.log | tail -1
+```
+
+```text
+	6892603 ns executing 22 JDBC statements
+```
+
+The SQL above it in `app.log` (prefixes trimmed) is the page query, the count, then the same item query 20 times:
+
+```text
+select o1_0.id,o1_0.created_at,o1_0.customer_id,o1_0.status,o1_0.version from orders o1_0 order by o1_0.id offset ? rows fetch first ? rows only
+select count(o1_0.id) from orders o1_0
+select li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price from order_line_items li1_0 where li1_0.order_id=?
+select li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price from order_line_items li1_0 where li1_0.order_id=?
+```
+
+Your nanoseconds will differ; the 22 will not.
+
+5. First fix, batch fetching. Stop the service, add this line to `application.properties`, start it again with the same `tee` command, and repeat step 4:
+
+```properties
+spring.jpa.properties.hibernate.default_batch_fetch_size=20
+```
+
+```text
+select o1_0.id,o1_0.created_at,o1_0.customer_id,o1_0.status,o1_0.version from orders o1_0 order by o1_0.id offset ? rows fetch first ? rows only
+select count(o1_0.id) from orders o1_0
+select li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price from order_line_items li1_0 where li1_0.order_id = any (?)
+	5039992 ns executing 3 JDBC statements
+```
+
+No Java changed. The first touch of one order's items loaded the items for all 20.
+
+6. Second fix, two queries. Remove the `default_batch_fetch_size` line so you can see this fix on its own. Add the three repository methods from the sections above to `OrderRepository.java`, with these imports at the top of the file:
+
+```java
+import java.util.Collection;
+import java.util.Optional;
+
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.Query;
+```
+
+Then replace `find` and `list` in `OrderService.java`:
+
+```java
+    public Optional<OrderResponse> find(long id) {
+        return orders.findWithLineItemsById(id).map(OrderResponse::from);
+    }
+
+    public OrderPage list(int page, int size) {
+        Page<Long> ids = orders.findIds(PageRequest.of(page, size, Sort.by("id")));
+        List<OrderResponse> items = orders.findWithLineItems(ids.getContent(), Sort.by("id"))
+                .stream()
+                .map(OrderResponse::from)
+                .toList();
+        return new OrderPage(items, page, size, ids.getTotalElements());
+    }
+```
+
+7. Restart, then repeat step 4 and fetch one order:
+
+```bash
+curl -s -o /dev/null 'localhost:8080/orders?page=0&size=20'
+curl -s -o /dev/null localhost:8080/orders/2
+grep 'executing [0-9]* JDBC statements' app.log | tail -2
+```
+
+```text
+select o1_0.id from orders o1_0 order by o1_0.id fetch first ? rows only
+select count(*) from orders o1_0
+select o1_0.id,o1_0.created_at,o1_0.customer_id,li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price,o1_0.status,o1_0.version from orders o1_0 left join order_line_items li1_0 on o1_0.id=li1_0.order_id where o1_0.id in (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) order by o1_0.id
+select o1_0.id,o1_0.created_at,o1_0.customer_id,li1_0.order_id,li1_0.id,li1_0.quantity,li1_0.sku,li1_0.unit_price,o1_0.status,o1_0.version from orders o1_0 left join order_line_items li1_0 on o1_0.id=li1_0.order_id where o1_0.id=?
+	2209745 ns executing 3 JDBC statements
+	1032117 ns executing 1 JDBC statements
+```
+
+Three statements for the page at any page size, and one for a single order where the previous lesson needed two. Try `size=100`: still three. Keep `default_batch_fetch_size` in production as well, as the safety net for the lazy loads you did not plan.
+
+## Common mistakes
+
+**Setting only the collection side.** Symptom: `not-null property references a null or transient value for entity com.example.orders.Order$LineItem.order`, or, where the mapping allows null, items saved with `order_id` null. Fix: set the `@ManyToOne` side, through one helper method on the parent.
+
+**`@ManyToOne` left at its eager default.** Symptom: loading a list of line items also loads every order they point to, with extra selects the query never asked for. Fix: `fetch = FetchType.LAZY` on every to-one association.
+
+**Fixing N+1 with `FetchType.EAGER` on the collection.** Symptom: the list endpoint gets slightly better, and every other use of `Order` now loads its items, including `existsById`-style checks and the cancel endpoint. Fix: keep it lazy and fetch per query.
+
+**A collection fetch on a paged query, on Hibernate before 7.4.** Symptom: `HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory` in the log, then heap and latency that grow with the table, not the page. Fix: page through ids, then fetch by ids; set `hibernate.query.fail_on_pagination_over_collection_fetch=true` so it cannot ship.
+
+**Filtering on a fetched collection.** Symptom: `select o from Order o join fetch o.lineItems li where li.sku = 'BOOK-1'` returns orders whose `lineItems` contain only the matching items, and that partial list is now the managed collection for the rest of the transaction, so totals computed from it are wrong. Fix: filter with a separate join or an `exists` subquery and fetch the collection unfiltered.
+
+**Counting with your eyes.** Symptom: a change that "fixes N+1" on one endpoint and adds it to another, noticed weeks later. Fix: the session metrics line in development, and a test that asserts the statement count for the endpoints that matter.
+
+## Checklist
+
+- [ ] Every `@ManyToOne` and `@OneToOne` is `LAZY`.
+- [ ] Each bidirectional association has one helper method that sets both sides, and exists because code navigates it.
+- [ ] Cascades run from aggregate root to children only; none are on a `@ManyToOne`.
+- [ ] `hibernate.default_batch_fetch_size` is set for the service.
+- [ ] Every list endpoint has a known statement count that does not grow with page size.
+- [ ] No paged query fetch-joins a collection unless you have read the SQL it produces.
+- [ ] Entities do not leave the transactional service layer; responses are DTOs.
+- [ ] Open-in-view is off and `enable_lazy_load_no_trans` is not set.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "An endpoint lists 50 orders and returns each with its items. The log shows 52 statements. You set hibernate.default_batch_fetch_size=25 and change nothing else. How many statements now?",
+      options: ["52", "4", "3", "1"],
+      answer: 1,
+      why: "The page query and the count stay. The 50 lazy collections are loaded 25 at a time, so two batch queries replace 50 single ones: 2 + 2 = 4. Batch fetching reduces N, it does not remove the query.",
+    },
+    {
+      q: "In another service, Invoice and InvoiceLine are mapped like Order and LineItem, except the @ManyToOne has no optional = false and invoice_id is nullable. A new method adds a line with invoice.lines.add(line) and never sets line.invoice. What do you see after the save?",
+      options: [
+        "The line row with the correct invoice_id, because Hibernate reads the collection",
+        "No line row at all",
+        "A line row with invoice_id null, because only the line's invoice field is written to that column",
+        "An exception from Postgres about the foreign key",
+      ],
+      answer: 2,
+      why: "mappedBy makes the collection the inverse side, so Hibernate ignores it when writing invoice_id. The cascade still inserts the line, with a null foreign key, and a null passes a foreign key check. Only a NOT NULL column or optional = false would have stopped it.",
+    },
+    {
+      q: "On Spring Boot 3 with Hibernate 6, a repository method returns Page<Order> with @EntityGraph(attributePaths = \"lineItems\"). The table has 2 million orders and the page size is 20. What happens on each call?",
+      options: [
+        "Hibernate fetches 20 orders with their items in one query",
+        "Hibernate logs HHH90003004, reads every order and item, and builds the page in memory",
+        "Spring Data rejects the method at startup",
+        "The page contains 20 rows of items, splitting orders across pages",
+      ],
+      answer: 1,
+      why: "Before 7.4 Hibernate cannot apply a SQL limit to a collection fetch without splitting orders, so it drops the limit and pages in memory. The two-query pattern avoids this on every version.",
+    },
+    {
+      q: "After setting open-in-view to false, GET /orders/7 fails with LazyInitializationException naming Order.lineItems. Which change fixes the cause rather than the symptom?",
+      options: [
+        "Set spring.jpa.open-in-view=true",
+        "Change lineItems to FetchType.EAGER",
+        "Set hibernate.enable_lazy_load_no_trans=true",
+        "Load the order with an entity graph for lineItems in the transactional service method and return a DTO",
+      ],
+      answer: 3,
+      why: "The exception says data was used after its transaction ended without having been loaded. Loading it inside the transaction and returning a DTO fixes that. The other three make lazy loading work again outside the boundary and reintroduce N+1.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [A Short Guide to Hibernate 7](https://docs.hibernate.org/orm/7.4/introduction/html_single/), Hibernate ORM documentation. Association mapping, lazy fetching, entity graphs, and batch and subselect fetching, with the authors' advice on when to use each.
+- [JPA query methods](https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html), Spring Data JPA reference. `@Query`, `@EntityGraph` on repository methods and how paging and sorting are applied.
+- [Hibernate ORM User Guide](https://docs.hibernate.org/orm/7.4/userguide/html_single/), Hibernate ORM documentation. The fetching chapter and the `default_batch_fetch_size` and pagination settings referenced here.
+- [N+1 query problem with JPA and Hibernate](https://vladmihalcea.com/n-plus-1-query-problem/), Vlad Mihalcea. How the problem appears with lazy and eager associations, and how to detect it in tests.

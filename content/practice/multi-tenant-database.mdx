@@ -1,0 +1,158 @@
+## The brief
+
+You lead the platform team of a field-service SaaS: scheduling, work orders, invoices. Every customer lives in one Postgres cluster, in shared tables with a `tenant_id` column. It is 30 TB and growing, the largest customer's month-end reports slow everyone down, a restore for one customer means restoring everything, and last quarter a query that forgot its `tenant_id` filter showed one customer's work orders to another for 40 minutes. The CTO's ticket:
+
+> **A data layer that fits every customer we have and the ones we are about to sign.**
+>
+> - 40,000 tenants. 38,000 are small (5 to 50 users, about 200 MB each). 1,900 are mid-size (50 to 2,000 users, about 10 GB each). 100 are large (2,000 to 50,000 users, 400 GB on average; the largest is 4 TB and growing 50% a year).
+> - About 150 tables. Schema changes ship weekly.
+> - 300 application pods today, each with a connection pool of 10.
+> - Some EU customers require their data to stay in the EU. Some enterprise contracts require a customer-managed encryption key and the right to a full export on request.
+> - Restore one tenant to a point in time within 4 hours, without touching anyone else.
+> - Finance wants cost per tenant to price the next plan.
+> - No tenant can ever read another tenant's data, whatever bug ships.
+
+A finished answer contains: which isolation model each kind of tenant gets, with arithmetic and the operational cost; how a request is routed to the right database; isolation in depth; noisy neighbours and how a growing tenant moves to its own database without downtime; migrations; backup, restore and export per tenant; connection pooling; residency; cost attribution; and what application code must never be able to do.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "sizing", text: "Totals the data per tier with arithmetic and uses it to choose shard sizes and counts" },
+    { id: "model-per-tier", text: "Chooses pooled, schema-per-tenant or database-per-tenant per tier and rejects the others with a concrete cost (connections, catalogue size, migration count, restore scope)" },
+    { id: "catalogue-routing", text: "Routes every request through a tenant catalogue (tenant to region, cell, database, state) with caching and a way to invalidate it during a move" },
+    { id: "tenant-from-identity", text: "Derives the tenant from the authenticated identity, never from a header, path or body field the caller controls" },
+    { id: "row-level-security", text: "Enforces tenant filtering in the database with row-level security forced on a non-owner role, and makes a missing tenant context fail rather than return rows" },
+    { id: "pooling", text: "Sizes connections through a pooler and sets the tenant per transaction (SET LOCAL or equivalent), explaining why session state breaks under transaction pooling" },
+    { id: "noisy-neighbour", text: "Contains a heavy tenant with per-tenant limits and timeouts, and describes an online move to a dedicated database with copy, catch-up, a short write freeze and a catalogue flip" },
+    { id: "migrations", text: "Runs schema changes as expand and contract across every database in waves, tracking each database's version, with code compatible with both versions" },
+    { id: "restore-export", text: "Gives a per-tenant restore for both pooled and dedicated tenants, admitting that a pooled restore means restoring a shard aside and extracting rows" },
+    { id: "residency-keys", text: "Places tenants in regional cells for residency and gives customer-managed keys to dedicated databases, saying what pooled tenants get instead" },
+    { id: "cost-attribution", text: "Attributes shared shard cost to tenants by measured storage and query time" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+small:  38,000 * 0.2 GB = 7.6 TB
+mid:     1,900 * 10 GB  = 19 TB
+large:     100 * 400 GB = 40 TB
+total                   = about 67 TB, against 30 TB in today's single cluster
+largest tenant: 4 TB now, 6 TB next year, 9 TB the year after
+```
+
+Two thirds of the data sits in 100 tenants; 99.7% of tenants hold the other third. That split decides everything: one model cannot be right for both ends.
+
+### Isolation model per tier
+
+| Model | At 40,000 tenants | Verdict |
+| --- | --- | --- |
+| Database per tenant for everyone | 40,000 databases to back up, migrate and pool; even 2 server connections each is 80,000 Postgres processes | Only for the large tier |
+| Schema per tenant | 40,000 * 150 = 6 million tables, plus indexes, in system catalogues; 40,000 migrations a week | Rejected: pays the operational cost without physical isolation |
+| Pooled tables with `tenant_id` | Cheapest per tenant; isolation is logical; one tenant's restore is a shard restore | Small and mid tiers |
+
+So: **pooled shards** for small and mid tenants, **a dedicated database** for each large tenant and for any tenant whose contract needs its own key. Pooled data is 26.6 TB. Assume a target of 4 TB per shard, chosen so a full restore of one shard finishes well inside 4 hours (measure your restore throughput before committing): 26.6 / 4 is 7 shards, provisioned as 10 for 50% headroom. The 100 dedicated databases share instances by size: the 4 TB tenant gets its own cluster, small "large" tenants share an instance as separate databases.
+
+Reasonable engineers differ here. At a few hundred tenants, schema per tenant is a fine middle ground; it breaks down in the tens of thousands.
+
+### Routing with a catalogue
+
+A small global catalogue maps `tenant_id` to `region`, `cell`, `database`, `state` (`active`, `moving`, `read_only`) and `key_id`. It holds no customer data, so it can be global even for EU tenants. Services cache entries for 30 s and drop them on a change event; during a move the `state` field is what stops writes.
+
+<ArchDiagram
+  title="Routing a request to a pooled shard or a dedicated database"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "catalog", label: "Tenant catalogue", kind: "database", col: 2, row: 1, note: "cached 30 s" },
+    { id: "app", label: "App service", kind: "service", col: 2, row: 2, note: "tenant from token" },
+    { id: "pool", label: "PgBouncer", kind: "balancer", col: 3, row: 2, note: "transaction mode" },
+    { id: "shard", label: "Pooled shard 3", kind: "database", col: 4, row: 1, note: "RLS, about 4 TB" },
+    { id: "dedicated", label: "Tenant 42 database", kind: "database", col: 4, row: 3, note: "own key" },
+    { id: "mover", label: "Tenant mover", kind: "worker", col: 5, row: 2, note: "row-filtered copy" },
+  ]}
+  edges={[
+    { from: "client", to: "app", label: "request", both: true },
+    { from: "app", to: "catalog", label: "route" },
+    { from: "app", to: "pool", label: "txn", both: true },
+    { from: "pool", to: "shard", label: "pooled", via: "v", both: true },
+    { from: "pool", to: "dedicated", label: "dedicated", via: "v", both: true },
+    { from: "shard", to: "mover", label: "replicate", style: "async" },
+    { from: "mover", to: "dedicated", label: "apply", via: "v" },
+  ]}
+  steps={[
+    { title: "Small tenant", text: "The app reads the tenant from the verified token, looks it up in the cached catalogue, opens a transaction on shard 3 through the pooler and sets the tenant for that transaction. Row-level security does the filtering.", path: ["client", "app", "catalog", "app", "pool", "shard"] },
+    { title: "Large tenant", text: "Same code path, different catalogue answer: the pooler for tenant 42's database. RLS still applies, as a second wall.", path: ["client", "app", "pool", "dedicated"] },
+    { title: "Moving tenant 42 out", text: "The mover copies tenant 42's rows from shard 3 and streams its changes until lag is near zero, then the catalogue flips and traffic follows.", path: ["shard", "mover", "dedicated"] },
+  ]}
+  caption="Code never chooses a database; the catalogue does, from a tenant id the caller cannot forge."
+/>
+
+### Isolation in depth
+
+Layers, each assuming the one above it has a bug:
+
+1. The tenant id comes from the verified token. No endpoint accepts it as input.
+2. Every table has `tenant_id`, primary keys are `(tenant_id, id)`, and foreign keys include `tenant_id`, so a row cannot reference another tenant's row.
+3. Row-level security, forced, under a role that does not own the tables and lacks `BYPASSRLS`:
+
+```sql
+ALTER TABLE work_orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE work_orders FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_only ON work_orders
+  USING (tenant_id = current_setting('app.tenant_id')::bigint)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::bigint);
+```
+
+`current_setting` without its `missing_ok` argument raises an error when the setting was never set; on a pooled connection that has carried it before, it reads as an empty string, which fails the `bigint` cast. Either way a code path that forgot the tenant fails loudly instead of returning rows. Last quarter's incident becomes an error in a test.
+
+4. Customer-managed keys for dedicated databases (storage encrypted with the tenant's KMS key). Pooled tenants share a storage key; if a pooled tenant needs a customer key for a few sensitive columns, encrypt those in the application with a per-tenant data key, or move them to dedicated.
+
+See [multi-tenancy](/learn/security/multi-tenancy) and [secrets and encryption](/learn/security/secrets-and-encryption).
+
+### Connections
+
+```text
+300 pods * 10 = 3,000 client connections; one pooler per database server
+assume 100 to 150 server connections per shard
+```
+
+Transaction pooling hands a server connection to a different client after each transaction, so anything set with a session-level `SET` leaks to the next tenant's transaction. The tenant is set with `SET LOCAL app.tenant_id` (or `set_config(..., true)`) as the first statement of every transaction, which a data-access wrapper does so no handler can skip it.
+
+### Noisy neighbours and moving a tenant online
+
+Per-tenant API rate limits, a `statement_timeout` for the application role, and reports against a read replica keep one tenant from saturating a shard. Query time is tagged by tenant in application metrics, because the database's own statistics do not know tenants.
+
+When a pooled tenant passes 500 GB or its load does, it moves. Postgres logical replication (version 15 and later) supports row filters on a publication, so the mover publishes `WHERE (tenant_id = 42)` for each table, copies the snapshot, and streams changes. When lag is under a second, the catalogue marks the tenant `read_only` for a few seconds, the mover waits for lag to reach zero, the catalogue points at the new database and `active`, and the old rows are deleted later in small batches. The honest cost is a short write freeze for that one tenant, announced in advance. The [partitioning and sharding lesson](/learn/data/partitioning-and-sharding) covers rebalancing more generally.
+
+### Migrations
+
+There are now 110 databases (10 shards and 100 dedicated), not 40,000 schemas. A migration runner records each database's schema version in the catalogue and applies changes in waves: an internal tenant, one shard, the rest, then the dedicated databases. Every change is expand then contract, and the application supports versions N and N-1, because for an hour the fleet is mixed. See [zero-downtime migrations](/learn/reliability/zero-downtime-migrations).
+
+### Backup, restore, export
+
+A dedicated tenant restores by point-in-time recovery of its own database. A pooled tenant cannot: recovery restores the whole shard. The runbook restores shard 3 to a side instance at the requested time, extracts that tenant's rows, and replaces or merges them, which is rehearsed quarterly to prove the 4-hour target. Export is a job that reads by `tenant_id` into files in the tenant's region.
+
+### Residency and cost
+
+Shards live in regional cells; an EU tenant is created in an EU cell and its backups stay there. Dedicated databases cost exactly what they run on. Pooled shard cost is split by each tenant's share of storage and of measured query time, sampled daily.
+
+### What application code must never do
+
+Choose a tenant from request input; connect as a table owner or a role with `BYPASSRLS`; run a query outside a transaction that set the tenant; run DDL. Cross-tenant work (billing, analytics) uses a separate role on replicas, through a separate service, and is audited.
+
+### What to measure
+
+Query time and rows read per tenant, shard size against the 4 TB target, pooler wait time, RLS errors from missing tenant context, migration version drift across databases, and time of the last successful restore rehearsal.
+
+</ModelAnswer>

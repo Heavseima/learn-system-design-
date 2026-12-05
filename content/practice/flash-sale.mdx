@@ -1,0 +1,154 @@
+## The brief
+
+You work for a ticketing company. Last month a popular tour went on sale at 10:00. The site served errors for 25 minutes, the database hit 100% CPU on one row, and when it recovered the event had sold 61,200 tickets for a 60,000 capacity venue. Support spent a week refunding people with a confirmation email and no seat. The product manager writes:
+
+> **The next big on-sale must not fall over or oversell.**
+>
+> - One event, 60,000 tickets in 10 sections, general admission within each section. Up to 4 tickets per account.
+> - Assume 500,000 people are on the page at 10:00, and each browser refreshes or polls about every 5 s if nothing stops it.
+> - Checkout is: pick a section and quantity, hold the tickets, pay with a card, get a confirmation. People take two to five minutes to pay.
+> - The purchase path (holds, orders, payment calls) has been load-tested at 1,000 requests a second. An admitted buyer makes about 5 of those requests.
+> - Selling one ticket more than capacity is unacceptable. Holding tickets someone never pays for must not take them off sale for long.
+> - Last time, scripts bought a large share in the first seconds and resold them.
+> - Payment goes through an external card provider that is sometimes slow.
+
+A finished answer contains: the spike arithmetic, how arrivals are ordered and admitted, the inventory invariant and the mechanism that enforces it, holds and their expiry, where payment sits relative to the inventory write, idempotency, bots and fairness, what the availability display shows, what users see when things fail, and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "spike", text: "Computes the request rate the crowd generates unshielded, the admission rate the tested purchase path allows, and roughly when the event sells out" },
+    { id: "invariant", text: "States the invariant (tickets sold plus held never exceed a section's capacity) and enforces it in one atomic step: a conditional decrement, a row lock, or claiming pre-allocated ticket rows" },
+    { id: "hold-expiry", text: "Holds tickets with an expiry before payment and returns expired holds to inventory in the same transaction that expires them" },
+    { id: "waiting-room", text: "Puts a waiting room in front of the sale that orders arrivals and serves queue status from a cached value at the edge, not from the database" },
+    { id: "admission", text: "Admits buyers at a rate derived from the tested capacity with a signed, expiring admission token that the purchase API checks on every request" },
+    { id: "idempotent", text: "Makes hold and purchase requests idempotent (an idempotency key or a unique constraint per account and event), so retries and double clicks cannot double-hold or double-charge" },
+    { id: "payment-outside", text: "Calls the payment provider outside the inventory transaction and handles a payment that completes after the hold would have expired" },
+    { id: "bots-fairness", text: "Names specific measures against bots: signed-in accounts created before the sale, one queue place per account, a randomised order for those who arrived before opening, and the per-account limit enforced on the server" },
+    { id: "stale-display", text: "Serves section availability from a cache refreshed every few seconds on purpose, and makes the hold the only authoritative check" },
+    { id: "failure-messaging", text: "Says what a user sees when a section sells out, a hold expires, a payment fails and the system is overloaded" },
+    { id: "measure", text: "Names what to measure: admission rate, purchase path latency and errors, holds active and expiring, oversell checks, and queue abandonment" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+Never sell more than 60,000, and never more than a section's capacity. Keep the purchase path inside its tested 1,000 requests a second while 500,000 people wait. Make the order fair to people and unattractive to scripts.
+
+```text
+unshielded load:  500,000 browsers / 5 s poll             = 100,000 requests a second
+tested capacity:  1,000 purchase requests a second / 5 per buyer = 200 buyers admitted a second
+orders needed:    60,000 tickets / assume 2.5 per order   = 24,000 orders
+sell-out:         assume 70% of admitted buyers complete  = 140 orders a second
+                  24,000 / 140                            = about 170 s, roughly 3 minutes
+queue drain:      500,000 / 200 a second                  = 2,500 s, about 42 minutes
+```
+
+Two conclusions. The crowd generates a hundred times what the purchase path can take, so admission control is the core of the design. And the event sells out after about 34,000 people are admitted, so the other 466,000 need to be told early and honestly, not after 40 minutes.
+
+### Waiting room and admission
+
+From 09:45 a signed-in user can join the waiting room, a static page served from the CDN edge. At 10:00 everyone who joined before then gets a random position; later arrivals queue behind them in arrival order. Randomising the early group removes the advantage of the script that connects at 09:59:59.999.
+
+Each user holds a signed token with their position. Status polls read one number, "admitted up to position N", which the queue service publishes and the edge caches for 5 s. So 100,000 polls a second become a cache read at the edge and about one origin request every 5 s per edge location. When a user's position is at or below N, the queue service issues an admission token (HMAC-signed, naming the account and event, valid 15 minutes). The purchase API rejects any request without a valid one. N advances by 200 a second, the tested rate, and the operator can lower it if latency climbs. See [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure).
+
+### The invariant and the hold
+
+```sql
+BEGIN;
+UPDATE sections SET available = available - $qty
+ WHERE event_id = $event AND section_id = $section AND available >= $qty;
+-- zero rows updated: section sold out or too few left, roll back
+INSERT INTO holds (id, account_id, event_id, section_id, qty, state, expires_at)
+VALUES ($hold_id, $account, $event, $section, $qty, 'active', now() + interval '8 minutes');
+COMMIT;
+```
+
+`available` counts tickets neither sold nor held, so the invariant is `available >= 0`, and the `WHERE` clause makes the check and the decrement one atomic step under the row lock. Reading the count and then writing it from the application is how last month's oversell happens. A `CHECK (available >= 0)` constraint is the backstop. Background: [transactions and isolation](/learn/data/transactions-and-isolation).
+
+Is one row per section a hot spot? At 200 buyers a second over 10 sections, each row takes about 20 short updates a second, which a single Postgres row handles. If admission ever needed to be ten times faster, I would split each section into 8 sub-rows and pick one at random, or pre-insert one row per ticket and claim them with `FOR UPDATE SKIP LOCKED`.
+
+A sweeper runs every 10 s and, in one transaction per batch, marks `active` holds past `expires_at` as `expired` and adds their quantity back to `available`. Doing both in one transaction keeps the invariant exact.
+
+### Payment outside the transaction
+
+The card call takes seconds and sometimes much longer, so it never runs while a row lock is held.
+
+1. The buyer submits payment. The hold moves from `active` to `paying` with a conditional update (`WHERE state = 'active' AND expires_at > now()`). The sweeper only expires `active` holds.
+2. The API calls the provider with the order id as the provider's idempotency key.
+3. On success, the hold becomes `sold` and the order is written. On a decline, the hold returns to `active` with its remaining time so the buyer can try another card.
+4. A `paying` hold older than 15 minutes is reconciled against the provider: paid becomes `sold`, unpaid is released.
+
+Because a hold is only released after the provider confirms there is no payment, no one is charged for tickets that went back on sale. The [payments ledger case study](/case-studies/payments-ledger) goes deeper on provider reconciliation.
+
+### Idempotency and limits
+
+`POST /holds` carries an idempotency key generated when the checkout page loads; a repeat returns the same hold. A partial unique index on `holds (account_id, event_id) WHERE state IN ('active', 'paying')` stops a second concurrent hold, and the 4-ticket limit is checked against sold plus held for the account inside the hold transaction. See [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+
+### Architecture
+
+<ArchDiagram
+  title="Admission in front of an atomic hold"
+  nodes={[
+    { id: "queue", label: "Queue service", kind: "service", col: 2, row: 1, note: "admitted up to N" },
+    { id: "pay", label: "Card provider", kind: "external", col: 4, row: 1 },
+    { id: "browser", label: "Browser", kind: "client", col: 1, row: 2 },
+    { id: "edge", label: "Waiting room (CDN)", kind: "gateway", col: 2, row: 2, note: "status cached 5 s" },
+    { id: "api", label: "Purchase API", kind: "service", col: 3, row: 2, note: "token required" },
+    { id: "db", label: "Inventory DB", kind: "database", col: 4, row: 2, note: "sections, holds" },
+    { id: "sweeper", label: "Hold sweeper", kind: "worker", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "browser", to: "edge", label: "HTTPS", both: true },
+    { from: "edge", to: "queue", label: "position", both: true },
+    { from: "edge", to: "api", label: "token", both: true },
+    { from: "api", to: "db", label: "hold", both: true },
+    { from: "api", to: "pay", label: "charge", via: "v", both: true },
+    { from: "sweeper", to: "db", label: "expire" },
+  ]}
+  steps={[
+    { title: "Waiting", text: "The browser polls its status. The edge answers from a 5 s cached copy of the admitted position, so the crowd never reaches the origin.", path: ["browser", "edge", "queue"] },
+    { title: "Admitted purchase", text: "With a valid token, the API holds tickets with a conditional decrement, then charges the card outside that transaction and marks the hold sold.", path: ["browser", "edge", "api", "db", "api", "pay", "api", "db"] },
+    { title: "Abandoned hold", text: "The buyer walks away. Eight minutes later the sweeper expires the hold and returns the tickets in one transaction.", path: ["sweeper", "db"] },
+  ]}
+  caption="The waiting room decides how fast work arrives; the database decides what can be sold."
+/>
+
+### Availability shown stale on purpose
+
+The section picker shows "available", "few left" or "sold out" from a snapshot of `available` refreshed every 5 s and cached at the edge. Exact counts from the database for every viewer would put the crowd back on the hot rows. The cost: someone picks a section that sold out three seconds ago. The hold is the only authoritative check, and its failure message offers the sections still open. See [caching strategies](/learn/scaling/caching-strategies).
+
+### Bots and fairness
+
+Only accounts created before the on-sale was announced, with a verified phone number, can join the queue; one queue place per account. The random order at 10:00 removes the speed advantage. The 4-ticket limit is enforced per account and per card on the server. Queue entry runs a bot check. None of this stops a determined reseller with many real accounts, which is why some events add named tickets. More in [threat modelling and abuse](/learn/security/threat-modeling-and-abuse).
+
+### What users see when it goes wrong
+
+- **Sold out while waiting:** when `available` reaches zero, the queue page says every ticket is sold or held and stops admitting; when the last hold resolves with nothing left, it says sold out and offers a waitlist, instead of leaving people to wait 40 minutes.
+- **Section gone at hold time:** "Section C just sold out", with the open sections listed.
+- **Hold expired:** a countdown is visible throughout; at zero, "your tickets were released", and the buyer keeps their admission token to try again if anything is left.
+- **Card declined:** the hold stays for its remaining time.
+- **Overload:** the queue slows admission; people already admitted are not thrown out.
+
+### What to measure
+
+Admission rate against purchase path p99 latency and error rate, active and `paying` holds, holds expired per minute, a continuous check that `sold + held` never exceeds capacity per section, and queue abandonment.
+
+### Where reasonable engineers differ
+
+- **Inventory in Redis** with an atomic decrement script handles higher rates, with the database written afterwards; you then own reconciling the two.
+- **A lottery** instead of a queue (register for a day, winners get a purchase window) removes the spike entirely, at the cost of a slower sale.
+- **Longer holds** are kinder to slow payers and keep tickets off sale longer.
+
+</ModelAnswer>

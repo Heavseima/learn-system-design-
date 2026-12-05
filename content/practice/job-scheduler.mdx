@@ -1,0 +1,173 @@
+## The brief
+
+You work on a marketing automation platform. Customers schedule jobs: "sync contacts from the CRM every hour", "send the weekly digest on Mondays at 09:00", "rebuild this segment once, tonight". Today one virtual machine runs a cron-style loop over a table. When it restarts during a deploy, the runs due in that minute never happen; last month someone started a second copy for redundancy and every job ran twice, including a billing export. The product manager writes:
+
+> **Scheduled jobs customers can trust.**
+>
+> - 500,000 active schedules across 20,000 tenants. Assume 300,000 are hourly at minute 0, 50,000 run every five minutes, 150,000 are daily, and one-off jobs add little.
+> - Schedules are cron expressions in the tenant's own time zone. Most of the daily ones are set for midnight or 09:00 local time.
+> - A job is a named task handler in our worker fleet plus a JSON payload. Runs take 8 s on average; a few take up to two hours.
+> - The worker fleet has a budget of 20,000 concurrent job slots.
+> - A run should start within 60 s of its scheduled time. Each scheduled time must take effect once: never skipped silently, never doubled.
+> - Failed runs retry up to five times. Tenants see every run and attempt for 90 days.
+> - Our largest tenant has 40,000 schedules at minute 0. It must not delay anyone else.
+> - The scheduler must survive a replica crash or a deploy at any moment.
+
+A finished answer contains: the load at the top of the hour with arithmetic, how a due run is claimed so it triggers once, how work reaches workers and what happens when a worker dies, retries, the policy for missed runs and for time zone changes, fairness between tenants, how history is stored, and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "burst-arithmetic", text: "Computes the runs due at the top of the hour and the worker-slot time they need, and compares the drain time with the 60 s start target" },
+    { id: "trigger-once", text: "Makes each scheduled time trigger one run across scheduler replicas and crashes with a named mechanism (a conditional claim or a lease, plus a unique key on schedule and scheduled time), and says why a crash mid-claim is safe" },
+    { id: "due-query", text: "Stores schedules durably with a precomputed next run time in UTC and an index that turns what is due now into a range scan" },
+    { id: "queue-idempotent", text: "Hands runs to workers through a queue with at-least-once delivery and gives each run a stable id the handler uses to make its side effects idempotent" },
+    { id: "lease-fencing", text: "Gives running attempts a lease renewed by heartbeats and a hard timeout, and fences results so a worker whose lease expired cannot overwrite the outcome" },
+    { id: "retries-dead", text: "Retries with capped exponential backoff and jitter, separates retryable from permanent failures, and ends in a dead state the tenant can see" },
+    { id: "catch-up", text: "States a catch-up policy for runs missed during downtime (coalesce, run all up to a bound, or skip) and an overlap policy for when the previous run is still going" },
+    { id: "time-zones", text: "Evaluates cron in the tenant's IANA time zone and states what happens to runs in the skipped and the repeated hour of a daylight saving change" },
+    { id: "fairness", text: "Stops one tenant's burst from delaying others with a specific mechanism, such as per-tenant concurrency caps and round-robin dispatch" },
+    { id: "history", text: "Sizes 90 days of run and attempt history and stores it so expiry is cheap, for example in time-partitioned tables" },
+    { id: "measure", text: "Names what to measure: trigger lag, start lag per tenant, lease expiries, dead runs and the age of the oldest due schedule" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+Each scheduled time produces one run in effect, starts within 60 s at p99, survives crashes and deploys, and one tenant cannot starve the rest. The average load is small; the top of the hour is the design problem.
+
+```text
+runs a day:  300,000 hourly * 24        =  7,200,000
+              50,000 every 5 min * 288   = 14,400,000
+             150,000 daily               =    150,000
+             total                       = about 21.75 million, or 252 a second on average
+
+due at minute 0:  300,000 hourly + 50,000 five-minute + assume 50,000 daily
+                  whose local midnight or 09:00 falls on this UTC hour  = 400,000
+slot time needed: 400,000 * 8 s                                          = 3,200,000 slot-seconds
+drain time:       3,200,000 / 20,000 slots                               = 160 s
+```
+
+So the 60 s target cannot hold for every run at minute 0 with this fleet, whatever the scheduler does. Either the fleet is roughly three times larger for two minutes an hour, or hourly schedules are spread. I would take that to the product manager with a proposal: schedules written as "every hour" get a stable offset inside the hour derived from a hash of the schedule id (the idea behind Jenkins' `H` cron symbol), while schedules that name an exact minute keep it. Until then, fair dispatch decides who waits.
+
+### Interface
+
+`POST /schedules` takes a cron expression, an IANA time zone such as `Europe/Berlin`, a task name, a payload, a catch-up policy and an overlap policy. `GET /schedules/{id}/runs` pages through history. Handlers receive `run_id` and `attempt` with every invocation.
+
+### Data model
+
+```sql
+CREATE TABLE schedules (
+  id bigint PRIMARY KEY, tenant_id bigint NOT NULL,
+  cron text NOT NULL, tz text NOT NULL,
+  next_run_at timestamptz NOT NULL, enabled boolean NOT NULL
+);
+CREATE INDEX schedules_due ON schedules (next_run_at) WHERE enabled;
+
+CREATE TABLE runs (
+  id bigint PRIMARY KEY, schedule_id bigint NOT NULL, tenant_id bigint NOT NULL,
+  scheduled_for timestamptz NOT NULL, state text NOT NULL,  -- ready, running, retry_wait, succeeded, dead
+  attempt int NOT NULL DEFAULT 0, lease_until timestamptz, next_attempt_at timestamptz,
+  UNIQUE (schedule_id, scheduled_for)
+);
+```
+
+`next_run_at` is precomputed in UTC whenever a schedule is created or fires, so "what is due" is a range scan on a partial index instead of evaluating 500,000 cron expressions every second.
+
+### Triggering once
+
+Three stateless scheduler replicas run the same loop. Each pass, in one transaction:
+
+```sql
+SELECT id, cron, tz, next_run_at FROM schedules
+WHERE enabled AND next_run_at <= now()
+ORDER BY next_run_at LIMIT 500 FOR UPDATE SKIP LOCKED;
+-- for each row: INSERT INTO runs (... scheduled_for = next_run_at) ON CONFLICT DO NOTHING
+--               UPDATE schedules SET next_run_at = <next fire time after it>
+```
+
+`SKIP LOCKED` lets replicas share the table without claiming the same rows. The insert and the advance of `next_run_at` commit together: a replica that dies before commit leaves the schedule untouched for another to claim, and one that dies after commit has already created the run. The unique key on `(schedule_id, scheduled_for)` is the backstop if anything else ever tries to create the same run. At 500 per transaction, the 400,000 burst is 800 transactions, a few seconds of work. See [consensus and coordination](/learn/distributed/consensus-and-coordination) for why a database constraint is a safer arbiter than a leader that thinks it is still the leader.
+
+### Architecture
+
+<ArchDiagram
+  title="From a due schedule to a finished run"
+  nodes={[
+    { id: "sched", label: "Scheduler (3 replicas)", kind: "service", col: 2, row: 1, note: "claim due rows" },
+    { id: "db", label: "Postgres", kind: "database", col: 2, row: 2, note: "schedules, runs" },
+    { id: "disp", label: "Fair dispatcher", kind: "service", col: 3, row: 2, note: "per-tenant caps" },
+    { id: "broker", label: "Work queue", kind: "queue", col: 4, row: 2 },
+    { id: "reaper", label: "Lease reaper", kind: "worker", col: 1, row: 2 },
+    { id: "workers", label: "Workers", kind: "worker", col: 4, row: 3, note: "20,000 slots" },
+  ]}
+  edges={[
+    { from: "sched", to: "db", label: "claim due", both: true },
+    { from: "db", to: "disp", label: "ready", both: true },
+    { from: "disp", to: "broker", label: "enqueue", style: "async" },
+    { from: "broker", to: "workers", label: "deliver", style: "async" },
+    { from: "workers", to: "db", label: "heartbeat, result" },
+    { from: "reaper", to: "db", label: "expire" },
+  ]}
+  steps={[
+    { title: "On-time run", text: "A replica claims the due schedule, creates the run and advances next_run_at in one transaction. The dispatcher releases it, a worker takes it, heartbeats while it runs, and records the result.", path: ["sched", "db", "disp", "broker", "workers", "db"] },
+    { title: "Worker dies", text: "Heartbeats stop and the lease lapses. The reaper moves the run to retry_wait, and the dispatcher releases it again later under the same run id.", path: ["reaper", "db", "disp", "broker", "workers"] },
+    { title: "Tenant burst", text: "One tenant has 40,000 ready runs. The dispatcher releases at most its cap at a time, so its backlog waits in Postgres, not in the queue in front of everyone else.", path: ["db", "disp", "broker"] },
+  ]}
+  caption="Postgres decides what exists; the queue only holds the next few seconds of work."
+/>
+
+### Workers, leases and fencing
+
+The queue delivers at least once, so a run can reach two workers. A worker starts an attempt with a conditional update: `SET state = 'running', attempt = attempt + 1, lease_until = now() + 2 min WHERE id = $run AND state = 'ready'`. Zero rows means someone else has it. It heartbeats every 30 s to extend the lease, and the result write includes `WHERE attempt = $mine`, so a worker that was paused past its lease (a long GC pause, a network split) cannot overwrite the newer attempt. The attempt number is the fencing token. Handlers use `run_id` as the idempotency key for their side effects, because a worker can finish the work and die before recording it. More in [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+
+Every task declares a hard timeout (two hours at most); the worker kills it and records a timeout failure.
+
+### Retries and the dead state
+
+Retryable failures wait 30 s, 2 min, 10 min, 1 h and 4 h, each with up to 20% jitter, then the run becomes `dead` and the tenant sees it with the last error. Handlers mark permanent failures (bad payload, revoked credentials) as non-retryable, which goes to `dead` at once. Background: [timeouts, retries and breakers](/learn/reliability/timeouts-retries-breakers).
+
+### Missed runs and overlaps
+
+After an outage, the scheduler finds schedules whose `next_run_at` is far in the past. The per-schedule catch-up policy decides: **coalesce** (default: one run for the newest missed time), **run all** (bounded to 24), or **skip**. The overlap policy covers a run still going when the next is due: **skip** (default, recorded as skipped in history), **queue one**, or **allow**.
+
+### Time zones and daylight saving
+
+Cron is evaluated in the schedule's IANA zone and converted to UTC for `next_run_at`. On the spring change, a 02:30 run in a zone that jumps from 02:00 to 03:00 has no local time; it runs at 03:00. On the autumn change, 01:30 happens twice; it runs once, at the first occurrence. Both rules are documented, because tenants will ask. When the time zone database is updated, a job recomputes `next_run_at` for schedules in the affected zones. See [time and ordering](/learn/distributed/time-and-ordering).
+
+### Fairness
+
+The dispatcher keeps the queue topped up with a few seconds of work. Each pass it walks the tenants with ready runs round robin and releases up to `min(cap - in_flight, 50)` for each, where the cap is the tenant's share of the 20,000 slots by plan. The largest tenant's 40,000 runs drain at its cap while a tenant with three runs starts them in the first pass. The [multi-tenancy lesson](/learn/security/multi-tenancy) covers the noisy-neighbour patterns in general.
+
+### History
+
+```text
+assume 300 B per run row plus attempts: 21.75 million * 300 B = 6.5 GB a day
+90 days                                                       = about 590 GB
+```
+
+Finished runs move to a `run_history` table partitioned by day, so expiry drops a partition. The hot `runs` table keeps only unfinished work and stays small.
+
+### What to measure
+
+Trigger lag (`scheduled_for` to run created), start lag at p99 per tenant, the age of the oldest due schedule, lease expiries per task, runs entering `dead`, and queue depth against the slot budget.
+
+### Where reasonable engineers differ
+
+- **A durable workflow engine** with built-in schedules (see [durable workflows](/learn/distributed/durable-workflows)) gives retries, timers and history for free, at the cost of running that engine.
+- **A single leader with a lease** is simpler to reason about than three claiming replicas, but a failover waits for the lease to expire and the next leader must still be fenced.
+- **Redis sorted sets keyed by due time** make the due query cheaper at much higher scale, with Postgres kept as the source of truth.
+
+Watch the queue behave as utilisation nears one in the [queue lab](/labs/queue).
+
+</ModelAnswer>

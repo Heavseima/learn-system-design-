@@ -1,0 +1,437 @@
+export const reviewed = "2026-12";
+
+Product wants member pricing: members pay 10% less than the standard total. The obvious design is a `PricingStrategy` interface with two implementations, and you write both in ten minutes. Then the order service refuses to start, with `required a single bean, but 2 were found`.
+
+This lesson explains the container that produced that message, so you can predict its decisions instead of fighting them. You will add the two strategies to the order service from [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), see the failure for real, fix it three ways and know when each fix is right. Along the way: stereotypes and `@Bean` methods, constructor injection, scopes and the scoped-proxy catch, lifecycle callbacks and what current Spring does with circular dependencies. Written against Spring Boot 4.2 (Spring Framework 7.1) and Java 25.
+
+## Inversion of control, before and after
+
+Before: `OrderService` builds its own collaborator with `private final OrderRepository orders = new InMemoryOrderRepository();`. The service now decides which repository exists, a test cannot substitute a fake without reflection, and when the JPA repository arrives every `new` has to change.
+
+After: the service declares what it needs in its constructor (`public OrderService(OrderRepository orders)`) and something else decides what to pass. That reversal is **inversion of control**, and passing collaborators in is **dependency injection**. In a Spring application the something else is the `ApplicationContext`: it reads bean definitions, works out from constructor parameters which bean needs which, creates them in dependency order, and keeps each one for the life of the application. [How Spring Boot works](/learn/spring-core/how-spring-boot-works) shows where those definitions come from at startup.
+
+## Declaring beans: stereotypes and @Bean methods
+
+There are two ways to tell the container about a bean. Annotate your own class with a **stereotype**, and component scanning finds it:
+
+| Annotation | Use it for | Extra behaviour |
+| --- | --- | --- |
+| `@Component` | Any Spring-managed class with no better name | None |
+| `@Service` | Classes holding business rules | None; it documents intent |
+| `@Repository` | Data access classes | With a persistence starter, persistence exceptions are translated into Spring's `DataAccessException` hierarchy |
+| `@Controller`, `@RestController` | Web request handlers | Registered with Spring MVC's handler mapping |
+| `@Configuration` | Classes whose `@Bean` methods define other beans | Proxied, so one `@Bean` method calling another gets the shared instance |
+
+Or write a **`@Bean` method** in a `@Configuration` class, when the type is not yours (you cannot annotate `java.time.Clock`) or when construction takes logic. In `ClockConfig.java`:
+
+```java
+package com.example.orders;
+
+import java.time.Clock;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+class ClockConfig {
+
+    @Bean
+    Clock clock() {
+        return Clock.systemUTC();
+    }
+}
+```
+
+Any bean can now take a `Clock` in its constructor, and a test can pass `Clock.fixed(...)`. The method name becomes the bean name (`clock`); a stereotype's bean name is the class name with a lower-case first letter unless you give one, as in `@Component("member")`.
+
+## Constructor injection, and why fields hurt
+
+The exemplar already uses the right default: one constructor, `final` fields, no `@Autowired`. When a class has a single constructor, Spring uses it. What that buys over `@Autowired` on a field:
+
+- **The object is never half-built.** It cannot exist without its dependencies, and `final` stops them changing later.
+- **Tests need no Spring.** `new OrderService(new InMemoryOrderRepository())` works in a plain unit test. With field injection the field is `null` there, and the first call throws `NullPointerException`.
+- **Too many dependencies show.** A constructor with eight parameters is visibly a class doing too much; eight annotated fields look tidy.
+- **Cycles fail fast.** Two classes that need each other through constructors cannot both be created first, so startup stops and names the cycle.
+
+Field injection still works, and you will find it in older code. Setter injection is for the rare optional dependency.
+
+## When two beans match one injection point
+
+Here is the member pricing change. The interface, in `PricingStrategy.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+
+public interface PricingStrategy {
+
+    BigDecimal price(Order order);
+}
+```
+
+The standard rule, in `StandardPricing.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+
+import org.springframework.stereotype.Component;
+
+@Component("standard")
+class StandardPricing implements PricingStrategy {
+
+    @Override
+    public BigDecimal price(Order order) {
+        return order.total();
+    }
+}
+```
+
+The member rule, in `MemberPricing.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+import org.springframework.stereotype.Component;
+
+@Component("member")
+class MemberPricing implements PricingStrategy {
+
+    private static final BigDecimal RATE = new BigDecimal("0.90");
+
+    @Override
+    public BigDecimal price(Order order) {
+        return order.total().multiply(RATE).setScale(2, RoundingMode.HALF_UP);
+    }
+}
+```
+
+When `OrderService` asks for a `PricingStrategy`, the container finds two candidates. It resolves an injection point in this order: by type; if several match, a `@Qualifier` on the parameter; then a bean marked `@Primary`; then a bean whose name equals the parameter name. If that still leaves more than one, startup fails. You have three fixes, and they mean different things:
+
+| Fix | Where it goes | What it says | Use it when |
+| --- | --- | --- | --- |
+| `@Primary` | On one implementation | This is the default everywhere | One implementation is normal and the other is for special cases |
+| `@Qualifier("member")` | On the injection point | This consumer wants that one | Different consumers need different implementations |
+| `Map<String, PricingStrategy>` or `List<PricingStrategy>` | On the injection point | Give me all of them | The choice is made at runtime, per request or per customer |
+
+Matching by parameter name also works (a parameter called `member` gets the `member` bean) but nothing on the page says it is happening, and renaming the parameter changes the behaviour. Prefer an explicit qualifier.
+
+<Callout kind="decision">
+A strategy chosen by data (the customer's plan, a tenant setting) belongs in a map, not behind a qualifier. A qualifier fixes the choice when the application starts; a map defers it to the request.
+</Callout>
+
+## The bean graph of the order service
+
+With the map fix applied, this is what the container builds:
+
+<ArchDiagram
+  title="Beans in the order service and who needs whom"
+  nodes={[
+    { id: "dispatcher", label: "DispatcherServlet", kind: "gateway", col: 1, row: 2, note: "auto-configured" },
+    { id: "controller", label: "OrderController", kind: "service", col: 2, row: 2 },
+    { id: "service", label: "OrderService", kind: "service", col: 3, row: 2, note: "singleton" },
+    { id: "repo", label: "InMemoryOrderRepository", kind: "database", col: 4, row: 1, note: "@Repository" },
+    { id: "standard", label: "StandardPricing", kind: "worker", col: 4, row: 2, note: "bean name: standard" },
+    { id: "member", label: "MemberPricing", kind: "worker", col: 4, row: 3, note: "bean name: member" },
+    { id: "json", label: "JsonMapper", kind: "worker", col: 2, row: 4, note: "auto-configured" },
+  ]}
+  edges={[
+    { from: "dispatcher", to: "controller", label: "invokes" },
+    { from: "controller", to: "service", label: "injects" },
+    { from: "service", to: "repo", label: "injects", via: "v" },
+    { from: "service", to: "standard", label: "map" },
+    { from: "service", to: "member", label: "map", via: "v" },
+    { from: "dispatcher", to: "json", label: "converts JSON", via: "v" },
+  ]}
+  steps={[
+    { title: "Creation order", text: "The container creates beans with no dependencies first, then the beans that need them: the repository and both strategies, then OrderService, then the controller. DispatcherServlet comes from auto-configuration.", path: ["repo", "service", "controller", "dispatcher"] },
+    { title: "The ambiguity", text: "With a single PricingStrategy parameter, both strategies match by type and nothing narrows the choice, so OrderService cannot be created and neither can the controller that needs it.", path: ["standard", "service", "member"] },
+    { title: "Choosing per request", text: "With a map, OrderService receives both beans keyed by name and picks one for each call from the plan the client sent.", path: ["dispatcher", "controller", "service", "member"] },
+  ]}
+  caption="Every arrow is a constructor parameter. A failure to satisfy one stops every bean upstream of it."
+/>
+
+## Scopes: how long a bean lives
+
+Every bean so far is a **singleton**: one instance per application context, shared by every request on every Tomcat worker thread. That is the default because most beans are stateless. It also means a mutable field on a singleton is shared state: a `private BigDecimal lastQuoted` written during one request is read by another, with no synchronisation. Keep singletons stateless, or make their state thread-safe like the exemplar's `ConcurrentSkipListMap`.
+
+| Scope | Lifetime | Typical use | Who calls `@PreDestroy` |
+| --- | --- | --- | --- |
+| `singleton` (default) | The application context | Services, repositories, controllers, clients | The container, at shutdown |
+| `prototype` | Each time it is requested from the container | Stateful helpers with a short life | Nobody; you own it |
+| `request` | One HTTP request | Per-request context such as the caller's identity or a trace id | The container, at the end of the request |
+| `session` | One HTTP session | Server-side session state, rarely needed in stateless APIs | The container, when the session ends |
+
+The catch is mixing them. Injection happens once, when the singleton is built:
+
+- A **prototype** injected into a singleton's constructor is created once and then shared, which is usually not what the author meant. Inject `ObjectProvider<T>` and call `getObject()` each time you need a fresh instance.
+- A **request**-scoped bean declared with a plain `@Scope("request")` and injected into a singleton fails at startup, because no request exists yet: `Scope 'request' is not active for the current thread; consider defining a scoped proxy for this bean if you intend to refer to it from a singleton`. Declare it with `@RequestScope`, which defaults to a class-based proxy. The singleton then holds a proxy (its class name ends in `$$SpringCGLIB$$0`) that looks up the current request's instance on every call.
+
+## Lifecycle callbacks and startup order
+
+After the constructor runs and dependencies are set, the container calls a method annotated `@PostConstruct`; at shutdown it calls `@PreDestroy`. Both come from `jakarta.annotation`, which the web starter brings. In `StartupReport.java`:
+
+```java
+package com.example.orders;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+
+@Component
+class StartupReport {
+
+    private static final Logger log = LoggerFactory.getLogger(StartupReport.class);
+
+    private final OrderService orders;
+
+    StartupReport(OrderService orders) {
+        this.orders = orders;
+    }
+
+    @PostConstruct
+    void ready() {
+        log.info("Order service wired, {} orders in store", orders.count());
+    }
+
+    @PreDestroy
+    void stopping() {
+        log.info("Stopping with {} orders in store", orders.count());
+    }
+}
+```
+
+`@PostConstruct` runs before Tomcat starts accepting connections, so keep it short: a slow call here delays every deploy. Order between beans follows dependencies (a bean is ready before anything that injects it) and destruction runs in reverse. For components that must start after every singleton exists and stop gracefully, such as a message listener container, implement `SmartLifecycle`: its `start()` runs once the context is refreshed, ordered by `getPhase()`, and its `stop()` runs in reverse phase order at shutdown. Boot starts the embedded web server the same way. Prototype beans never get `@PreDestroy`: the container hands them out and forgets them.
+
+## Circular dependencies
+
+If `OrderService` needs `Invoicing` and `Invoicing` needs `OrderService`, Spring Boot refuses to start. Circular references have been prohibited by default since Boot 2.6, and in Boot 4.2 the failure analysis draws the cycle:
+
+```text
+The dependencies of some of the beans in the application context form a cycle:
+
+┌─────┐
+|  invoicing defined in file [.../target/classes/com/example/orders/Invoicing.class]
+↑     ↓
+|  orderService defined in file [.../target/classes/com/example/orders/OrderService.class]
+└─────┘
+```
+
+Setting `spring.main.allow-circular-references=true` lets a cycle through field or setter injection start, by handing one bean a reference to the other before it is fully initialised. A cycle through constructors still fails with the same report, because neither object can be built first. The real fix is structural: the shared logic usually belongs in a third bean that both depend on, or one direction should become an event.
+
+<Callout kind="failure">
+Turning on `allow-circular-references` to get a release out converts a startup failure into a bean that can be used before its `@PostConstruct` has run. Treat the property as a temporary bridge with a ticket, never a setting.
+</Callout>
+
+## Hands-on
+
+Start from the finished order service of [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), in `com.example.orders`. Use `./mvnw spring-boot:run` to start it and stop it with Ctrl+C between steps.
+
+1. Add `PricingStrategy.java`, `StandardPricing.java` and `MemberPricing.java` from the ambiguity section.
+
+2. In `OrderService.java`, add `import java.math.BigDecimal;`, then replace the field and constructor with these members, which also add a `price` method:
+
+```java
+    private final OrderRepository orders;
+    private final PricingStrategy pricing;
+
+    public OrderService(OrderRepository orders, PricingStrategy pricing) {
+        this.orders = orders;
+        this.pricing = pricing;
+    }
+
+    public Optional<BigDecimal> price(long id) {
+        return orders.findById(id).map(pricing::price);
+    }
+```
+
+3. In `OrderController.java`, add `import java.math.BigDecimal;` and this method after `get`. `ResponseEntity.of` turns an empty `Optional` into a 404:
+
+```java
+    @GetMapping("/{id}/price")
+    public ResponseEntity<BigDecimal> price(@PathVariable long id) {
+        return ResponseEntity.of(orders.price(id));
+    }
+```
+
+4. Start the service. It fails (paths shortened):
+
+```text
+***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Parameter 1 of constructor in com.example.orders.OrderService required a single bean, but 2 were found:
+	- member: defined in file [.../target/classes/com/example/orders/MemberPricing.class]
+	- standard: defined in file [.../target/classes/com/example/orders/StandardPricing.class]
+
+This may be due to missing parameter name information
+
+Action:
+
+Consider marking one of the beans as @Primary, updating the consumer to accept multiple beans, or using @Qualifier to identify the bean that should be consumed
+```
+
+The hint about parameter names refers to the name-matching fallback; the Boot parent already compiles with `-parameters`, and no parameter here is called `standard` or `member`.
+
+5. **Fix one, `@Primary`.** Add `@Primary` (from `org.springframework.context.annotation`) above `@Component("standard")` in `StandardPricing.java`. Start the service, create an order and price it:
+
+```bash
+curl -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl localhost:8080/orders/1/price
+```
+
+The second call prints `25.00`.
+
+6. **Fix two, `@Qualifier`.** Remove `@Primary`. In `OrderService.java`, import `org.springframework.beans.factory.annotation.Qualifier` and change the constructor parameter to `@Qualifier("member") PricingStrategy pricing`. Restart and repeat both calls: the price is now `22.50`.
+
+7. **Fix three, a map.** Remove the qualifier and its import, add `import java.util.Map;`, and replace the fields, the constructor and the `price` method of `OrderService.java` with:
+
+```java
+    private final OrderRepository orders;
+    private final Map<String, PricingStrategy> pricing;
+
+    public OrderService(OrderRepository orders, Map<String, PricingStrategy> pricing) {
+        this.orders = orders;
+        this.pricing = pricing;
+    }
+
+    public Optional<BigDecimal> price(long id, String plan) {
+        PricingStrategy strategy = pricing.get(plan);
+        if (strategy == null) {
+            throw new IllegalArgumentException("Unknown plan " + plan + ", expected one of " + pricing.keySet());
+        }
+        return orders.findById(id).map(strategy::price);
+    }
+```
+
+Spring fills the map with every `PricingStrategy` bean, keyed by bean name. In `OrderController.java`, replace the `price` method:
+
+```java
+    @GetMapping("/{id}/price")
+    public ResponseEntity<BigDecimal> price(@PathVariable long id,
+                                            @RequestParam(defaultValue = "standard") String plan) {
+        return ResponseEntity.of(orders.price(id, plan));
+    }
+```
+
+8. Restart, create the order again, and price it three ways:
+
+```bash
+curl localhost:8080/orders/1/price
+curl 'localhost:8080/orders/1/price?plan=member'
+curl 'localhost:8080/orders/1/price?plan=gold'
+```
+
+```text
+25.00
+22.50
+{"timestamp":"2026-12-05T18:01:33.477Z","status":500,"error":"Internal Server Error","path":"/orders/1/price"}
+```
+
+The log shows `java.lang.IllegalArgumentException: Unknown plan gold, expected one of [member, standard]`. An unknown plan is the client's mistake, so it should be a 400; [Validation and error handling](/learn/spring-core/validation-and-error-handling) maps exceptions like this one to problem responses.
+
+## Common mistakes
+
+**Two implementations, no decision.** Symptom: `required a single bean, but 2 were found`, often after a library adds a bean of a type you already define. Fix: `@Primary`, `@Qualifier` or a collection, chosen by the table above.
+
+**A component outside the scanned packages.** Symptom: `Parameter 0 of constructor in com.example.orders.OrderService required a bean of type 'com.example.orders.OrderRepository' that could not be found.` Fix: move the class below the application class's package, or register it with a `@Bean` method.
+
+**Mutable state in a singleton.** Symptom: wrong values under load and never in tests, such as one customer's total appearing in another's response. Fix: keep request data in local variables and parameters; if a bean must hold state, use thread-safe types.
+
+**Prototype expected, singleton delivered.** Symptom: a prototype bean's constructor log line appears once at startup and never again, and its state leaks between requests. Fix: inject `ObjectProvider<T>` and call `getObject()` per use.
+
+**Request scope without a proxy.** Symptom: `ScopeNotActiveException: Error creating bean with name 'requestInfo': Scope 'request' is not active for the current thread` at startup. Fix: `@RequestScope`, or `@Scope(value = "request", proxyMode = ScopedProxyMode.TARGET_CLASS)`.
+
+**Calling a method on `this` and expecting Spring behaviour.** Symptom: `@Transactional` or `@Cacheable` on a method has no effect when another method of the same class calls it. Spring adds that behaviour in a proxy around the bean, and a call on `this` never passes through the proxy. [Transactions in Spring](/learn/spring-data/transactions-in-spring) covers the fix.
+
+## Checklist
+
+- [ ] Every bean uses constructor injection with `final` fields; no `@Autowired` fields in new code.
+- [ ] Each interface with several implementations has an explicit rule: `@Primary`, a qualifier, or a collection.
+- [ ] No qualifier relies on a parameter name matching a bean name.
+- [ ] Singletons hold no per-request mutable state, or hold it in thread-safe structures.
+- [ ] Every non-singleton scope is deliberate, and request- or session-scoped beans used from singletons are proxied.
+- [ ] `@PostConstruct` methods are fast and do no remote calls that can hang startup.
+- [ ] `spring.main.allow-circular-references` is not set, or is set with a dated ticket to remove it.
+- [ ] Third-party objects (clocks, clients, mappers) come from `@Bean` methods so tests can replace them.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "OrderService's constructor takes PricingStrategy member, with no qualifier. StandardPricing and MemberPricing are beans named standard and member, neither @Primary. What happens at startup?",
+      options: [
+        "It fails with required a single bean, but 2 were found",
+        "It starts and injects MemberPricing, because the parameter name matches the bean name",
+        "It starts and injects whichever bean was scanned first",
+        "It starts and injects a list containing both",
+      ],
+      answer: 1,
+      why: "After type, qualifier and @Primary, Spring falls back to matching the parameter name against bean names, which needs -parameters (the Boot parent sets it). It works, but renaming the parameter silently changes behaviour, which is why an explicit qualifier is better.",
+    },
+    {
+      q: "A singleton @Service has a field private Order lastPlaced that place() writes and a later method reads. Tests pass. What do you expect in production?",
+      options: [
+        "Nothing; each request gets its own service instance",
+        "A startup failure, because singletons cannot have mutable fields",
+        "Requests on different Tomcat threads overwrite and read each other's value",
+        "A ConcurrentModificationException on the first concurrent request",
+      ],
+      answer: 2,
+      why: "One instance serves every thread, so the field is shared state with no synchronisation. Nothing fails loudly; values simply cross between requests under load.",
+    },
+    {
+      q: "A singleton controller takes, in its constructor, a bean declared with @Component and a plain request scope (no proxy mode). What do you see?",
+      options: [
+        "Startup fails: Scope 'request' is not active for the current thread",
+        "It starts, and every request sees the same instance",
+        "It starts, and each request gets a fresh instance",
+        "A 500 on the first request",
+      ],
+      answer: 0,
+      why: "The controller is built at startup, outside any request, and a plain request scope has no proxy to defer the lookup. @RequestScope adds a class-based proxy, which is what makes the per-request behaviour in the third option work.",
+    },
+    {
+      q: "Two services inject each other through their constructors. Someone sets spring.main.allow-circular-references=true. What happens?",
+      options: [
+        "Startup succeeds; Spring injects an early reference into one of them",
+        "Startup still fails, because neither object can be constructed before the other",
+        "Startup succeeds but one of the fields is null",
+        "Spring creates a lazy proxy for one of them automatically",
+      ],
+      answer: 1,
+      why: "The property lets Spring pass an early reference to a bean that is already constructed, which only helps with field or setter injection. With constructors there is no constructed object to hand over.",
+    },
+    {
+      q: "Pricing must depend on the customer's plan, sent with each request. Which injection fits?",
+      options: [
+        "@Primary on the most common strategy",
+        "@Qualifier on the constructor parameter",
+        "A prototype-scoped strategy",
+        "Map<String, PricingStrategy>, selecting by plan at call time",
+      ],
+      answer: 3,
+      why: "@Primary and @Qualifier fix one implementation when the bean is created. A map keeps every implementation available and lets the service pick per call. Scope does not change which implementation is chosen.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Dependency injection](https://docs.spring.io/spring-framework/reference/core/beans/dependencies/factory-collaborators.html), Spring Framework reference. Constructor and setter injection, the resolution process and circular dependencies.
+- [Fine-tuning autowiring with qualifiers](https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-qualifiers.html) and [with @Primary](https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-primary.html), Spring Framework reference. Every way to narrow a match, including collections.
+- [Bean scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html), Spring Framework reference. Singleton, prototype and web scopes, and scoped proxies.
+- [Customizing the nature of a bean](https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html), Spring Framework reference. Lifecycle callbacks, `SmartLifecycle` phases and shutdown.
+- [SpringApplication](https://docs.spring.io/spring-boot/reference/features/spring-application.html), Spring Boot reference. Startup failures, failure analysers and the `spring.main.*` settings, including circular references.

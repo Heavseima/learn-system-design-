@@ -1,0 +1,426 @@
+export const reviewed = "2026-12";
+
+The company has adopted an identity provider, and the security review for the order service now says: no passwords in the service, accept the access tokens the identity provider issues, and make sure a token minted for the billing API cannot be replayed against orders. The mobile app, the admin console and a nightly batch job will all call the API with those tokens.
+
+By the end you will have the order service validating real tokens from a Keycloak server running in Docker: 401 for no token, a tampered one or an expired one, 403 for a token without the right scope, 200 for a good one, and a test suite that checks all of it without a running Keycloak. Written against Spring Boot 4.2, Spring Security 7.2 and Keycloak 26.8.2 on Java 25. It replaces the HTTP Basic setup from [Spring Security fundamentals](/learn/spring-production/spring-security-fundamentals), which itself starts from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
+
+## Who does what in OAuth 2
+
+OAuth 2 splits the work between four roles, and the order service plays exactly one of them.
+
+- **Resource owner**: the user whose orders these are.
+- **Client**: the mobile app, the admin console, the batch job. It obtains a token and sends it.
+- **Authorization server**: Keycloak, Okta, Entra ID, Auth0. It authenticates users, applies consent and policy, and issues tokens.
+- **Resource server**: your API. It receives a token on every request, validates it, and decides what the caller may do.
+
+Being a resource server is a small, well-defined job: no login pages, no passwords, no refresh tokens, no sessions. Logging a user in happens at the client. A browser app or mobile app runs the authorization code flow with PKCE (RFC 7636), often through a backend-for-frontend or [a gateway](/learn/spring-microservices/gateway-discovery-and-config) that holds the tokens; a machine client such as the batch job uses the client credentials grant. Either way the API sees the same thing, an `Authorization: Bearer` header. [Authentication](/learn/security/authentication) covers the flows and the choice between sessions and tokens at the design level.
+
+## What is inside an access token, and what validating it means
+
+A JWT is three base64url parts separated by dots: a header, a set of claims and a signature. Decoded and abridged, the claims of a token from this lesson's Keycloak look like this:
+
+```json
+{
+  "exp": 1796493949,
+  "iat": 1796493829,
+  "iss": "http://localhost:8180/realms/shop",
+  "aud": "orders-api",
+  "sub": "25f7c029-1be1-44f9-8b1b-bd11b50a4b25",
+  "azp": "orders-cli",
+  "scope": "orders.read",
+  "roles": ["ADMIN"]
+}
+```
+
+The header carries `"alg":"RS256"` and a `kid`, the id of the key that signed it. Validation is four checks, and the token is rejected if any fails:
+
+1. **Signature.** Look up the public key named by `kid` in the issuer's JSON Web Key Set (JWKS) and verify the signature. Anyone can read a JWT; only the authorization server can produce one that verifies.
+2. **Issuer.** `iss` must equal the issuer you trust, character for character.
+3. **Lifetime.** `exp` must be in the future and `nbf`, if present, in the past, allowing for clock skew.
+4. **Audience.** `aud` must name this API. Without this check, a valid token issued for any other API at the same authorization server works here too.
+
+Spring Security, given an `issuer-uri`, does the first three for you. It discovers the JWKS location from the issuer's metadata endpoint on the first request that carries a token, caches the key set in memory for five minutes, checks `iss`, and checks `exp` and `nbf` with a 60-second clock skew. **It does not check `aud` unless you configure it.** That is the line to add on day one.
+
+<SequenceDiagram
+  title="A client calls the order service with a JWT"
+  actors={["Batch job", "Keycloak", "Order service"]}
+  messages={[
+    { from: "Batch job", to: "Keycloak", label: "POST /token, client credentials" },
+    { from: "Keycloak", to: "Batch job", label: "JWT, expires in 120 s", kind: "reply" },
+    { from: "Batch job", to: "Order service", label: "GET /orders/1, Bearer JWT" },
+    { from: "Order service", to: "Keycloak", label: "discovery and JWKS, first time" },
+    { from: "Keycloak", to: "Order service", label: "public keys, cached 5 min", kind: "reply" },
+    { from: "Order service", to: "Order service", label: "verify signature, iss, exp, aud" },
+    { from: "Order service", to: "Batch job", label: "200 order", kind: "reply" },
+    { note: "Three minutes later: exp plus 60 s of clock skew has passed. Keycloak is not consulted." },
+    { from: "Batch job", to: "Order service", label: "GET /orders/1, same JWT" },
+    { from: "Order service", to: "Batch job", label: "401 invalid_token, Jwt expired", kind: "fail" },
+    { from: "Batch job", to: "Keycloak", label: "POST /token" },
+    { from: "Keycloak", to: "Batch job", label: "new JWT", kind: "reply" },
+  ]}
+  caption="After the first request the order service validates tokens on its own, with keys it already holds. That is what makes JWTs fast, and why they cannot be revoked."
+/>
+
+## Configuring the resource server
+
+In Spring Boot 4 the starter is `spring-boot-starter-security-oauth2-resource-server`; the old `spring-boot-starter-oauth2-resource-server` still resolves but its POM marks it deprecated in favour of the new name. Two properties do the work, in `application.properties`:
+
+```properties
+spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8180/realms/shop
+spring.security.oauth2.resourceserver.jwt.audiences=orders-api
+```
+
+`issuer-uri` drives discovery and the issuer check. `audiences` adds a validator that rejects any token whose `aud` does not contain `orders-api`. Discovery is lazy, so the service starts even when Keycloak is down; the first request with a token pays for the lookup.
+
+Replace `SecurityConfig.java` from the previous lesson. The first block swaps `httpBasic` for `oauth2ResourceServer` and writes the URL rules in terms of scopes:
+
+```java
+package com.example.orders;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+@EnableMethodSecurity
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/error").permitAll()
+                .requestMatchers(HttpMethod.DELETE, "/orders/**").hasAuthority("SCOPE_orders.delete")
+                .requestMatchers("/orders/**").hasAuthority("SCOPE_orders.read")
+                .anyRequest().denyAll())
+            .oauth2ResourceServer(rs -> rs.jwt(Customizer.withDefaults()))
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .csrf(csrf -> csrf.disable())
+            .cors(Customizer.withDefaults());
+        return http.build();
+    }
+```
+
+`oauth2ResourceServer` adds `BearerTokenAuthenticationFilter` where `BasicAuthenticationFilter` used to be. It reads the header, hands the token to a `JwtDecoder` (Nimbus, configured from the properties), and on success stores a `JwtAuthenticationToken` in the security context. CSRF can be off with a clear conscience here: browsers never attach a bearer header on their own.
+
+Spring Security 7.2 also registers an `OAuth2ProtectedResourceMetadataFilter`, which serves `/.well-known/oauth-protected-resource` (RFC 9728) and points to it in every `WWW-Authenticate` challenge, so a client can discover how to get a token.
+
+## Mapping scopes and claims to authorities
+
+By default, each value in the `scope` (or `scp`) claim becomes an authority with a `SCOPE_` prefix: `"scope": "orders.read"` gives `SCOPE_orders.read`, which is what the URL rules check. Scopes describe what the *client* was allowed to ask for. Roles describe what the *user* may do, and authorization servers put them in their own claims (`roles` here, `realm_access.roles` in a default Keycloak token, `groups` in others).
+
+The previous lesson's `@PreAuthorize("hasRole('ADMIN')")` on `OrderService.delete` still needs `ROLE_ADMIN`, so the second block of `SecurityConfig.java` maps the `roles` claim as well and closes the class:
+
+```java
+    private static final JwtGrantedAuthoritiesConverter SCOPES = new JwtGrantedAuthoritiesConverter();
+
+    @Bean
+    JwtAuthenticationConverter jwtAuthenticationConverter() {
+        var converter = new JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(SecurityConfig::authorities);
+        return converter;
+    }
+
+    static Collection<GrantedAuthority> authorities(Jwt jwt) {
+        Collection<GrantedAuthority> authorities = new ArrayList<>(SCOPES.convert(jwt));
+        List<String> roles = jwt.getClaimAsStringList("roles");
+        if (roles != null) {
+            roles.forEach(role -> authorities.add(new SimpleGrantedAuthority("ROLE_" + role)));
+        }
+        return authorities;
+    }
+}
+```
+
+The resource server configurer picks up a `JwtAuthenticationConverter` bean on its own. The mapping lives in a static method so the tests below can reuse it. With a token carrying both scopes, the debug log shows the result: `Granted Authorities=[FactorGrantedAuthority [authority=FACTOR_BEARER, ...], SCOPE_orders.delete, SCOPE_orders.read, ROLE_ADMIN]`. The `FACTOR_BEARER` entry is Spring Security 7's record of how the caller authenticated, used by its multi-factor support; your rules can ignore it. A DELETE now needs both the scope at the URL layer and the role at the method layer, which is the usual shape: the client must be allowed to ask, and the user must be allowed to do it. [Authorization](/learn/security/authorization) goes further into roles, attributes and relationships.
+
+## Opaque tokens, lifetimes and revocation
+
+A JWT can be validated without calling anyone, which is its strength and its limit. The alternative is an opaque token, a random string that only the authorization server can interpret, checked by calling its introspection endpoint (RFC 7662). Spring supports both; for opaque tokens you set `spring.security.oauth2.resourceserver.opaquetoken.introspection-uri`, `client-id` and `client-secret`, and call `rs.opaqueToken(...)` instead of `rs.jwt(...)`.
+
+| | JWT, validated locally | Opaque token, introspected |
+| --- | --- | --- |
+| Cost per request | Signature check in memory | An HTTP call to the authorization server |
+| Authorization server down | Existing tokens keep working | Every request fails |
+| Revocation | Not until `exp`; needs a denylist to do better | Immediate, the next introspection says inactive |
+| Token contents | Readable by anyone holding it | Nothing to read |
+| Typical lifetime | Minutes | Can be longer, since revocation works |
+
+Because a JWT cannot be recalled, its lifetime *is* your revocation delay. If a token leaks or an employee is removed, the token keeps working until `exp` plus the clock skew. Keycloak's default access token lifespan is five minutes; this lesson's realm sets two so you can watch one expire. Keep access tokens short and let clients use refresh tokens, which the authorization server can revoke.
+
+<Callout kind="failure">
+Do not issue your own tokens from a hand-written filter: a login endpoint that signs a JWT with a secret from `application.properties`, and a `OncePerRequestFilter` that parses it. Teams that do this end up owning key rotation, algorithm confusion, revocation, clock skew and the audit trail, usually after an incident shows they were missing. An authorization server does that job, and Spring Authorization Server exists if you must run one yourself.
+</Callout>
+
+## Testing secured endpoints
+
+`spring-security-test` provides a `jwt()` request post-processor for MockMvc. It puts a `JwtAuthenticationToken` straight into the security context, so no token is signed, no decoder runs and no Keycloak is needed. Create `src/test/java/com/example/orders/OrderSecurityTest.java`:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpStatus;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class OrderSecurityTest {
+
+    @Autowired
+    MockMvcTester mvc;
+
+    @Test
+    void readWithoutTokenIsUnauthorized() {
+        assertThat(mvc.get().uri("/orders/1")).hasStatus(HttpStatus.UNAUTHORIZED);
+    }
+```
+
+The rest of the class builds tokens from claims and maps them with the same `SecurityConfig.authorities` the application uses:
+
+```java
+    @Test
+    void readWithReadScopeReachesTheController() {
+        assertThat(mvc.get().uri("/orders/1")
+                .with(jwt().jwt(j -> j.claim("scope", "orders.read"))
+                        .authorities(SecurityConfig::authorities)))
+                .hasStatus(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    void deleteWithDeleteScopeButNoRoleIsForbidden() {
+        assertThat(mvc.delete().uri("/orders/1")
+                .with(jwt().jwt(j -> j.claim("scope", "orders.delete"))
+                        .authorities(SecurityConfig::authorities)))
+                .hasStatus(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void deleteWithDeleteScopeAndAdminRoleIsAllowed() {
+        assertThat(mvc.delete().uri("/orders/1")
+                .with(jwt().jwt(j -> j.claim("scope", "orders.delete").claim("roles", List.of("ADMIN")))
+                        .authorities(SecurityConfig::authorities)))
+                .hasStatus(HttpStatus.NOT_FOUND);
+    }
+}
+```
+
+A 404 means the request got through security and the controller ran; there is simply no order 1. The second test passes the URL rule and is stopped by `@PreAuthorize`, because no `ROLE_ADMIN` was mapped. Without `.authorities(...)`, `jwt()` computes authorities from the scope claim only, so the third test would fail with 403: pass your mapping explicitly. These tests check your rules, not token validation; the Keycloak run below checks that.
+
+## Hands-on
+
+Start from the order service as the previous lesson left it, with `SecurityConfig`, `CorsConfig` and `@PreAuthorize` on `OrderService.delete`. You need JDK 25, Docker and `curl`.
+
+1. In `pom.xml`, replace `spring-boot-starter-security` with the resource server starter, and `spring-boot-starter-security-test` with its test companion:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security-oauth2-resource-server-test</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+2. Describe the realm for Keycloak to import: a confidential client `orders-cli` for the batch job, a default `orders.read` scope, an optional `orders.delete` scope, an audience mapper that adds `orders-api` to `aud`, and an `ADMIN` realm role on the client's service account, emitted as a `roles` claim. Create `keycloak/shop-realm.json` in the project directory (the secret is a lab value):
+
+```json
+{
+  "realm": "shop",
+  "enabled": true,
+  "accessTokenLifespan": 120,
+  "roles": { "realm": [{ "name": "ADMIN" }] },
+  "clientScopes": [
+    { "name": "orders.read", "protocol": "openid-connect" },
+    { "name": "orders.delete", "protocol": "openid-connect" }
+  ],
+  "clients": [{
+    "clientId": "orders-cli",
+    "secret": "orders-cli-secret",
+    "publicClient": false,
+    "standardFlowEnabled": false,
+    "serviceAccountsEnabled": true,
+    "defaultClientScopes": ["orders.read"],
+    "optionalClientScopes": ["orders.delete"],
+    "protocolMappers": [
+      { "name": "audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+        "config": { "included.custom.audience": "orders-api", "access.token.claim": "true" } },
+      { "name": "roles", "protocol": "openid-connect", "protocolMapper": "oidc-usermodel-realm-role-mapper",
+        "config": { "claim.name": "roles", "multivalued": "true", "access.token.claim": "true" } }
+    ]
+  }],
+  "users": [{
+    "username": "service-account-orders-cli",
+    "enabled": true,
+    "serviceAccountClientId": "orders-cli",
+    "realmRoles": ["ADMIN"]
+  }]
+}
+```
+
+3. Start Keycloak in development mode on port 8180, importing the realm, and wait for `Realm 'shop' imported` and `Listening on: http://0.0.0.0:8080` in the log:
+
+```bash
+docker run -d --name keycloak -p 127.0.0.1:8180:8080 -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin -v "$PWD/keycloak:/opt/keycloak/data/import:ro" quay.io/keycloak/keycloak:26.8.2 start-dev --import-realm
+docker logs -f keycloak
+```
+
+4. Add the two properties and the new `SecurityConfig.java` (both blocks) from the sections above, and the test class. Run the tests, which do not need Keycloak, then start the service:
+
+```bash
+./mvnw test
+./mvnw spring-boot:run
+```
+
+5. Call without a token. Among the response headers, the challenge points at the protected-resource metadata:
+
+```bash
+curl -i localhost:8080/orders/1
+```
+
+```text
+HTTP/1.1 401
+WWW-Authenticate: Bearer resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource"
+```
+
+6. Get a token with the client credentials grant, create an order, read it, and try to delete it. The output below keeps the status line and challenge of the last response and drops the other headers:
+
+```bash
+TOKEN=$(curl -s localhost:8180/realms/shop/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=orders-cli -d client_secret=orders-cli-secret | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+curl -s -H "Authorization: Bearer $TOKEN" -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}' -w ' %{http_code}\n'
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/orders/1 -w ' %{http_code}\n'
+curl -si -H "Authorization: Bearer $TOKEN" -X DELETE localhost:8080/orders/1
+```
+
+```text
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T18:03:50.172405848Z"} 201
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T18:03:50.172405848Z"} 200
+HTTP/1.1 403
+WWW-Authenticate: Bearer error="insufficient_scope", error_description="The request requires higher privileges than provided by the access token.", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1"
+```
+
+7. Ask for the optional scope and delete again; you get `HTTP/1.1 204`. Then break the signature by changing the last characters of the token, and find this challenge in the 401 response:
+
+```bash
+DELETE_TOKEN=$(curl -s localhost:8180/realms/shop/protocol/openid-connect/token -d grant_type=client_credentials -d client_id=orders-cli -d client_secret=orders-cli-secret -d scope=orders.delete | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+curl -si -H "Authorization: Bearer $DELETE_TOKEN" -X DELETE localhost:8080/orders/1
+curl -si -H "Authorization: Bearer ${TOKEN%?????}xxxxx" localhost:8080/orders/1
+```
+
+```text
+WWW-Authenticate: Bearer error="invalid_token", error_description="An error occurred while attempting to decode the Jwt: Signed JWT rejected: Invalid signature", error_uri="https://tools.ietf.org/html/rfc6750#section-3.1", resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource"
+```
+
+8. Wait three minutes (120 seconds of lifetime plus 60 of skew) and repeat the read from step 6 with the first `$TOKEN`. It now fails with `error_description="An error occurred while attempting to decode the Jwt: Jwt expired at 2026-12-05T18:05:49Z"`. Then clean up with `docker rm -f keycloak`.
+
+If Docker is not available, steps 1 and 4 still work: the MockMvc tests prove the 401, 403 and 200 paths of your rules without a running authorization server.
+
+## Common mistakes
+
+**No audience check.** Symptom: none, until a token issued for another API at the same authorization server is accepted by yours. Fix: `spring.security.oauth2.resourceserver.jwt.audiences`. With it set to a value the token lacks, the response is 401 with `The aud claim is not valid`.
+
+**Issuer mismatch.** Symptom: every token gets 401 with `The iss claim is not valid`. In testing, setting `issuer-uri` to `http://127.0.0.1:8180/realms/shop` while clients fetched tokens from `localhost` was enough: Keycloak builds `iss` from the host it was called on. The same happens when the service reaches Keycloak at a Docker or Kubernetes hostname that clients do not use. Fix: one public issuer URL for everyone (Keycloak's `KC_HOSTNAME`).
+
+**Checking scopes without the prefix.** Symptom: 403 for a token that visibly contains `orders.read`. Fix: `hasAuthority("SCOPE_orders.read")`, or change the prefix on `JwtGrantedAuthoritiesConverter`.
+
+**Roles that never arrive.** Symptom: `@PreAuthorize("hasRole('ADMIN')")` returns 403 for an administrator. The default converter reads only `scope` and `scp`; roles in another claim are ignored. Fix: a `JwtAuthenticationConverter` that maps your provider's role claim, and a test that uses it.
+
+**Long-lived access tokens.** Symptom: a removed user keeps access for hours, and nothing on the resource server can stop it. Fix: lifetimes in minutes, refresh tokens for longevity, opaque tokens where revocation must be immediate.
+
+**Treating 403 as "get a new token".** Symptom: a client loops on the token endpoint after `insufficient_scope`. Fix: a 403 needs a different scope or user, not a fresh copy of the same token.
+
+## Checklist
+
+- [ ] The service is a resource server only: no login endpoint, no token signing.
+- [ ] `issuer-uri` is the exact public issuer string that appears in tokens.
+- [ ] `audiences` is set, and a token for another audience is tested to fail.
+- [ ] URL rules check scopes; method rules check user roles mapped from the provider's claim.
+- [ ] Access token lifetime is minutes, and the team knows it is the revocation delay.
+- [ ] Clocks on service hosts are synchronised; the 60-second skew is not stretched to hide drift.
+- [ ] Tests cover 401, 403 and the allowed path for every rule, using `jwt()`.
+- [ ] Logs never contain full tokens.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Your service sets only issuer-uri. A token issued by the same Keycloak realm for the billing API, with aud billing-api and scope orders.read, arrives. What happens?",
+      options: [
+        "401, because the audience does not match",
+        "The request is allowed, because aud is not checked unless configured",
+        "403, because the scope was granted to another client",
+        "401, because the token was not issued to your client id",
+      ],
+      answer: 1,
+      why: "With only issuer-uri, Spring checks signature, iss, exp and nbf. The audiences property adds the aud check; without it, any valid token from that issuer is accepted.",
+    },
+    {
+      q: "A token's exp is 10:00:00. Clocks are in sync. Until when does the order service accept it, and what can the security team do to stop it at 09:58?",
+      options: [
+        "Until 10:01:00; nothing on the resource server, short of a denylist or switching to introspection",
+        "Until 10:00:00; revoke it in Keycloak",
+        "Until 10:01:00; revoke it in Keycloak and the next request fails",
+        "Until 10:05:00, when the JWKS cache expires",
+      ],
+      answer: 0,
+      why: "The default clock skew is 60 seconds. JWT validation never calls Keycloak after fetching keys, so revoking there does not affect a token already issued. The JWKS cache affects key rotation, not token lifetime.",
+    },
+    {
+      q: "After moving the service into Docker Compose, every request returns 401 with 'The iss claim is not valid'. The config says issuer-uri: http://keycloak:8080/realms/shop and clients get tokens from http://localhost:8180. Why?",
+      options: [
+        "The JWKS could not be fetched across the Docker network",
+        "Keycloak signs tokens differently per hostname",
+        "The tokens' iss is http://localhost:8180/realms/shop, which does not equal the configured issuer",
+        "The clock skew inside containers exceeds 60 seconds",
+      ],
+      answer: 2,
+      why: "Keycloak puts the URL it was called on into iss, and the issuer check is an exact string match. A JWKS fetch failure produces a different error. Fix it with one public hostname for Keycloak.",
+    },
+    {
+      q: "A test uses jwt().jwt(j -> j.claim(\"roles\", List.of(\"ADMIN\"))) without .authorities(...), against a method with @PreAuthorize(\"hasRole('ADMIN')\"). It returns 403. Why?",
+      options: [
+        "jwt() does not support custom claims",
+        "The post-processor computes authorities with the default scope converter, not your bean, so no ROLE_ADMIN is present",
+        "Method security is disabled in MockMvc tests",
+        "The test token is unsigned and fails validation",
+      ],
+      answer: 1,
+      why: "The jwt() post-processor bypasses the decoder and, unless told otherwise, derives authorities from scope claims only. Pass the mapping with .authorities(SecurityConfig::authorities) to test it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [OAuth 2.0 Resource Server JWT](https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html), Spring Security reference. Lazy discovery, default validators, clock skew, JWKS caching and authority mapping.
+- [OAuth 2](https://docs.spring.io/spring-boot/reference/security/oauth2.html), Spring Boot reference. The `issuer-uri`, `audiences` and opaque token properties.
+- [Keycloak on Docker](https://www.keycloak.org/getting-started/getting-started-docker), Keycloak documentation. Development mode, the bootstrap admin and creating realms by hand.
+- [RFC 9068: JWT Profile for OAuth 2.0 Access Tokens](https://www.rfc-editor.org/rfc/rfc9068). The claims an access token should carry and how a resource server must validate them.
+- [RFC 7662: OAuth 2.0 Token Introspection](https://www.rfc-editor.org/rfc/rfc7662). The opaque token alternative and what the introspection response contains.
+- [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700). PKCE, token lifetimes, audience restriction and the flows to avoid.

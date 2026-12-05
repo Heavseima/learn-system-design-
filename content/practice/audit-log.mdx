@@ -1,0 +1,147 @@
+## The brief
+
+You work on a B2B document and workflow platform used by about 9,000 customer organisations. Today "audit" means application log lines in the logging cluster, kept for 14 days, mixed with debug output and editable by anyone with access to that cluster. Two enterprise deals are stuck because the customers' security teams asked who can change the audit trail, and the honest answer is "our operators". The product manager writes:
+
+> **An audit log customers and auditors can trust.**
+>
+> - Record every security-relevant action: sign-ins, permission and sharing changes, document views and downloads, exports, admin settings, API key use, and every action our own support staff take inside a customer's account. Denied attempts count too.
+> - About 120 million events a day today, with the peak hour at three times the average rate. Events average 1 KB as JSON.
+> - Customer admins search their own organisation's log by user, action, target and time range, with answers in under 2 seconds at p95 for the last 90 days. They can export any range and stream events to their SIEM.
+> - Default retention is one year; enterprise contracts can set up to seven years. Legal can place an organisation on hold, which stops any expiry.
+> - Departed employees' personal data must be removable on request where the law requires it.
+> - An external auditor must be able to check that no event was altered or removed after it was written, without trusting our database administrators.
+> - Recording an event must never be the reason a customer's action fails, except for actions we decide are too sensitive to allow unrecorded.
+
+A finished answer contains: the event schema; how events are captured from the services that produce them; the volume and storage arithmetic and the storage tiers; how append-only and tamper evidence work and what each mechanism proves; tenant isolation for search and export; retention, legal hold and deletion requests; ordering; who can read the log and how that access is itself recorded; and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "event-schema", text: "Defines an event with actor (including on-behalf-of), action from a fixed vocabulary, target, time, origin, outcome, request id and a schema version" },
+    { id: "outbox-capture", text: "Captures events with an outbox row in the same transaction as the business change, so the business write never waits on the audit system and no event is lost in between" },
+    { id: "denied-and-reads", text: "Says how events with no business write (denials, sensitive reads) are captured, and which actions fail closed if their event cannot be recorded" },
+    { id: "volume-tiers", text: "Converts 120 million a day into peak events per second and storage per year with arithmetic, and splits storage into a searchable hot tier and a cheaper archive" },
+    { id: "hash-chain", text: "Chains each tenant's events by hash with a sequence number, and states that a chain alone does not stop someone who can rewrite the whole chain" },
+    { id: "anchors", text: "Anchors the chain outside the operators' reach with signed checkpoints and write-once object storage, and says what those prove and what they do not (they cannot prove an event was true or that it was ever emitted)" },
+    { id: "tenant-isolation", text: "Takes the tenant from the caller's identity, leads every key and index with the tenant, and makes export a job that includes what is needed to verify the chain" },
+    { id: "retention-erasure", text: "Handles expiry by dropping whole partitions or objects, suspends it under legal hold, and reconciles deletion requests with the chain (pseudonymous ids and crypto-shredding of personal fields)" },
+    { id: "ordering", text: "Separates producer time from recorded time, orders within a tenant by an assigned sequence, and does not promise a global order" },
+    { id: "audit-the-auditors", text: "Restricts who can read or administer the log, gives the writer append-only rights, and records staff access to the log into the customer's own log" },
+    { id: "measure", text: "Names what to measure: capture lag, outbox backlog, sequence gaps, checkpoint verification failures and export duration" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+events per second, average = 120,000,000 / 86,400 = 1,389
+events per second, peak    = 1,389 * 3             = about 4,200
+raw volume                 = 120,000,000 * 1 KB    = 120 GB a day, 43.8 TB a year
+assume 8:1 compression for JSON in columnar files (measure it on real events)
+compressed                 = about 5.5 TB a year; 7 years = about 38 TB
+hot tier, 90 days          = 10.8 TB raw, about 1.4 TB compressed
+```
+
+Writes are modest. What drives the design is trust: the log must survive the people who run it, and capturing it must not make the product less available.
+
+### The event
+
+```json
+{
+  "event_id": "0193f0c2-...", "schema_version": 3, "tenant_id": "org_812",
+  "seq": 4471920, "occurred_at": "2026-12-06T10:14:03.211Z", "recorded_at": "2026-12-06T10:14:03.902Z",
+  "actor": { "type": "staff", "id": "u_77", "on_behalf_of": "u_1093" },
+  "action": "document.shared", "outcome": "success",
+  "target": { "type": "document", "id": "doc_5521", "name": "Q4 board pack" },
+  "origin": { "ip": "203.0.113.9", "user_agent": "...", "client": "web" },
+  "request_id": "req_9c1e", "changes": { "visibility": ["private", "org"] },
+  "prev_hash": "b1f0...", "hash": "7ac2..."
+}
+```
+
+`action` comes from a registry checked in CI, so `doc.share` and `document.shared` cannot both appear. Fields are only ever added; a breaking change bumps `schema_version`, and old events are never rewritten. `request_id` joins an audit event to traces when an investigation needs them.
+
+### Capture without coupling
+
+Each service writes its business change and an outbox row in one transaction, and a relay publishes outbox rows to an audit stream partitioned by tenant. If the stream or the audit store is down, the outbox grows and the customer's action still succeeds; nothing is lost because the row committed with the change. See [the outbox pattern](/learn/distributed/outbox-and-sagas).
+
+Denials and sensitive reads have no business write, so the service writes the outbox row in its own small transaction before responding. For a short list of actions (bulk export, staff impersonation, reading another user's files as admin) that write is mandatory: if it fails, the action fails. Everything else records best effort from the outbox.
+
+### Architecture
+
+<ArchDiagram
+  title="Audit events from commit to verifiable archive"
+  nodes={[
+    { id: "svc", label: "Product services", kind: "service", col: 1, row: 1, note: "outbox in same txn" },
+    { id: "stream", label: "Audit stream", kind: "queue", col: 2, row: 1, note: "keyed by tenant" },
+    { id: "chain", label: "Chain writer", kind: "worker", col: 3, row: 1, note: "seq + hash" },
+    { id: "archive", label: "WORM archive", kind: "storage", col: 4, row: 1, note: "object lock" },
+    { id: "admin", label: "Customer admin", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Audit API", kind: "service", col: 2, row: 2 },
+    { id: "store", label: "Query store", kind: "database", col: 3, row: 2, note: "90 days hot" },
+    { id: "signer", label: "Checkpoint signer", kind: "worker", col: 4, row: 2, note: "key in KMS" },
+    { id: "export", label: "Export worker", kind: "worker", col: 2, row: 3 },
+  ]}
+  edges={[
+    { from: "svc", to: "stream", label: "relay", style: "async" },
+    { from: "stream", to: "chain", label: "consume", style: "async" },
+    { from: "chain", to: "archive", label: "segments" },
+    { from: "chain", to: "store", label: "append" },
+    { from: "store", to: "signer", label: "heads" },
+    { from: "signer", to: "archive", label: "signed" },
+    { from: "admin", to: "api", label: "search", both: true },
+    { from: "api", to: "store", label: "read", both: true },
+    { from: "api", to: "export", label: "job" },
+    { from: "export", to: "store", label: "read range" },
+  ]}
+  steps={[
+    { title: "Write path", text: "The outbox row commits with the business change. The chain writer, the only consumer of that tenant's partition, assigns the next sequence number and hash and appends to the query store.", path: ["svc", "stream", "chain", "store"] },
+    { title: "Anchoring", text: "Every ten minutes the signer reads each tenant's chain head, signs the set with a key held in KMS, and writes it to write-once storage beside the archived segments.", path: ["chain", "store", "signer", "archive"] },
+    { title: "Customer search", text: "The API takes the tenant from the admin's token, never from the request, and queries a store whose sort key starts with the tenant id.", path: ["admin", "api", "store"] },
+    { title: "Export", text: "A job writes the requested range, the signed checkpoints that cover it, and a verification tool's inputs to a download link.", path: ["admin", "api", "export", "store"] },
+  ]}
+  caption="The writer appends, the signer anchors, and nobody who can write to the store can also rewrite the anchors."
+/>
+
+The query store is a columnar store sorted by `(tenant_id, occurred_at)` and partitioned by day; customer filters on actor, action and target scan one tenant's slice, which fits the 2 s target over 90 days. Hourly segments go to object storage as compressed files, also by tenant and day, and serve anything older through the export path rather than interactive search. That is a product call: reasonable teams keep a full year searchable and pay for it.
+
+### Tamper evidence, and what each layer proves
+
+| Mechanism | Detects or prevents | Does not prove |
+| --- | --- | --- |
+| Per-tenant hash chain: `hash = SHA-256(prev_hash, canonical event)` | Any edit, insert or removal in the middle, once you hold a trusted head | Anything, if the attacker can rewrite the whole chain and its head |
+| Signed checkpoints every 10 min, key in KMS in a separate account | Rewriting history after a checkpoint; the signing key is out of the operators' reach | Events dropped before they reached the writer |
+| Write-once storage (compliance-mode object lock) for segments and checkpoints | Deletion or overwrite before the retention date, by anyone including the account root | That an event describes something that really happened |
+
+The writer is the single consumer per tenant partition, so assigning `seq` and `prev_hash` needs no lock. A nightly verifier recomputes every chain against the checkpoints, and customers can do the same from an export. To narrow the "never emitted" gap, outbox ids per source are monotonic and the relay alerts on gaps. See [time and ordering](/learn/distributed/time-and-ordering) for why `occurred_at` comes from the producer's clock and can disagree by a few hundred milliseconds; `seq` is the order, `occurred_at` is for display.
+
+### Retention, legal hold and erasure
+
+Expiry deletes whole daily partitions and objects past the tenant's retention, never rows. A legal hold sets an object-lock legal hold on that tenant's prefix and marks the tenant in the expiry job, which skips it.
+
+Erasure conflicts with an immutable chain, so personal fields are kept out of the chain's reach: events carry stable pseudonymous ids, and names, emails and IP addresses are encrypted with a per-person key before hashing. Erasure destroys the key: the chain still verifies, and the fields read as removed. Whether a held or regulated record must keep its personal data is a decision for counsel, not the system; the system makes either answer possible. See [privacy and the data lifecycle](/learn/security/privacy-and-data-lifecycle).
+
+### Who watches the log
+
+Only the chain writer's role can insert; no role has `UPDATE` or `DELETE`, and the expiry job runs under its own role and logs each drop. Customer admins need an `audit.read` permission. Staff reach a customer's log only through a break-glass flow with a ticket id, and that access is written into the customer's own log as `staff.audit_log.viewed`. [Authorization](/learn/security/authorization) and [multi-tenancy](/learn/security/multi-tenancy) cover the patterns.
+
+### What to measure
+
+Lag from commit to searchable (p99 under 60 s), outbox backlog per service, sequence or outbox-id gaps, verifier failures (must be zero, and page someone), checkpoint age, export duration, and break-glass sessions per week.
+
+### Where reasonable engineers differ
+
+Some teams use a managed ledger database with built-in verification instead of their own chain, trading control for a vendor dependency. Others publish checkpoint hashes to customers by email or API, so a customer holds an anchor even the provider cannot touch. The [payments ledger case study](/case-studies/payments-ledger) shows the same append-only discipline applied to money.
+
+</ModelAnswer>

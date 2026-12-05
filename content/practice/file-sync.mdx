@@ -1,0 +1,150 @@
+## The brief
+
+You join the team behind a file sync product: a desktop client, a mobile app and a web view over one folder tree per user, plus shared team folders. The first version stored whole files in object storage and had each client poll `GET /files` every 30 s for a full listing. Large accounts now take minutes to list, a 4 GB video re-uploads from the start whenever the train goes through a tunnel, and two people editing the same spreadsheet sometimes lose one person's work without a trace. The product manager writes:
+
+> **Sync that is fast and never loses work.**
+>
+> - 10 million accounts, 3 million active on a typical day, 2.5 devices per account on average.
+> - Assume an account stores 15 GB, the average file is 2 MB, and some files reach 50 GB.
+> - An active account edits 40 files a day; assume an edited file averages 1.5 MB.
+> - An edit on one device appears on the user's other online devices within 10 s.
+> - Laptops go offline for days and keep editing. Nothing a user saved may disappear, even when two devices edited the same file.
+> - A 50 GB upload that is interrupted resumes where it stopped.
+> - Shared folders have up to 1,000 members with viewer or editor roles.
+
+A finished answer contains: storage, bandwidth and connection estimates with arithmetic; how files are split and stored; how an upload is committed; how other devices learn about changes; the conflict policy; how offline edits rejoin; sharing and permissions; and what happens when an upload succeeds but the commit fails.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "estimates", text: "Estimates stored bytes, daily upload bandwidth, metadata commits per second and concurrent device connections, with arithmetic, and says which ones shape the design" },
+    { id: "chunking-dedup", text: "Splits files into chunks addressed by a content hash, justifies the chunk size, and states the scope of deduplication and the existence side channel that global client-side deduplication opens" },
+    { id: "direct-upload", text: "Sends chunk bytes straight to object storage through short-lived signed URLs instead of through application servers, and resumes an interrupted upload chunk by chunk" },
+    { id: "metadata-journal", text: "Makes a metadata service the source of truth for file trees, with a per-namespace change journal and a cursor each device keeps" },
+    { id: "notify", text: "Notifies online devices over long-lived connections with a small message that triggers a pull from the cursor, so a lost notification costs latency, not correctness" },
+    { id: "conflict", text: "Detects conflicts with a commit conditional on the base revision and keeps both versions as a named conflicted copy instead of overwriting" },
+    { id: "offline", text: "Queues offline edits locally with their base revisions and replays them after pulling remote changes on reconnect" },
+    { id: "delta", text: "Uploads only changed chunks of a large edited file and explains why content-defined boundaries survive an insertion that fixed offsets do not" },
+    { id: "commit-failure", text: "Handles chunks uploaded with no successful commit: an idempotent commit retry, and garbage collection of unreferenced chunks after a grace period" },
+    { id: "sharing", text: "Models a shared folder as its own namespace with membership and roles, and checks permission before issuing any download URL" },
+    { id: "measure", text: "Names what to measure: time from commit to visible on another device, commit conflict rate, upload resume rate, orphaned chunk bytes and notification connection count" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+stored:      10,000,000 accounts * 15 GB                = 150 PB before deduplication
+file rows:   15 GB / 2 MB = 7,500 per account * 10 million = 75 billion
+commits:     3,000,000 * 40 / 86,400                     = about 1,400 a second; assume 3x at peak = 4,200
+uploaded:    3,000,000 * 40 * 1.5 MB                     = 180 TB a day of edited files
+             assume delta sync and deduplication leave 40% as new chunks = 72 TB a day
+             72 TB / 86,400 s = 0.83 GB/s, about 6.7 Gbit/s average, 20 Gbit/s at a 3x peak
+downloaded:  each change reaches 1.5 other devices       = about 108 TB a day
+connections: assume 60% of active devices online at peak = 3,000,000 * 2.5 * 0.6 = 4.5 million
+metadata:    75 billion rows * assume 300 B              = 22.5 TB, before revision history
+```
+
+Three numbers shape the design. Bytes at 20 Gbit/s should never pass through application servers. Metadata at 22.5 TB and 75 billion rows must be sharded. 4.5 million open connections need their own notification tier.
+
+### Chunks, addressed by content
+
+Each file is a list of chunks of about 4 MB, each named by its SHA-256. A chunk is immutable, so it can be cached and retried freely, and two identical chunks are stored once.
+
+Boundaries come from content-defined chunking: a rolling hash over the bytes cuts a chunk wherever the hash matches a pattern, averaging 4 MB with a floor and a ceiling. Insert one byte at the start of a 2 GB file and fixed 4 MB offsets shift every chunk, so all 512 re-upload; content-defined boundaries re-align after the edit, so one or two chunks change. That is the delta sync for large files. Four megabytes keeps a 50 GB file at 12,800 chunks; much smaller chunks multiply metadata rows, much larger ones re-upload more per edit.
+
+Deduplication that skips the upload happens per account. If clients could skip uploading any chunk that exists anywhere, the skip itself would tell an attacker whether someone else holds a given file. Across accounts, the storage layer can still deduplicate after the bytes arrive, which saves storage but not bandwidth.
+
+### Interface
+
+| Call | Takes | Returns |
+| --- | --- | --- |
+| `POST /blocks/check` | chunk hashes | the missing ones, each with a signed PUT URL valid 15 min |
+| `PUT` to the signed URL | chunk bytes | stored in object storage, keyed by hash |
+| `POST /commit` | namespace, file id, base revision, chunk list, commit id | new revision, or 409 with the current revision |
+| `GET /changes` | namespace, cursor | journal entries after the cursor and a new cursor |
+| `POST /blocks/urls` | chunk hashes | signed GET URLs, after a permission check |
+| notification socket | none | "namespace 81 is at sequence 9,204" |
+
+### Data model
+
+Metadata lives in a relational store sharded by namespace id (a user's root or a shared folder), because every query is scoped to one namespace and a commit must update a file and its journal atomically.
+
+- `files (namespace_id, file_id, path, revision, chunk_list, deleted)`: file ids are stable across renames, so a rename and an edit do not conflict.
+- `journal (namespace_id, seq, file_id, revision, op)`: `seq` increases by one per commit within a namespace.
+- `chunk_refs (hash, namespace_id, file_id, revision)`: what keeps a chunk alive.
+- `members (namespace_id, user_id, role)`.
+
+### Architecture
+
+<ArchDiagram
+  title="Upload, commit and catch-up"
+  nodes={[
+    { id: "obj", label: "Object storage", kind: "storage", col: 3, row: 1, note: "chunks by SHA-256" },
+    { id: "laptop", label: "Laptop client", kind: "client", col: 1, row: 3 },
+    { id: "notify", label: "Notification tier", kind: "service", col: 4, row: 2, note: "4.5M sockets" },
+    { id: "meta", label: "Metadata service", kind: "service", col: 3, row: 3 },
+    { id: "phone", label: "Phone client", kind: "client", col: 5, row: 3 },
+    { id: "db", label: "Metadata DB", kind: "database", col: 3, row: 4, note: "sharded by namespace" },
+  ]}
+  edges={[
+    { from: "laptop", to: "meta", label: "check, commit", both: true },
+    { from: "laptop", to: "obj", label: "PUT chunks", via: "v" },
+    { from: "meta", to: "db", label: "revision + journal", both: true },
+    { from: "meta", to: "notify", label: "changed", style: "async", via: "v" },
+    { from: "notify", to: "phone", label: "poke", style: "async" },
+    { from: "phone", to: "meta", label: "changes since", both: true },
+    { from: "phone", to: "obj", label: "GET chunks", via: "v" },
+  ]}
+  steps={[
+    { title: "Upload and commit", text: "The laptop asks which chunks are missing, uploads only those straight to object storage, then commits the chunk list against its base revision. File row and journal entry commit in one transaction.", path: ["laptop", "meta", "laptop", "obj", "laptop", "meta", "db"] },
+    { title: "Another device catches up", text: "The notification tier tells the phone its namespace moved. The phone pulls the journal from its cursor and fetches only chunks it lacks.", path: ["db", "meta", "notify", "phone", "meta", "phone", "obj"] },
+    { title: "Conflict", text: "The commit names base revision 7, but the server has 8. The commit is refused with 409 and the client saves its version as a conflicted copy.", path: ["laptop", "meta", "db", "meta", "laptop"] },
+  ]}
+  caption="Bytes go device to object storage; the metadata service only ever moves hashes and decides what exists."
+/>
+
+### Committing, and when the commit fails
+
+The commit checks that every chunk exists (a `chunk_refs` hit or an object storage `HEAD`), then in one transaction checks `revision = base`, writes the new revision, adds `chunk_refs` and appends a journal entry.
+
+If the upload succeeded but the commit failed (timeout, crash, 500), the client retries with the same commit id; the server stores applied commit ids for a day and returns the earlier result. If the client never retries, the chunks are orphans: a collector deletes chunks with no `chunk_refs` row once they are older than seven days, so it can never remove a chunk an upload is about to commit. See [object storage](/learn/data/object-storage) and [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+
+### Notifying devices
+
+The notification message carries only the namespace and its latest sequence. The device then pulls `GET /changes` from its cursor. A dropped notification or a reconnect costs latency, not data, because the cursor is the truth; clients also pull every five minutes as a fallback. A commit to a 1,000-member folder becomes about 2,500 small pushes. Transport choices are in [real-time transports](/learn/foundations/realtime-transports).
+
+### Conflicts and offline edits
+
+The rule: never merge file contents, never drop a save. When a commit returns 409, the client keeps the server's version at the path and writes its own as `budget (Ana's laptop conflicted copy 2026-12-06).xlsx`, committed as a new file. An edit against a delete wins: the file comes back.
+
+Offline, the client records each save in a local queue with the revision it started from. On reconnect it pulls remote changes first, then commits its queue in order; each queued edit either applies cleanly or becomes a conflicted copy. Why there is no correct automatic merge for arbitrary files: [consistency models](/learn/data/consistency-models), and the [collaborative editor case study](/case-studies/collaborative-editor) for what it takes when you do want merges.
+
+### Sharing and permissions
+
+A shared folder is a namespace mounted into each member's tree. Every metadata call checks `members`, and download URLs are signed only after that check and expire in minutes. Knowing a chunk hash grants nothing. Removing a member stops new URLs at once; URLs already issued live out their few minutes, which is the stated trade. See [authorization](/learn/security/authorization).
+
+### What to measure
+
+Commit-to-visible time on a second device at p95 against the 10 s target, commit conflict rate, upload resume rate, orphaned chunk bytes awaiting collection, notification connections per node, and the oldest unapplied cursor among online devices.
+
+### Where reasonable engineers differ
+
+- **Fixed-size chunks** are simpler and cheaper to compute; content-defined chunking wins only when large files are edited in the middle.
+- **Polling with a cursor and no notification tier** is a fine first version if 30 to 60 s of lag is acceptable.
+- **Server-side merges** for known formats (plain text, some office formats) reduce conflicted copies at the cost of format-specific code.
+
+The [video streaming case study](/case-studies/video-streaming) shows a similar direct-to-storage upload path at larger file sizes.
+
+</ModelAnswer>

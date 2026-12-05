@@ -1,0 +1,253 @@
+export const reviewed = "2026-12";
+
+Creators upload videos; viewers watch them on demand on phones, laptops and televisions, over connections that range from a congested train to fibre. This case study designs the upload path, the transcoding pipeline, playback and delivery for a mid-sized video service.
+
+The one thing that makes it hard is bytes. A video is gigabytes on the way in, several times that once transcoded, and petabytes a day on the way out. Almost every decision below is about where those bytes sit, how many times they cross a network someone bills you for, and how to make the pipeline that produces them safe to retry.
+
+## Requirements
+
+**Functional**
+
+- Creators upload files up to 50 GB from unreliable connections, and resume after a drop without starting again.
+- Each upload is transcoded into a ladder of resolutions and bitrates and packaged for adaptive streaming.
+- Viewers browse a catalogue, start playback quickly, and get the best quality their connection sustains, switching as it changes.
+- Videos can be public, unlisted or private; private videos play only for authorised viewers.
+- Creators see a view count that is roughly current.
+
+**Quality targets**
+
+| Target | Value |
+| --- | --- |
+| Time to first frame | p95 under 2 s on a 5 Mbps connection |
+| Rebuffering | Under 0.5% of watch time spent stalled |
+| Upload to playable | p95 under 15 minutes for a 10-minute 1080p upload |
+| Playback availability | 99.95% of playback starts succeed |
+| Durability of originals | As durable as the object store (designed for 11 nines in the major clouds) |
+| View count freshness | Within 5 minutes, approximate |
+
+**Non-goals.** Live streaming (its latency targets change the packaging and the pipeline), studio-grade DRM, recommendations, comments and ads. The catalogue's search is an ordinary search index fed from the catalogue database and is not designed here.
+
+## Estimates
+
+Assumptions: 10 million daily viewers watching 30 minutes each; an average delivered bitrate of 3 Mbps across devices; 100,000 uploads a day averaging 8 minutes at a source bitrate of 10 Mbps; a six-rung ladder whose bitrates sum to 12.2 Mbps (the ladder below); a transcode cost of 16 vCPU-minutes per minute of video for the whole ladder; and a peak-to-average ratio of 2.5 for evening viewing. Prices are assumptions for the arithmetic, not quotes: $0.01 per GB of CDN egress at committed volume, $0.02 per GB-month for standard object storage, $0.01 for an infrequent-access tier, $0.002 for an archive tier, and $0.02 per vCPU-hour of spot compute.
+
+```text
+watch time:   10 M x 30 min                       = 300 M minutes per day
+egress:       300 M x 60 s x 3 Mb/s               = 5.4 x 10^16 bits = 6.75 PB per day
+throughput:   5.4 x 10^16 / 86,400 s              = 625 Gb/s average, about 1.6 Tb/s at peak
+egress cost:  6,750,000 GB x $0.01                = $67,500 per day, about $2.0 M per month
+
+originals:    100,000 x 8 min x 60 s x 10 Mb/s / 8 = 60 TB per day
+renditions:   100,000 x 480 s x 12.2 Mb/s / 8      = 73 TB per day
+after a year: 73 TB x 365 = 26.6 PB renditions, 60 TB x 365 = 21.9 PB originals
+storage cost: renditions 10% standard, 90% infrequent; originals archived
+              2.66 PB x $0.02 + 23.9 PB x $0.01 + 21.9 PB x $0.002 (per GB-month)
+              = $53 k + $239 k + $44 k = about $336 k per month at the end of year one
+
+transcode:    100,000 x 8 min x 16 vCPU-min        = 12.8 M vCPU-min = 213,000 vCPU-h per day
+              213,000 / 24                          = about 8,900 vCPUs busy on average
+              213,000 x $0.02                       = $4,300 per day, about $128 k per month
+```
+
+| Quantity | Value | Monthly cost (assumed prices) |
+| --- | --- | --- |
+| Delivery egress | 6.75 PB per day, 1.6 Tb/s at peak | about $2.0 M |
+| Stored renditions and originals | grows 133 TB per day, 48 PB after a year | about $336 k at end of year one |
+| Transcoding | about 8,900 vCPUs on average | about $128 k |
+| Uploads | 60 TB per day in; ingress usually free | small |
+| Catalogue reads | a few thousand requests per s | small |
+
+Delivery dominates: at these assumptions it is about six times storage and fifteen times compute. Two consequences follow. A one-point change in CDN hit ratio or a 10% cut in average bitrate is worth more than any optimisation of the transcoders. And storage, the second line, grows forever while viewing does not, so tiering matters more each year. The catalogue, by contrast, is a small database problem.
+
+## Interface
+
+| Endpoint | Key fields | Notes |
+| --- | --- | --- |
+| `POST /uploads` | `filename`, `size_bytes`, `sha256` | Starts a multipart upload; returns `upload_id` and a part size. Idempotent on a client-supplied key |
+| `POST /uploads/{id}/parts` | `part_numbers[]` | Returns presigned `PUT` URLs for those parts, valid one hour |
+| `GET /uploads/{id}` | | Parts already stored, with their checksums, for resuming |
+| `POST /uploads/{id}/complete` | `parts[]` with checksums | Completes the object and enqueues transcoding |
+| `POST /videos` | `upload_id`, `title`, `visibility` | Creates the catalogue entry; status `processing` |
+| `GET /videos/{id}` | | Metadata, status and rounded view count |
+| `GET /videos/{id}/playback` | | Authorises the viewer; returns the manifest URL and sets signed cookies scoped to the video's path |
+| `POST /playback-events` | Batched heartbeats: `session_id`, `video_id`, `position_s`, `bitrate` | Fire and forget; feeds view counting and quality metrics |
+
+## Data model
+
+The catalogue is an ordinary relational service in Postgres: `videos` (id, owner, title, visibility, status, duration, created_at), `renditions` (video_id, profile, codec, width, height, bitrate, playlist key) and `transcode_jobs` (job id, video_id, profile, chunk, attempt, status, lease expiry). It is read heavily, written rarely, and cached at the API and the CDN like any product catalogue ([caching strategies](/learn/scaling/caching-strategies)). Nothing about video makes it special, and keeping the bytes out of it keeps it that way.
+
+The bytes live in object storage under keys that encode everything the CDN needs to cache them forever:
+
+```text
+originals/{video_id}/source                          archive tier after transcoding
+renditions/{video_id}/{encode_id}/master.m3u8        multivariant playlist
+renditions/{video_id}/{encode_id}/720p/index.m3u8    media playlist for one rung
+renditions/{video_id}/{encode_id}/720p/seg_00042.m4s six-second fMP4 segment
+```
+
+`encode_id` changes whenever a video is re-encoded (a new codec, a fixed ladder), so new segments never collide with cached old ones and nothing needs purging. This is the versioned-URL technique from [CDNs and the edge](/learn/scaling/cdn-and-edge). View counts live in their own store (below), never as a column updated per view.
+
+## Architecture
+
+<ArchDiagram
+  title="Upload, transcode and delivery"
+  nodes={[
+    { id: "creator", label: "Creator app", kind: "client", col: 1, row: 1 },
+    { id: "api", label: "Video API", kind: "service", col: 3, row: 1 },
+    { id: "catalog", label: "Catalogue DB", kind: "database", col: 4, row: 1 },
+    { id: "storage", label: "Object storage", kind: "storage", col: 1, row: 3, note: "originals, segments" },
+    { id: "queue", label: "Transcode queue", kind: "queue", col: 2, row: 3 },
+    { id: "workers", label: "Transcode workers", kind: "worker", col: 2, row: 4, note: "spot, leased jobs" },
+    { id: "cdn", label: "CDN edge", kind: "balancer", col: 2, row: 5, note: "98% hit target" },
+    { id: "viewer", label: "Player", kind: "client", col: 3, row: 5 },
+    { id: "events", label: "Playback events", kind: "queue", col: 4, row: 5 },
+    { id: "counter", label: "View aggregator", kind: "worker", col: 5, row: 5 },
+  ]}
+  edges={[
+    { from: "creator", to: "api", label: "create, sign parts", both: true },
+    { from: "api", to: "catalog", label: "rows", both: true },
+    { from: "creator", to: "storage", label: "PUT parts" },
+    { from: "storage", to: "queue", label: "created", style: "async" },
+    { from: "queue", to: "workers", label: "job" },
+    { from: "workers", to: "storage", label: "segments" },
+    { from: "workers", to: "catalog", label: "rendition ready" },
+    { from: "storage", to: "cdn", label: "origin fetch", via: "v" },
+    { from: "viewer", to: "cdn", label: "GET seg" },
+    { from: "viewer", to: "api", label: "playback auth", both: true },
+    { from: "viewer", to: "events", label: "beacons", style: "async" },
+    { from: "events", to: "counter", label: "batch", style: "async" },
+    { from: "counter", to: "catalog", label: "counts", via: "v", style: "async" },
+  ]}
+  steps={[
+    { title: "Upload and transcode", text: "The API signs part URLs and the creator uploads straight to object storage. Completion enqueues jobs; workers write segments back to storage and mark each rendition ready in the catalogue.", path: ["creator", "api", "creator", "storage", "queue", "workers", "catalog"] },
+    { title: "Play, cache hit", text: "The player gets the manifest URL and signed cookies from the API, then fetches playlists and segments from the nearest edge. The API is touched once per playback, not once per segment.", path: ["viewer", "api", "viewer", "cdn"] },
+    { title: "Cache miss", text: "A segment nobody near this edge has watched recently is fetched from object storage once, then served from the edge. Misses are what you pay origin egress for.", path: ["viewer", "cdn", "storage"] },
+    { title: "Worker dies", text: "A spot instance is reclaimed mid-job. Its lease expires, the queue redelivers the job, and a second worker writes the same deterministic keys, so the retry overwrites rather than duplicates.", path: ["queue", "workers", "queue", "workers", "storage"] },
+  ]}
+  caption="The bytes never pass through the API: uploads go straight to storage and playback goes straight to the CDN."
+/>
+
+The Video API handles small requests only: it creates rows, signs URLs and authorises playback. Uploads bypass it, as in the [object storage lesson](/learn/data/object-storage), which is what lets three or four API instances front a service moving petabytes. Object storage emits an event when the original is complete; the transcode service turns it into jobs on a queue. Players talk to the API once per playback and to the CDN for everything else. Playback heartbeats go to a stream and are counted asynchronously.
+
+## Deep dives
+
+### Resumable chunked upload
+
+A 4 GB upload over a 20 Mbps home uplink takes about 27 minutes (4 x 8,000 Mb / 20 Mb/s = 1,600 s). Over that time a laptop sleeps or a phone changes network, so the upload must survive interruption.
+
+Object storage multipart upload provides the mechanism. As of late 2026, Amazon S3's documented limits are 10,000 parts per upload and part sizes from 5 MiB to 5 GiB (the last part may be smaller). The part size therefore sets the maximum file size: 10,000 parts of 16 MiB is about 156 GiB, comfortably above the 50 GB requirement, while a 16 MiB part is small enough that a dropped connection loses at most a few seconds of work. The client uploads three or four parts in parallel, each to its own presigned URL, sends a checksum per part, and on reconnect calls `GET /uploads/{id}` to learn which parts the store already has (the API calls the store's list-parts operation) and uploads only the rest.
+
+| Option | How it resumes | Cost |
+| --- | --- | --- |
+| Multipart to object storage with presigned part URLs | Re-upload missing parts | Chosen: no bytes through our servers; client logic for parts |
+| tus protocol server in front of storage | `HEAD` returns the stored offset; `PATCH` continues from it | Byte-level resume and good client libraries, but our servers carry every byte |
+| Single `PUT` through the API | It does not | Rejected: a drop at 90% starts again, and the API carries 60 TB a day |
+
+Two details stop this from leaking money. A lifecycle rule aborts incomplete multipart uploads after seven days, because parts of abandoned uploads are stored and billed but invisible in a normal listing. And the completion handler checks the assembled object's size and checksum against what the client declared before enqueuing any transcoding.
+
+### The transcoding pipeline
+
+Transcoding is a batch workload with a deadline, which makes it a queue of jobs ([queues and streams](/learn/distributed/queues-and-streams)). On completion of an upload, a planner probes the original (duration, resolution, frame rate, codecs) and splits the work:
+
+```text
+8-minute 1080p source, 60-second chunks, six rungs
+chunks:      480 s / 60 s           = 8
+jobs:        8 chunks x 6 rungs     = 48 jobs
+wall time:   about one chunk-rung's encode time if 48 workers are free,
+             instead of the whole ladder end to end on one machine
+```
+
+Each job encodes one chunk of one rung and packages it into six-second segments. The ladder follows the example in Apple's HLS Authoring Specification, which gives target durations of six seconds, key frames every two seconds, and a sample H.264 ladder for 16:9 content. We take six of its rungs:
+
+| Rung | Resolution | H.264 bitrate |
+| --- | --- | --- |
+| 234p | 416 x 234 | 145 kb/s |
+| 360p | 640 x 360 | 365 kb/s |
+| 432p | 768 x 432 | 730 kb/s |
+| 540p | 960 x 540 | 2,000 kb/s |
+| 720p | 1280 x 720 | 3,000 kb/s |
+| 1080p | 1920 x 1080 | 6,000 kb/s |
+
+Key frames at fixed two-second intervals, aligned across every rung, are what allow the player to switch rungs at any segment boundary, and they let chunks be encoded independently and joined without a visible seam. A fixed ladder wastes bits on simple content (a slide deck does not need 6 Mbps at 1080p); Netflix's 2015 write-up on per-title encoding describes choosing a ladder per title from its measured complexity, which is the natural next step once the egress bill justifies the extra analysis.
+
+**Making workers idempotent.** A job may run twice: the queue redelivers when a lease expires, a spot instance disappears, or a worker finishes but crashes before acknowledging. So every job writes to deterministic keys derived from `(video_id, encode_id, rung, chunk)`. A second run produces the same objects and overwrites them; nothing is appended and nothing is counted. Long jobs extend their lease with a heartbeat rather than relying on a huge visibility timeout, so a dead worker's job is redelivered within a minute or two. A job that fails three times with backoff goes to a dead-letter queue with the error attached, because a corrupt original will fail forever and must not consume the fleet. The patterns are the ones in [delivery and idempotency](/learn/distributed/delivery-and-idempotency).
+
+**Manifests last.** When all chunks of a rung exist, a finaliser writes that rung's media playlist, then the multivariant playlist listing every finished rung, then flips the catalogue status. A player can never fetch a playlist that names a segment not yet written. Lower rungs are cheaper, so they finish first; publishing the video as soon as 360p and 720p are ready, and adding 1080p to the multivariant playlist later under a new `encode_id`, gets a viral upload playable sooner.
+
+### Adaptive bitrate playback and the manifest
+
+HLS is specified in RFC 8216. A **master playlist** (later drafts call it the multivariant playlist) lists the variants, each with its peak `BANDWIDTH` in bits per second and resolution. Each variant has a **media playlist** listing its segments and their durations. `EXT-X-TARGETDURATION` is the maximum segment duration, and `EXT-X-ENDLIST` says no more segments will be added, which is what makes a video-on-demand playlist cacheable for good.
+
+```text
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-STREAM-INF:BANDWIDTH=470000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"
+360p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3400000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6600000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+1080p/index.m3u8
+```
+
+The player, not the server, decides. It starts on a modest rung for a fast first frame, measures how quickly segments download and how much is buffered, and moves up or down between segments. The server's job is to make every rung available at every boundary and to state `BANDWIDTH` honestly; the RFC notes that an inaccurate value can cause playback stalls. MPEG-DASH (ISO/IEC 23009-1) follows the same model with an XML manifest, the MPD. Packaging segments as fragmented MP4 lets one set of segments serve both formats with two small manifests, so storage does not double.
+
+### Delivery, cost and access control
+
+The CDN is the product. At 98% hit ratio the origin serves 2% of 6.75 PB, about 135 TB a day; at 95% it serves 340 TB. Put an origin shield (one designated mid-tier cache) between edges and object storage so that a segment missing at fifty edges costs one origin fetch, not fifty. Segments and finished playlists are immutable, so they get `Cache-Control: public, max-age=31536000, immutable`.
+
+Access control must not defeat that caching. Signing every segment URL per viewer would make each URL unique and every request a miss. Instead, the playback endpoint checks the viewer's right to watch (owner, visibility, subscription; see [authorization](/learn/security/authorization)) and issues a short-lived signed cookie scoped to `/renditions/{video_id}/*`. The edge validates the signature and caches the object under its unsigned key. Amazon CloudFront's documentation recommends exactly this: signed cookies when granting access to many files, such as all the files of an HLS video, and signed URLs for individual files. Public videos skip signing entirely.
+
+<Callout kind="decision">
+Spend engineering time in proportion to the bill. Here that means hit ratio, bitrate efficiency and storage tiering first, transcoding efficiency a distant second, and the catalogue last.
+</Callout>
+
+### Counting views, approximately
+
+Incrementing `videos.view_count` per view turns a popular video into the hottest row in the database. Views are instead derived from playback heartbeats: the player batches an event every 30 seconds to `POST /playback-events`, which appends to a partitioned stream keyed by `video_id`. An aggregator counts a view when a session first passes the threshold the product chose (assume 30 seconds watched), deduplicates by `session_id` within a day, sums per video per minute, and writes the totals to a counts table that the catalogue reads. The count shown is minutes behind and slightly wrong, which the requirements allow. Billing-grade counts for creator payouts, if they exist, come from a nightly batch over the same events with fraud filtering, as in [search, analytics and CDC](/learn/data/search-analytics-cdc).
+
+### Storage tiering for the long tail
+
+Most videos are watched mostly in their first weeks. Lifecycle rules move each original to an archive tier as soon as transcoding succeeds (it is read again only to re-encode), and move renditions with no reads in 30 days to an infrequent-access tier, whose per-GB price is lower but which charges per retrieval. The estimate's year-one storage bill assumed 90% of renditions there. A further option is to delete the top rungs of videos unwatched for a year and re-encode them from the archived original on the next view; it saves storage at the price of a slow first play and a retrieval fee, so it suits only the very cold tail.
+
+## Failure modes
+
+**A video goes viral.** Thousands of edges miss on the same new segments at once. The origin shield collapses those into one fetch per segment; without it, object storage request rates spike and first frames slow everywhere. The view counter partitions by `video_id`, so one hot video lands on one stream partition; the aggregator pre-sums in memory before writing, so the counts table sees one update a minute. The catalogue row for the video is cached at the CDN for seconds. If the video is still transcoding, the early publish of lower rungs means people can watch at 720p.
+
+**Transcode backlog.** A burst of uploads, or reclaimed spot capacity, grows the queue. Uploads still succeed; time to playable degrades. The fleet scales on queue age, with an on-demand floor so that spot reclamation cannot stop the pipeline entirely.
+
+**Poison upload.** A corrupt or unusual file fails every attempt. Three attempts, then the dead-letter queue and a "processing failed" status to the creator, instead of an infinite retry loop.
+
+**CDN or region trouble.** A CDN outage in one region stalls playback there. A second CDN behind DNS steering is the standard mitigation, at the cost of splitting volume commitments.
+
+**Leaked signed cookie.** A cookie copied to another client works until it expires, so keep lifetimes short (minutes, refreshed by the player through the API) and scope them to one video.
+
+**Abandoned uploads.** Without the abort rule, incomplete parts accumulate as an invisible storage bill.
+
+## Growing the system
+
+**At 10 times the viewers**, egress approaches $20 million a month at the assumed price. In order: negotiate committed pricing and add a second CDN; adopt per-title ladders so simple content uses fewer bits; add a newer codec rung for devices that decode it, since newer codecs reach the same quality at lower bitrates in exchange for slower encoding and only partial device support. Transcoding cost rises with the extra codec, which the estimate shows is affordable.
+
+**At 10 times the uploads**, the transcode fleet grows linearly and becomes worth optimising: hardware encoders for the bulk rungs, and skipping rungs above the source resolution. Storage growth reaches half a petabyte a day, so tiering rules and deletion of unwatched top rungs move from option to necessity.
+
+**At 100 times**, the catalogue still fits a sharded relational store by `video_id`; the view pipeline needs more partitions; delivery needs caches placed closer to viewers than a public CDN's regional edges, which is a business negotiation as much as an engineering one. See [cost as a design constraint](/learn/reliability/cost-engineering) for how to frame those choices.
+
+## What to monitor
+
+- **Time to first frame** and **rebuffering ratio**, from player beacons, by device, region and CDN. These are the user's experience.
+- **CDN hit ratio** and **origin egress** per day. A one-point drop in hit ratio is a cost incident.
+- **Average delivered bitrate** per device class, against the ladder.
+- **Upload completion rate** and **time from upload complete to playable**, p50 and p95.
+- **Transcode queue age**, job failure rate and dead-letter count.
+- **View pipeline lag** from event to count.
+- **Storage by tier** and the bytes in incomplete multipart uploads.
+
+The playback SLOs (start success, time to first frame) carry the error budget; see [SLOs and error budgets](/learn/reliability/slos-and-error-budgets).
+
+## Further reading
+
+- [RFC 8216: HTTP Live Streaming](https://www.rfc-editor.org/rfc/rfc8216). The HLS specification: master and media playlists, `BANDWIDTH`, target duration and the end-list tag.
+- [HLS Authoring Specification for Apple devices](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices), Apple Developer documentation. Segment duration, key frame interval and a sample bitrate ladder.
+- [Amazon S3 multipart upload limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html), AWS documentation. Part counts and sizes that set the maximum resumable file.
+- [tus resumable upload protocol](https://tus.io/protocols/resumable-upload). An open protocol for byte-offset resumable uploads, the main alternative to multipart.
+- [Decide to use signed URLs or signed cookies](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-choosing-signed-urls-cookies.html), Amazon CloudFront documentation. Why multi-file content such as HLS uses signed cookies.
+- [Per-title encode optimization](https://netflixtechblog.com/per-title-encode-optimization-7e99442b62a2) (Netflix Technology Blog, 2015). Choosing a bitrate ladder per title from its complexity.

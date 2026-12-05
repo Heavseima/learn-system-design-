@@ -150,21 +150,19 @@ Post ids are 64-bit and time-ordered in the style of Twitter's Snowflake (millis
     { from: "client", to: "post", label: "POST /posts", via: "v", both: true },
     { from: "feed", to: "timeline", label: "read", both: true },
     { from: "feed", to: "ranker", label: "rank", both: true },
-    { from: "feed", to: "posts", label: "hydrate", via: "v", both: true },
-    { from: "post", to: "posts", label: "write", both: true },
+    { from: "feed", to: "posts", label: "hydrate", both: true },
+    { from: "post", to: "posts", label: "write", via: "v", both: true },
     { from: "post", to: "queue", label: "post event", style: "async" },
     { from: "queue", to: "workers", label: "consume", style: "async" },
-    { from: "workers", to: "graph", label: "followers", both: true },
+    { from: "workers", to: "graph", label: "read", both: true },
     { from: "workers", to: "timeline", label: "insert", via: "v" },
-    { from: "feed", to: "workers", label: "rebuild", style: "async" },
-    { from: "workers", to: "posts", label: "recent by author", via: "v", both: true },
   ]}
   steps={[
     { title: "Read the feed", text: "The feed service reads the user's 500 timeline ids, merges recent posts from the big accounts they follow out of its own memory, hands the candidates to the ranker, then hydrates the top 20 from the posts store and filters anything deleted or no longer visible.", path: ["client", "feed", "timeline", "feed", "ranker", "feed", "posts"] },
     { title: "Write a post", text: "The post service stores the post and publishes an event. A fan-out worker pages through the author's followers and inserts the post id into each active follower's timeline. Accounts over the threshold skip this step entirely.", path: ["client", "post", "posts", "post", "queue", "workers", "graph", "workers", "timeline"] },
-    { title: "Cold timeline", text: "A returning user has no materialised timeline. The feed service serves a page built by pulling from followees directly and asks a worker to rebuild the timeline from the graph and recent posts in the background.", path: ["client", "feed", "workers", "graph", "workers", "posts", "workers", "timeline"] },
+    { title: "Ranker times out", text: "The ranker misses its 80 ms budget. The feed service does not wait: it orders the candidates newest first, hydrates them and returns a chronological page, logged as degraded.", path: ["client", "feed", "timeline", "feed", "posts"] },
   ]}
-  caption="Posts and the graph are the truth; timelines are a rebuildable index of them. The feed service merges the two halves of the hybrid at read time."
+  caption="Posts and the graph are the truth; timelines are a rebuildable index of them. Rebuilding a cold timeline, covered in the deep dives, reuses the workers with the posts store and graph."
 />
 
 **The read path** does four things in order: gather candidates, rank, hydrate, filter. Candidates come from three places: the user's materialised timeline (one sorted-set read), the in-memory recent-post lists of the big accounts they follow, and the user's own posts from the last few minutes, read from `posts_by_author` so that a just-written post appears even before fan-out reaches it. The ranker returns an ordering; the feed service then fetches the bodies of the first page in one multi-get and drops any post that is deleted or not visible to this viewer.

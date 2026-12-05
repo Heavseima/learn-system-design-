@@ -1,0 +1,366 @@
+export const reviewed = "2026-12";
+
+Four engineers work on the order service. Last sprint one of them kept a branch open for nine days, and merging it took an afternoon of conflict resolution and broke the paging defaults on `main` for everyone else. The tech lead asks you to write down how the team branches, reviews and merges, so that `main` can be deployed at any moment and nobody spends another afternoon untangling a merge.
+
+By the end you will have a team workflow you can defend with research, and you will have practised its moves in a scratch repository: a real conflict resolved during a rebase, squash and rebase merges compared in the actual log, and a bad commit on `main` undone safely. Written against Git 2.56; the output shown was produced with Git 2.53, and none of these commands changed between the two.
+
+## What a team workflow has to achieve
+
+A branching model is a means to three ends. Judge every rule in it against them.
+
+- **`main` is always releasable.** Any commit on `main` has passed the same checks and could go to production today. If that is not true, every deploy starts with an investigation.
+- **Changes are small enough to review.** A reviewer can hold 200 lines in their head; they skim 2,000. Small changes also conflict less, because they spend less time apart from `main`.
+- **There is one clear path to production.** A change goes branch, pull request, checks, review, `main`, pipeline. No side doors, no "I pushed a hotfix directly".
+
+Three models dominate. They differ mostly in how long work lives away from `main`.
+
+| Model | Branch lifetime | How often work reaches `main` | Release process | Fits when |
+| --- | --- | --- | --- | --- |
+| Trunk-based, short-lived branches | Hours, a day or two at most | At least daily per developer | Any green `main` commit can ship | You deploy continuously and have CI you trust |
+| Long-lived feature branches | Days to weeks | When the feature is done | Merge, then stabilise | Rarely the best choice; mostly what teams drift into |
+| Git Flow (`develop`, release and hotfix branches) | Weeks; `develop` is permanent | At release time | Release branches cut from `develop` | You ship versioned software with several releases supported at once |
+
+The DORA research programme measured this. Its trunk-based development capability page reports that, in the 2016 and 2017 State of DevOps data, teams achieved higher software delivery and operational performance when they had three or fewer active branches, merged into trunk at least once a day, and had no code freezes or integration phases. That is an association across many teams, not a guarantee for yours.
+
+Git Flow's own author added a note to the original post in 2020 saying that for continuously delivered web applications a simpler workflow such as GitHub flow fits better. The order service is exactly that, so this lesson uses short-lived branches off `main`.
+
+## The life of a change
+
+A pull request is where automation and people check a change before it reaches `main`. Automation goes first, because it is cheaper than a reviewer's attention.
+
+<SequenceDiagram
+  title="One change from branch to main, with a failed check"
+  actors={["Developer", "Pull request", "CI", "Reviewer", "main"]}
+  messages={[
+    { from: "Developer", to: "Pull request", label: "open PR, 140 changed lines" },
+    { from: "Pull request", to: "CI", label: "run required checks" },
+    { from: "CI", to: "Pull request", label: "unit test failed", kind: "fail" },
+    { note: "Merge is blocked. No reviewer time is spent on a red build." },
+    { from: "Developer", to: "Pull request", label: "push a fix commit" },
+    { from: "Pull request", to: "CI", label: "re-run required checks" },
+    { from: "CI", to: "Pull request", label: "all checks green", kind: "reply" },
+    { from: "Reviewer", to: "Pull request", label: "approve, one comment" },
+    { from: "Pull request", to: "main", label: "squash merge" },
+    { from: "main", to: "CI", label: "build and test main", kind: "async" },
+    { note: "The branch is deleted. main is releasable again within minutes." },
+  ]}
+  caption="The failed check stops the change before a person reads it, and the merge is the only way onto main."
+/>
+
+Some habits that keep this loop fast:
+
+- **Keep pull requests small.** One logical change, ideally a few hundred lines at most. Split refactoring from behaviour change: a 40-file rename is easy to approve alone and impossible to review inside a feature.
+- **Let machines catch the mechanical things.** Formatting, lint, compile errors, failing tests, vulnerable dependencies and secrets in the diff belong in [the CI pipeline](/learn/cicd/ci-pipeline-design). A reviewer pointing out formatting is a pipeline gap.
+- **Review for what machines cannot see.** Is this the right change, is it named well, what happens on the failure path, is there a test for the bug?
+- **Review etiquette.** Answer within a working day, mark non-blocking comments ("nit:"), ask rather than order, and let the author resolve a thread once it is addressed.
+
+## Merge strategies and what they do to history
+
+GitHub, GitLab and Bitbucket offer three ways to land an approved pull request. All three produce the same files on `main`. They differ in the commits.
+
+| Strategy | What lands on `main` | History reads as | Costs |
+| --- | --- | --- | --- |
+| Merge commit | Every branch commit plus a merge commit with two parents | A graph showing when work joined | Noisy log, "fix review comment" commits survive forever |
+| Squash | One new commit containing the whole diff | One line per pull request | Loses intermediate commits; the branch's commits are not ancestors of `main` |
+| Rebase | Each branch commit replayed on top of `main` with new hashes | A straight line, commit by commit | Every commit should build on its own, or `git bisect` lands on broken ones |
+
+Here is the same three-commit branch (`expose-info`) landed each way on a `main` that had moved on by one commit, taken from the hands-on repository below. With a merge commit:
+
+```text
+*   1c4bcb8 Merge branch 'expose-info' into try-merge
+|\  
+| * 4ece008 Fix review comment
+| * 3635946 Expose the info endpoint too
+| * 62fe1cb Expose the health endpoint
+* | 1ba69ae Set default page size to 25
+|/  
+* c1829df Cap page size at 50 to protect the database
+```
+
+Squashed, the three commits become one with a message written at merge time:
+
+```text
+* c6d5cb2 Expose health and info endpoints
+* 1ba69ae Set default page size to 25
+* c1829df Cap page size at 50 to protect the database
+```
+
+Rebased, the three commits are replayed with new hashes (compare `62fe1cb` above with `6af6a45` here), and "Fix review comment" is now permanent history:
+
+```text
+* 247dbb5 Fix review comment
+* e620fbf Expose the info endpoint too
+* 6af6a45 Expose the health endpoint
+* 1ba69ae Set default page size to 25
+* c1829df Cap page size at 50 to protect the database
+```
+
+<Callout kind="decision">
+Squash merging is the sensible default for small pull requests: one commit per change, each one passed CI, and a revert undoes exactly one pull request. Choose rebase merging only if your team curates commits before merging, and merge commits only if you need to see where branches joined.
+</Callout>
+
+## Keeping a branch current, and resolving a conflict
+
+While your branch is open, `main` moves. You bring the new commits in with one of two commands.
+
+- `git merge main` records a merge commit on your branch. Nothing is rewritten, so it is always safe, even on a branch others have pulled.
+- `git rebase main` replays your commits on top of the new `main`, rewriting their hashes. The history is linear, but you must `git push --force-with-lease` afterwards, which is fine on your own short-lived branch and wrong on a shared one.
+
+A conflict means both sides changed the same lines and Git will not guess. During a rebase Git stops on the commit that conflicts and writes both versions into the file between markers. `HEAD` is the side you are rebasing onto (`main`), and the other side is your commit:
+
+```text
+spring.application.name=orders
+orders.page.default-size=20
+<<<<<<< HEAD
+orders.page.max-size=200
+=======
+orders.page.max-size=50
+>>>>>>> 5202c9e (Cap page size at 50 to protect the database)
+```
+
+Resolving is a decision, not an edit: you choose what the code should say given both changes. Edit the file to its final content, `git add` it, then `git rebase --continue`. `git rebase --abort` puts the branch back exactly as it was. Short-lived branches make these conflicts rarer and smaller.
+
+## Protected branches, required checks and merge queues
+
+Rules only hold if the platform enforces them. On GitHub, branch protection rules or rulesets on `main` should at least require a pull request with one approval, require the CI checks to pass, and block force pushes and deletion. "Require branches to be up to date before merging" makes each pull request re-test against the latest `main`, which is correct and gets slow once several pull requests compete.
+
+A merge queue solves that. When an approved pull request joins the queue, GitHub creates a temporary branch containing the latest `main`, the pull requests ahead of it and this one, and runs the required checks on that combination. If they pass, it merges; if not, it removes the pull request and rebuilds the group without it. Workflows must trigger on the `merge_group` event as well as `pull_request`, or required checks never report and nothing merges. [GitHub Actions in practice](/learn/cicd/github-actions) shows the trigger.
+
+## Feature flags instead of long branches
+
+The usual excuse for a long branch is "the feature is not finished". The fix is to merge unfinished work behind a flag that is off in production. The code reaches `main` daily, conflicts stay small, and turning the feature on becomes a configuration change you can make and undo without a deploy. Flags carry their own cost: every one is a branch in the code that needs a test for both states and an owner who deletes it once the feature is fully on. [Safe deploys and progressive delivery](/learn/reliability/safe-deploys) covers rolling a flag out to a percentage of users.
+
+## Commit messages that help
+
+Six months from now someone runs `git log` or `git blame` on the line you changed to find out why. The `git commit` documentation recommends a first line of no more than 50 characters summarising the change, a blank line, then a body. Write the first line in the imperative ("Cap page size at 50"), and use the body for the why: "Unbounded pages let one back-office query scan 400,000 rows." With squash merging, the pull request title and description usually become that commit, so write them with the same care. Some teams adopt the Conventional Commits format (`fix:`, `feat:`) so that tools can generate changelogs; [artifacts and versioning](/learn/cicd/artifacts-and-versioning) uses that.
+
+## Undoing mistakes: revert, reset and reflog
+
+Which tool you use depends on whether anyone else has the commit.
+
+| Situation | Command | What it does |
+| --- | --- | --- |
+| Bad commit already on `main` | `git revert <sha>` | Adds a new commit that applies the inverse diff. History is kept; nobody else is disrupted |
+| Bad commits only on your machine | `git reset --hard <sha>` | Moves your branch pointer back and discards the working tree changes |
+| You reset or rebased and want it back | `git reflog`, then `git reset --hard HEAD@{n}` | Finds where `HEAD` pointed before, for about 90 days by default |
+
+Never `reset` and force-push a shared branch: everyone who pulled the old commits now has history that `main` no longer contains, and their next push can bring the bad commit back. The reflog is local to your clone, so it rescues your mistakes, not a colleague's.
+
+<Callout kind="production">
+Reverting is the fastest safe rollback of code on `main`, and it goes through the same pipeline as any change. Make "revert first, investigate second" the team's reflex when a merge breaks `main`.
+</Callout>
+
+## Hands-on
+
+You need Git 2.28 or later (for `git init -b`) and a terminal. No remote is needed: everything happens in a scratch repository. If Git asks who you are, run `git config user.name` and `git config user.email` inside the repository first.
+
+1. Create the repository with the order service's paging configuration:
+
+```bash
+git init -b main orders-git
+cd orders-git
+printf 'spring.application.name=orders\norders.page.default-size=20\norders.page.max-size=100\n' > application.properties
+git add application.properties
+git commit -m "Add order paging defaults"
+```
+
+2. Make two branches that change the same line in different ways, then land the first one on `main`:
+
+```bash
+git switch -c raise-max-page
+sed -i.bak 's/max-size=100/max-size=200/' application.properties
+git commit -am "Raise maximum page size to 200 for the back office"
+git switch main
+git switch -c cap-page-size
+sed -i.bak 's/max-size=100/max-size=50/' application.properties
+git commit -am "Cap page size at 50 to protect the database"
+git switch main
+git merge raise-max-page
+```
+
+(`-i.bak` works with both GNU and macOS `sed`; the backup files are untracked and harmless.)
+
+3. Bring `cap-page-size` up to date with `main`:
+
+```bash
+git switch cap-page-size
+git rebase main
+```
+
+You should see the conflict:
+
+```text
+Auto-merging application.properties
+CONFLICT (content): Merge conflict in application.properties
+error: could not apply 5202c9e... Cap page size at 50 to protect the database
+```
+
+`cat application.properties` shows the markers from the conflict section above.
+
+4. Resolve it. The team decides 50 wins. Write the final file, mark it resolved and continue (`-c core.editor=true` accepts the commit message unchanged):
+
+```bash
+printf 'spring.application.name=orders\norders.page.default-size=20\norders.page.max-size=50\n' > application.properties
+git add application.properties
+git -c core.editor=true rebase --continue
+git switch main
+git merge --ff-only cap-page-size
+git log --oneline
+```
+
+```text
+c1829df Cap page size at 50 to protect the database
+9f78c09 Raise maximum page size to 200 for the back office
+09de3ad Add order paging defaults
+```
+
+Your hashes will differ throughout.
+
+5. Create a three-commit branch, then move `main` on by one commit:
+
+```bash
+git switch -c expose-info
+echo 'management.endpoints.web.exposure.include=health' >> application.properties
+git commit -am "Expose the health endpoint"
+sed -i.bak 's/include=health/include=health,info/' application.properties
+git commit -am "Expose the info endpoint too"
+echo 'management.info.env.enabled=true' >> application.properties
+git commit -am "Fix review comment"
+git switch main
+sed -i.bak 's/default-size=20/default-size=25/' application.properties
+git commit -am "Set default page size to 25"
+```
+
+6. Land the branch three ways, each on its own copy of `main`, and compare:
+
+```bash
+git switch -c try-merge main
+git merge --no-ff --no-edit expose-info
+git switch -c try-squash main
+git merge --squash expose-info
+git commit -m "Expose health and info endpoints"
+git switch -c try-rebase expose-info
+git rebase main
+git log --graph --oneline try-merge
+git log --graph --oneline try-squash
+git log --graph --oneline try-rebase
+```
+
+You should see the three graphs from the merge strategies section: a fork and a merge commit, a single squashed commit, and three replayed commits with new hashes.
+
+7. Adopt the squash result as `main`, push a bad change, and revert it:
+
+```bash
+git switch main
+git merge --ff-only try-squash
+sed -i.bak 's/max-size=50/max-size=5/' application.properties
+git commit -am "Tune page size"
+git revert --no-edit HEAD
+git log --oneline -3
+grep max-size application.properties
+```
+
+```text
+82458f2 Revert "Tune page size"
+a23772e Tune page size
+c6d5cb2 Expose health and info endpoints
+orders.page.max-size=50
+```
+
+The bad commit is still in history and its effect is gone. Finally, reset two commits locally, then recover them from the reflog:
+
+```bash
+git reset --hard HEAD~2
+git reflog -3
+git reset --hard 'HEAD@{1}'
+```
+
+```text
+c6d5cb2 HEAD@{0}: reset: moving to HEAD~2
+82458f2 HEAD@{1}: revert: Revert "Tune page size"
+a23772e HEAD@{2}: commit: Tune page size
+```
+
+After the last command `git log --oneline -1` shows the revert commit again.
+
+## Common mistakes
+
+**Force-pushing a rewritten shared branch.** Symptom: a colleague's `git pull` reports `hint: You have divergent branches and need to specify how to reconcile them`, and after they merge, commits you removed reappear. Fix: on shared branches, `revert` instead of `reset`; on your own branch use `git push --force-with-lease`, which refuses if the remote moved since you last fetched.
+
+**Committing conflict markers.** Symptom: the build fails on `<<<<<<< HEAD` in a source file, or worse, a properties file loads with a key named `<<<<<<< HEAD`. Fix: `git diff --check` flags leftover markers; run it before `git add`, and let CI compile every change.
+
+**Required checks that never report.** Symptom: a pull request joins the merge queue, the required check stays in its waiting state because no workflow run starts for the queue's branch, and the merge never happens. Fix: add `merge_group` to the workflow's `on:` triggers.
+
+**Squash merging and continuing on the same branch.** Symptom: the next pull request from that branch shows the already-merged commits again, often with conflicts, because the squash commit on `main` is not their descendant. Fix: delete the branch after a squash merge and start the next change from fresh `main`.
+
+**The nine-day branch.** Symptom: an afternoon of conflicts and a review nobody can do properly. Fix: merge daily behind a feature flag, and split refactors into their own pull requests.
+
+## Checklist
+
+- [ ] `main` is protected: pull request required, at least one approval, required checks, no force pushes, no deletion.
+- [ ] Every change reaches `main` through a pull request, including hotfixes.
+- [ ] Branches are expected to live a day or two; anything older is discussed at stand-up.
+- [ ] The team has agreed one merge strategy and disabled the others in the repository settings.
+- [ ] Formatting, lint, tests and dependency checks run in CI, so reviewers do not check them by hand.
+- [ ] Unfinished features merge behind flags, and every flag has an owner and a removal date.
+- [ ] Workflows trigger on `merge_group` if the merge queue is enabled.
+- [ ] Everyone knows that a bad merge on `main` is reverted first and investigated second.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You rebased your branch onto main and pushed with git push --force. A teammate who had checked out your branch to help runs git pull. What happens?",
+      options: [
+        "Their pull fast-forwards to your new commits",
+        "Git reports divergent branches, and if they merge, the old commits come back alongside the rebased ones",
+        "The push was rejected, so nothing changes",
+        "Their local commits are deleted",
+      ],
+      answer: 1,
+      why: "Rebasing created new commits with new hashes, so their copy and the remote have diverged. Merging the two keeps both versions of every commit. This is why rebase belongs on branches only you use; --force-with-lease would not help here, since it only checks the remote, not their clone.",
+    },
+    {
+      q: "A pull request with three commits is squash merged. The author keeps working on the same branch and opens a second pull request. What do they see?",
+      options: [
+        "Only the new commits, because Git knows the old ones were merged",
+        "An error: branches cannot be reused after a squash merge",
+        "The three already-merged commits listed again, often with conflicts",
+        "The second pull request is merged automatically",
+      ],
+      answer: 2,
+      why: "The squash commit on main has the same content but is not a descendant of the branch's commits, so Git still considers them unmerged. Start each change from a fresh branch off main.",
+    },
+    {
+      q: "A commit merged to main an hour ago doubled the error rate. Three other pull requests have merged since. What is the safest way to undo it?",
+      options: [
+        "git revert the bad commit through a pull request",
+        "git reset --hard to the commit before it and force-push main",
+        "Find the author's reflog and restore main from it",
+        "Cherry-pick the three later commits onto a new branch and rename it to main",
+      ],
+      answer: 0,
+      why: "Revert adds an inverse commit and keeps everyone's history valid, and it goes through the normal checks. Resetting main discards the three later merges and breaks every clone. Reflog is local and records pointer moves, not a shared undo.",
+    },
+    {
+      q: "Your team enables a merge queue on main. Pull requests pass checks but sit in the queue until they are removed. The workflow triggers on pull_request and push to main. What is missing?",
+      options: [
+        "The workflow needs workflow_dispatch",
+        "The workflow needs the merge_group trigger",
+        "Branch protection must require linear history",
+        "The queue needs a minimum of two pull requests",
+      ],
+      answer: 1,
+      why: "The queue tests a temporary branch and waits for required checks reported against the merge_group event. Without that trigger no check ever reports, so nothing merges.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Trunk-based development](https://dora.dev/capabilities/trunk-based-development/), DORA. The research finding cited above, with how to implement and measure the practice.
+- [Managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue), GitHub Docs. How the queue groups pull requests and the `merge_group` trigger.
+- [About rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets), GitHub Docs. Protecting `main` with rulesets and how they combine with branch protection rules.
+- [git-rebase](https://git-scm.com/docs/git-rebase) and [git-revert](https://git-scm.com/docs/git-revert), Git reference. Exact behaviour of the two commands that rewrite and undo history.
+- [A successful Git branching model](https://nvie.com/posts/a-successful-git-branching-model/), Vincent Driessen. The original Git Flow post, including the 2020 note on when not to use it.

@@ -359,14 +359,14 @@ The `Origin` line names the source that won, which is the first thing to read wh
     },
     {
       q: "A teammate adds @Max(500) to maxPageSize, sets 5000 in a profile file, and the service starts without complaint. What is most likely missing?",
-      options: ["@Valid on the record component", "@Validated on the record, or a Bean Validation implementation on the classpath", "@ConstructorBinding on the record", "A @Component annotation on the record"],
-      answer: 1,
+      options: ["@Valid on the record component", "@ConstructorBinding on the record", "A @Component annotation on the record", "@Validated on the record, or a Bean Validation implementation on the classpath"],
+      answer: 3,
       why: "Boot validates configuration properties only when the class has @Validated and a validator is available. @Valid cascades into nested objects; @ConstructorBinding is not needed for a single-constructor record.",
     },
     {
       q: "Startup fails with InvalidConfigDataPropertyException mentioning spring.profiles.active and application-staging.properties. What happened?",
-      options: ["The staging profile name contains an invalid character", "spring.profiles.active was set inside a profile-specific file, which is not allowed", "The staging file is missing", "Two profiles set the same property"],
-      answer: 1,
+      options: ["spring.profiles.active was set inside a profile-specific file, which is not allowed", "The staging profile name contains an invalid character", "The staging file is missing", "Two profiles set the same property"],
+      answer: 0,
       why: "spring.profiles.active, include and group may only be set in non-profile-specific documents. A missing file is simply skipped, and duplicate keys resolve by precedence without an error.",
     },
     {

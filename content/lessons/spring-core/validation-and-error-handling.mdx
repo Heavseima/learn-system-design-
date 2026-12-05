@@ -1,0 +1,556 @@
+export const reviewed = "2026-12";
+
+The mobile team has filed two bugs against the order service. A create request with no `items` returns 500 and pages the on-call engineer for what is the client's mistake, and `GET /orders/99` returns 404 with an empty body, so the app cannot tell "no such order" from "wrong URL". They want every error as JSON they can parse, with the offending field named.
+
+By the end, bad input returns 400 with a list of field errors, a missing order returns 404, cancelling an order twice returns 409, and all of them, including Spring's own errors, share one body format defined by RFC 9457. Written against Spring Boot 4.2 (Spring Framework 7.1, Hibernate Validator 9.1) and Java 25.
+
+You start from the order service built in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers), which ends with exactly these two bugs.
+
+## Constraints on the request records
+
+Bean Validation (Jakarta Validation 3.1, implemented by Hibernate Validator) checks constraint annotations on an object and reports every violation at once. Spring MVC runs it on a request body before your method is called. Add the starter in `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-validation</artifactId>
+</dependency>
+```
+
+Constraints go on the record components. Hibernate Validator reads them from the record's fields, so they apply whichever way the record was built. Replace `CreateOrderRequest.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+
+public record CreateOrderRequest(
+        @NotBlank String customerId,
+        @NotEmpty @Size(max = 50) List<@NotNull @Valid Item> items) {
+
+    public record Item(
+            @NotBlank @Sku String sku,
+            @Positive @Max(1000) int quantity,
+            @NotNull @Positive BigDecimal unitPrice) {}
+
+    List<Order.LineItem> toLineItems() {
+        return items.stream()
+                .map(i -> new Order.LineItem(i.sku(), i.quantity(), i.unitPrice()))
+                .toList();
+    }
+}
+```
+
+What each one buys:
+
+- `@NotBlank` rejects null, empty and whitespace-only strings. `@NotNull` alone would accept `""`.
+- `@NotEmpty` on the list rejects both a missing `items` and `[]`, which is the 500 from the bug report.
+- `List<@NotNull @Valid Item>` puts constraints on each element. `@Valid` cascades into the nested record; without it, the item constraints are never read. `@NotNull` matters separately, because cascading skips null elements, and `"items":[null]` would otherwise reach `toLineItems()` and throw.
+- `@Size(max = 50)` and `@Max(1000)` bound the work one request can create. Unbounded lists are how a single client exhausts memory.
+
+Now tell Spring to validate the body. In the controller, `create` gains `@Valid` (the full controller is in the next section):
+
+```java
+    public ResponseEntity<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request,
+                                                UriComponentsBuilder uris) {
+```
+
+When validation fails, the method never runs and Spring throws `MethodArgumentNotValidException`, carrying a `BindingResult` with one `FieldError` per violation. Field paths follow the object graph: `items[0].quantity`.
+
+### A custom constraint, briefly
+
+When the same rule appears on several fields, give it a name. The cheapest custom constraint composes existing ones, so it needs no validator class. In `Sku.java`:
+
+```java
+package com.example.orders;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+import jakarta.validation.Constraint;
+import jakarta.validation.Payload;
+import jakarta.validation.ReportAsSingleViolation;
+import jakarta.validation.constraints.Pattern;
+
+@Pattern(regexp = "[A-Z]+-[0-9]+")
+@ReportAsSingleViolation
+@Constraint(validatedBy = {})
+@Target({ElementType.FIELD, ElementType.PARAMETER})
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Sku {
+
+    String message() default "must look like BOOK-1";
+
+    Class<?>[] groups() default {};
+
+    Class<? extends Payload>[] payload() default {};
+}
+```
+
+`@ReportAsSingleViolation` replaces the pattern's generic message with yours. A rule that needs code (a checksum, two fields compared) takes a `ConstraintValidator` class named in `validatedBy`.
+
+## Path and query parameters use method validation
+
+`@Valid` works on objects. A path variable or query parameter is a plain `long` or `int`, so you put the constraint directly on the parameter. Since Spring Framework 6.1, MVC notices constraint annotations on handler parameters and validates the whole method call, throwing `HandlerMethodValidationException`. Do not put `@Validated` on the controller class: that switches to the older AOP proxy, which throws `ConstraintViolationException` instead, and the Framework reference says to remove it.
+
+The rule for which exception you get, from the Framework 7.1 reference: a method with constraint annotations on its parameters gets method validation, which also covers any `@Valid` arguments, and fails with `HandlerMethodValidationException`. A method whose only validation is `@Valid` on a body gets `MethodArgumentNotValidException`. Handle both.
+
+The full `OrderController.java`, first the imports and the read path:
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.PositiveOrZero;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriComponentsBuilder;
+
+@RestController
+@RequestMapping("/orders")
+public class OrderController {
+
+    private final OrderService orders;
+
+    public OrderController(OrderService orders) {
+        this.orders = orders;
+    }
+
+    @GetMapping("/{id}")
+    public OrderResponse get(@PathVariable @Positive long id) {
+        return orders.find(id)
+                .map(OrderResponse::from)
+                .orElseThrow(() -> new OrderNotFoundException(id));
+    }
+```
+
+Then the write paths, including a new cancel endpoint:
+
+```java
+    @PostMapping
+    public ResponseEntity<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request,
+                                                UriComponentsBuilder uris) {
+        Order order = orders.place(request.customerId(), request.toLineItems());
+        URI location = uris.path("/orders/{id}").buildAndExpand(order.id()).toUri();
+        return ResponseEntity.created(location).body(OrderResponse.from(order));
+    }
+
+    @PostMapping("/{id}/cancel")
+    public OrderResponse cancel(@PathVariable long id) {
+        return OrderResponse.from(orders.cancel(id));
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> delete(@PathVariable long id) {
+        if (!orders.delete(id)) {
+            throw new OrderNotFoundException(id);
+        }
+        return ResponseEntity.noContent().build();
+    }
+```
+
+And the list, which closes the class:
+
+```java
+    @GetMapping
+    public OrderPage list(@RequestParam(defaultValue = "0") @PositiveOrZero int page,
+                          @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        var items = orders.list(page, size).stream()
+                .map(OrderResponse::from)
+                .toList();
+        return new OrderPage(items, page, size, orders.count());
+    }
+}
+```
+
+Two decisions are visible here. `get` now returns the record and throws when the order is missing, so the 404 body is written in one place instead of in every handler. And `list` rejects `size=500` with a 400 rather than silently clamping it as the exemplar did; a client that asked for 500 and got 100 may stop paging early and think it has everything. Either is defensible; rejecting is easier to debug.
+
+## Where validation stops and business rules start
+
+Bean Validation answers "is this request well formed?" using only the request. It cannot answer "may this order be cancelled?", because that depends on stored state. Those rules live in the service and fail with domain exceptions that know nothing about HTTP.
+
+The two exceptions, in `OrderNotFoundException.java`:
+
+```java
+package com.example.orders;
+
+public class OrderNotFoundException extends RuntimeException {
+
+    public OrderNotFoundException(long id) {
+        super("Order " + id + " does not exist");
+    }
+}
+```
+
+And `IllegalOrderStateException.java`:
+
+```java
+package com.example.orders;
+
+public class IllegalOrderStateException extends RuntimeException {
+
+    public IllegalOrderStateException(long id, Order.Status from, Order.Status to) {
+        super("Order %d is %s and cannot become %s".formatted(id, from, to));
+    }
+}
+```
+
+The rule, in `OrderService.java`, added after `place`:
+
+```java
+    public Order cancel(long id) {
+        Order order = orders.findById(id).orElseThrow(() -> new OrderNotFoundException(id));
+        if (order.status() == Order.Status.SHIPPED || order.status() == Order.Status.CANCELLED) {
+            throw new IllegalOrderStateException(id, order.status(), Order.Status.CANCELLED);
+        }
+        return orders.save(new Order(order.id(), order.customerId(), order.lineItems(),
+                Order.Status.CANCELLED, order.createdAt()));
+    }
+```
+
+A useful test of where a check belongs: if a message listener or a batch job calling the service must also obey it, it is a business rule and belongs in the service, whatever the controller validates.
+
+## One advice, one error format
+
+RFC 9457 (which replaced RFC 7807) defines a JSON error body served as `application/problem+json`, with `type` (a URI naming the kind of problem), `title`, `status`, `detail` and `instance`, plus any extension members you add. Spring models it as `ProblemDetail`, and `ResponseEntityExceptionHandler` already maps every Spring MVC exception to one. Extend it once, and add your own exceptions.
+
+<ArchDiagram
+  title="How a failure becomes a problem response"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "dispatcher", label: "DispatcherServlet", kind: "service", col: 2, row: 2 },
+    { id: "adapter", label: "Handler adapter", kind: "service", col: 3, row: 2 },
+    { id: "validator", label: "Bean Validation", kind: "worker", col: 3, row: 1, note: "@Valid, @Positive" },
+    { id: "controller", label: "OrderController", kind: "service", col: 4, row: 2 },
+    { id: "service", label: "OrderService", kind: "service", col: 5, row: 2, note: "business rules" },
+    { id: "advice", label: "ApiExceptionHandler", kind: "gateway", col: 2, row: 3, note: "ProblemDetail" },
+  ]}
+  edges={[
+    { from: "client", to: "dispatcher", label: "HTTP", both: true },
+    { from: "dispatcher", to: "adapter", label: "invoke", both: true },
+    { from: "adapter", to: "validator", label: "check", both: true },
+    { from: "adapter", to: "controller", label: "call", both: true },
+    { from: "controller", to: "service", label: "cancel", both: true },
+    { from: "dispatcher", to: "advice", label: "throws", both: true },
+  ]}
+  steps={[
+    { title: "Valid request", text: "The adapter binds the body, Bean Validation finds nothing, and the controller and service run. The advice is never involved.", path: ["client", "dispatcher", "adapter", "validator", "adapter", "controller", "service", "controller", "adapter", "dispatcher", "client"] },
+    { title: "Validation fails", text: "Validation reports a blank customerId. The adapter throws MethodArgumentNotValidException before the controller runs; the advice turns it into a 400 with one entry per field.", path: ["client", "dispatcher", "adapter", "validator", "adapter", "dispatcher", "advice", "dispatcher", "client"] },
+    { title: "Business rule fails", text: "The request is well formed, but the order is already cancelled. The service throws IllegalOrderStateException, it unwinds through the controller, and the advice maps it to 409.", path: ["client", "dispatcher", "adapter", "validator", "adapter", "controller", "service", "controller", "adapter", "dispatcher", "advice", "dispatcher", "client"] },
+  ]}
+  caption="Validation fails before your code runs, business rules fail inside it, and both leave through the same advice."
+/>
+
+The advice, in `ApiExceptionHandler.java`. First the imports, the base for problem `type` URIs, and a record for one field error:
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+import java.util.List;
+import java.util.stream.Stream;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.validation.method.ParameterErrors;
+import org.springframework.validation.method.ParameterValidationResult;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+@RestControllerAdvice
+class ApiExceptionHandler extends ResponseEntityExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
+    private static final String TYPES = "https://api.example.com/problems/";
+
+    record FieldViolation(String field, String message) {}
+```
+
+Then the domain exceptions and a catch-all:
+
+```java
+    @ExceptionHandler(OrderNotFoundException.class)
+    ProblemDetail orderNotFound(OrderNotFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, "order-not-found", "Order not found", ex.getMessage());
+    }
+
+    @ExceptionHandler(IllegalOrderStateException.class)
+    ProblemDetail illegalState(IllegalOrderStateException ex) {
+        return problem(HttpStatus.CONFLICT, "illegal-state-transition",
+                "Illegal state transition", ex.getMessage());
+    }
+
+    @ExceptionHandler(Exception.class)
+    ProblemDetail unexpected(Exception ex) {
+        log.error("Unhandled exception", ex);
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "internal-error",
+                "Internal error", "The request could not be completed.");
+    }
+
+    private static ProblemDetail problem(HttpStatus status, String type, String title, String detail) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
+        problem.setType(URI.create(TYPES + type));
+        problem.setTitle(title);
+        return problem;
+    }
+```
+
+Then the two validation overrides, which add the field errors as an `errors` extension member:
+
+```java
+    @Override
+    protected ResponseEntity<Object> handleMethodArgumentNotValid(
+            MethodArgumentNotValidException ex, HttpHeaders headers,
+            HttpStatusCode status, WebRequest request) {
+        List<FieldViolation> errors = ex.getFieldErrors().stream()
+                .map(e -> new FieldViolation(e.getField(), e.getDefaultMessage()))
+                .toList();
+        return handleExceptionInternal(ex, invalid(ex.getBody(), errors), headers, status, request);
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleHandlerMethodValidationException(
+            HandlerMethodValidationException ex, HttpHeaders headers,
+            HttpStatusCode status, WebRequest request) {
+        List<FieldViolation> errors = ex.getParameterValidationResults().stream()
+                .flatMap(ApiExceptionHandler::violations)
+                .toList();
+        return handleExceptionInternal(ex, invalid(ex.getBody(), errors), headers, status, request);
+    }
+```
+
+And two helpers, which close the class. A `HandlerMethodValidationException` groups errors by parameter; a `@Valid` body inside it arrives as `ParameterErrors` with its own field errors, so `violations` unpacks those instead of reporting the whole body under its parameter name:
+
+```java
+    private static Stream<FieldViolation> violations(ParameterValidationResult result) {
+        if (result instanceof ParameterErrors errors) {
+            return errors.getFieldErrors().stream()
+                    .map(e -> new FieldViolation(e.getField(), e.getDefaultMessage()));
+        }
+        String name = result.getMethodParameter().getParameterName();
+        return result.getResolvableErrors().stream()
+                .map(e -> new FieldViolation(name, e.getDefaultMessage()));
+    }
+
+    private static ProblemDetail invalid(ProblemDetail problem, List<FieldViolation> errors) {
+        problem.setType(URI.create(TYPES + "validation"));
+        problem.setTitle("Invalid request");
+        problem.setProperty("errors", errors);
+        return problem;
+    }
+}
+```
+
+An `@ExceptionHandler` method that returns `ProblemDetail` gets its status from the object and the `application/problem+json` content type. Spring picks the handler whose declared exception is closest to the thrown one, so `Exception.class` catches only what nothing more specific claims; the framework exceptions still go to the inherited handlers. `setProperty` adds a top-level member, so the body has `errors` beside `title`.
+
+| Exception | Status | Problem `type` |
+| --- | --- | --- |
+| `MethodArgumentNotValidException` (invalid `@Valid` body) | 400 | `.../problems/validation`, with `errors` |
+| `HandlerMethodValidationException` (invalid parameter) | 400 | `.../problems/validation`, with `errors` |
+| `HttpMessageNotReadableException` (malformed JSON) | 400 | `about:blank`, omitted from the body |
+| `MethodArgumentTypeMismatchException` (`size=abc`) | 400 | `about:blank` |
+| `OrderNotFoundException` | 404 | `.../problems/order-not-found` |
+| `NoResourceFoundException` (unmapped path) | 404 | `about:blank` |
+| `IllegalOrderStateException` | 409 | `.../problems/illegal-state-transition` |
+| Anything else | 500 | `.../problems/internal-error` |
+
+<Callout kind="decision">
+Spring Boot can do the framework half without any code: `spring.mvc.problemdetails.enabled=true` (default `false` in Boot 4.2) registers Boot's own `ResponseEntityExceptionHandler`. It backs off when you declare one, as here, so the property is redundant once you have this advice. Use it for a service with no domain exceptions; write the advice the day you have one.
+</Callout>
+
+## Not leaking internals
+
+An error body is read by people outside your team. Three habits keep it safe:
+
+- **The 500 detail is a fixed sentence.** The stack trace and the exception message go to the log with `log.error`, where the trace id ties them to the request. A `NullPointerException` message names your classes and fields.
+- **Domain messages are written for clients.** "Order 1 is CANCELLED and cannot become CANCELLED" is fine. "Duplicate key value violates unique constraint orders_pkey" is not; translate persistence exceptions in the service.
+- **Boot's own error page stays quiet.** Errors that never reach MVC (a filter failure, for example) are rendered by Boot's `/error` endpoint. In Boot 4 its switches moved from `server.error.*` to `spring.web.error.*`; `spring.web.error.include-stacktrace` defaults to `never`. Leave it.
+
+## Hands-on
+
+Start from the finished order service of [the REST lesson](/learn/spring-core/rest-controllers). You need JDK 25 and `curl`.
+
+1. Add the validation starter to `pom.xml`. Replace `CreateOrderRequest.java` and `OrderController.java` (its three blocks in order), and add `Sku.java`, `OrderNotFoundException.java`, `IllegalOrderStateException.java` and `ApiExceptionHandler.java` (its four blocks in order) from the sections above. Add the `cancel` method to `OrderService.java`.
+
+2. Start the service:
+
+```bash
+./mvnw spring-boot:run
+```
+
+3. Send a body with three problems at once. All three come back together (your `Date` and, later, `createdAt` will differ):
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"","items":[{"sku":"book 1","quantity":0,"unitPrice":12.50}]}'
+```
+
+```text
+HTTP/1.1 400 
+Content-Type: application/problem+json
+Transfer-Encoding: chunked
+Date: Sat, 05 Dec 2026 18:01:54 GMT
+Connection: close
+
+{"detail":"Invalid request content.","status":400,"title":"Invalid request","type":"https://api.example.com/problems/validation","errors":[{"field":"items[0].quantity","message":"must be greater than 0"},{"field":"items[0].sku","message":"must look like BOOK-1"},{"field":"customerId","message":"must not be blank"}]}
+```
+
+The order of `errors` is not fixed between runs; Hibernate Validator does not promise one. Sort them if clients or tests compare the list.
+
+4. The bug from the report, a missing `items`, and a bad query parameter:
+
+```bash
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42"}'
+curl -s 'localhost:8080/orders?size=500'
+```
+
+```text
+{"detail":"Invalid request content.","status":400,"title":"Invalid request","type":"https://api.example.com/problems/validation","errors":[{"field":"items","message":"must not be empty"}]}
+{"detail":"Validation failure","status":400,"title":"Invalid request","type":"https://api.example.com/problems/validation","errors":[{"field":"size","message":"must be less than or equal to 100"}]}
+```
+
+The second `detail` differs because it came from `HandlerMethodValidationException`.
+
+5. Ask for an order that does not exist:
+
+```bash
+curl -i localhost:8080/orders/99
+```
+
+```text
+HTTP/1.1 404 
+Content-Type: application/problem+json
+Transfer-Encoding: chunked
+Date: Sat, 05 Dec 2026 18:01:54 GMT
+
+{"detail":"Order 99 does not exist","status":404,"title":"Order not found","type":"https://api.example.com/problems/order-not-found"}
+```
+
+6. Create an order, cancel it, and cancel it again:
+
+```bash
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl -s -X POST localhost:8080/orders/1/cancel
+curl -i -X POST localhost:8080/orders/1/cancel
+```
+
+```text
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T18:01:54.191837240Z"}
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"CANCELLED","total":25.00,"createdAt":"2026-12-05T18:01:54.191837240Z"}
+HTTP/1.1 409 
+Content-Type: application/problem+json
+Transfer-Encoding: chunked
+Date: Sat, 05 Dec 2026 18:01:54 GMT
+
+{"detail":"Order 1 is CANCELLED and cannot become CANCELLED","status":409,"title":"Illegal state transition","type":"https://api.example.com/problems/illegal-state-transition"}
+```
+
+7. Finally, a framework error with no code of yours involved. Malformed JSON now gets the same format:
+
+```bash
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":'
+```
+
+```text
+{"detail":"Failed to read request","status":400,"title":"Bad Request"}
+```
+
+## Common mistakes
+
+**No `@Valid` on the nested items.** Symptom: `"items":[{"sku":"","quantity":1,"unitPrice":1}]` creates an order with a blank SKU. The item constraints exist, but validation does not descend into a nested object unless told to. Fix: `List<@Valid Item>`.
+
+**Null elements slipping past `@Valid`.** Symptom: `"items":[null]` returns 500 and the log shows `NullPointerException: Cannot invoke "com.example.orders.CreateOrderRequest$Item.sku()" because "i" is null`. Cascaded validation skips nulls. Fix: `List<@NotNull @Valid Item>`.
+
+**`@Validated` on the controller class.** Symptom: an invalid path variable produces `ConstraintViolationException`, which `ResponseEntityExceptionHandler` does not handle, so it reaches the catch-all as a 500. Fix: remove the class annotation and let MVC's built-in method validation throw `HandlerMethodValidationException`.
+
+**Handling only `MethodArgumentNotValidException`.** Symptom: body errors return a tidy `errors` list, but once someone adds `@NotBlank` to a header parameter of the same method, body errors arrive as `HandlerMethodValidationException` with the default `"title":"Bad Request"` body and no field list. Fix: override both handlers.
+
+**A second `@RestControllerAdvice` extending `ResponseEntityExceptionHandler`.** Symptom: nothing at startup. Both advices claim every framework exception and the first in Spring's ordering wins, so the `errors` list disappears the day someone adds `@Order` to the other one. Fix: exactly one class extends it; other advices handle only domain exceptions.
+
+**Catching `Exception` and returning its message.** Symptom: a client sees `could not execute statement [ERROR: duplicate key value violates unique constraint "orders_pkey"]`, revealing your schema. Fix: a fixed `detail` for 500s, the exception in the log.
+
+<Callout kind="production">
+Treat the problem `type` URIs and the `errors` member as API contract. Clients branch on `type`, so renaming one is a breaking change; document each type at the URI it names, even if that page is one paragraph.
+</Callout>
+
+## Checklist
+
+- [ ] Every request record has constraints on its components, and nested records and list elements are reached with `@NotNull @Valid`.
+- [ ] Every list and string in a request has an upper bound.
+- [ ] Constraints on path and query parameters are declared on the parameters, with no class-level `@Validated`.
+- [ ] Rules that depend on stored state live in the service and throw domain exceptions.
+- [ ] Exactly one `@RestControllerAdvice` extends `ResponseEntityExceptionHandler` and handles both validation exceptions.
+- [ ] Every error response has `Content-Type: application/problem+json` and a documented `type`.
+- [ ] 500 responses carry a fixed message; the stack trace is only in the log.
+- [ ] Tests assert the status and `type` for a validation failure, a missing resource and a conflict.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A handler is declared as create(@Valid @RequestBody CreateOrderRequest body, @RequestHeader @NotBlank String idempotencyKey). A request has a valid header and a blank customerId. Which exception reaches the advice?",
+      options: ["MethodArgumentNotValidException", "HandlerMethodValidationException", "ConstraintViolationException", "None; the body is not validated because method validation is active"],
+      answer: 1,
+      why: "The @NotBlank on a parameter turns on method validation, which supersedes per-argument validation and includes the @Valid body. The body error therefore arrives inside HandlerMethodValidationException.",
+    },
+    {
+      q: "POST /orders with {\"customerId\":\"c-1\",\"items\":[null]} returns 500 even though items has @NotEmpty and List<@Valid Item>. Why?",
+      options: ["@NotEmpty does not apply to lists", "Jackson cannot read a null element", "Cascaded validation skips null elements, so the null reaches toLineItems() and throws", "The advice turns every 400 into a 500"],
+      answer: 2,
+      why: "The list is not empty, so @NotEmpty passes, and @Valid does nothing for a null element. Adding @NotNull to the element type rejects it with a 400.",
+    },
+    {
+      q: "Cancelling an already shipped order should fail. Where should that check go, and what should the client see?",
+      options: ["A @AssertFalse constraint on the request, returning 400", "OrderService, throwing a domain exception that the advice maps to 409", "The controller, returning ResponseEntity.badRequest()", "A servlet filter, returning 403"],
+      answer: 1,
+      why: "Whether an order is shipped depends on stored state, not on the request, so Bean Validation cannot know it. 409 Conflict says the request was valid but clashes with the resource's current state.",
+    },
+    {
+      q: "A team sets spring.mvc.problemdetails.enabled=true and also has its own @RestControllerAdvice extending ResponseEntityExceptionHandler. Which one handles a malformed JSON body?",
+      options: ["Boot's handler, because properties win over code", "Both, and the response contains two bodies", "Their own advice, because Boot's handler backs off when a ResponseEntityExceptionHandler bean exists"],
+      answer: 2,
+      why: "Boot registers its ProblemDetailsExceptionHandler only when the property is true and no ResponseEntityExceptionHandler bean is present. With the advice in place, the property changes nothing.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html), Spring Framework reference. When MVC raises `MethodArgumentNotValidException` and when `HandlerMethodValidationException`, and why class-level `@Validated` should go.
+- [Error responses](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html), Spring Framework reference. `ProblemDetail`, `ErrorResponse`, `ResponseEntityExceptionHandler` and how to customise and internationalise messages.
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457). The body format, the meaning of `type` and `about:blank`, and extension members.
+- [Jakarta Validation 3.1 specification](https://jakarta.ee/specifications/bean-validation/3.1/). The built-in constraints, cascading, container element constraints and composed constraints.
+- [Servlet web applications: error handling](https://docs.spring.io/spring-boot/reference/web/servlet.html#web.servlet.spring-mvc.error-handling), Spring Boot reference. The `/error` endpoint and the problem details property.

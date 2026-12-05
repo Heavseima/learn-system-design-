@@ -118,34 +118,33 @@ The rejected alternative is Postgres, and it is a close call. The [datastore les
 <ArchDiagram
   title="Short link service: redirect, create and analytics"
   nodes={[
+    { id: "cache", label: "Link cache", kind: "cache", col: 3, row: 1, note: "about 4 GB hot" },
+    { id: "redirect", label: "Redirect service", kind: "service", col: 3, row: 2, note: "p99 under 20 ms" },
     { id: "client", label: "Browser or app", kind: "client", col: 1, row: 3 },
     { id: "cdn", label: "CDN edge", kind: "balancer", col: 2, row: 3, note: "redirects cached 60 s" },
-    { id: "redirect", label: "Redirect service", kind: "service", col: 3, row: 2, note: "p99 under 20 ms" },
-    { id: "api", label: "Link API", kind: "service", col: 3, row: 4 },
-    { id: "cache", label: "Link cache", kind: "cache", col: 4, row: 1, note: "about 4 GB hot" },
     { id: "store", label: "Link store", kind: "database", col: 4, row: 3, note: "partition key: key" },
-    { id: "scanner", label: "URL scanner", kind: "worker", col: 5, row: 4 },
-    { id: "risk", label: "URL reputation API", kind: "external", col: 5, row: 5 },
+    { id: "api", label: "Link API", kind: "service", col: 3, row: 4 },
+    { id: "agg", label: "Click aggregator", kind: "worker", col: 1, row: 5 },
     { id: "logs", label: "Edge log stream", kind: "queue", col: 2, row: 5 },
-    { id: "agg", label: "Click aggregator", kind: "worker", col: 3, row: 5 },
+    { id: "scanner", label: "URL scanner", kind: "worker", col: 3, row: 5 },
+    { id: "risk", label: "URL reputation API", kind: "external", col: 4, row: 5 },
   ]}
   edges={[
     { from: "client", to: "cdn", label: "HTTPS", both: true },
     { from: "cdn", to: "redirect", label: "GET /key", via: "v", both: true },
-    { from: "cdn", to: "api", label: "POST /links", via: "v", both: true },
+    { from: "cdn", to: "api", label: "POST /links", both: true },
     { from: "redirect", to: "cache", label: "get", both: true },
-    { from: "redirect", to: "store", label: "get on miss", via: "v", both: true },
+    { from: "redirect", to: "store", label: "get on miss", both: true },
     { from: "api", to: "store", label: "put if absent", both: true },
-    { from: "api", to: "scanner", label: "scan", style: "async" },
+    { from: "api", to: "scanner", label: "scan, flag", style: "async", both: true },
     { from: "scanner", to: "risk", label: "check", both: true },
-    { from: "scanner", to: "store", label: "flag", via: "v" },
     { from: "cdn", to: "logs", label: "access logs", style: "async" },
     { from: "logs", to: "agg", label: "consume", style: "async" },
   ]}
   steps={[
     { title: "Edge hit", text: "A popular link was redirected from this edge in the last 60 seconds, so the CDN answers with the cached 302. The origin never sees the request, but the edge still logs it.", path: ["client", "cdn"] },
     { title: "Origin redirect", text: "The edge misses and forwards to the redirect service, which reads the key from the cache. On a cache miss it reads the link store and fills the cache. Either way it returns a 302 the edge may cache.", path: ["client", "cdn", "redirect", "cache", "redirect", "store"] },
-    { title: "Create a link", text: "The API generates a random key and writes it with a conditional put, retrying with a new key on the rare collision. It returns at once and queues the destination for a reputation check.", path: ["client", "cdn", "api", "store", "api", "scanner", "risk"] },
+    { title: "Create a link", text: "The API generates a random key and writes it with a conditional put, retrying with a new key on the rare collision. It returns at once and queues the destination for a reputation check; a bad verdict comes back to the API, which flags the link.", path: ["client", "cdn", "api", "store", "api", "scanner", "risk"] },
     { title: "Cache cluster lost", text: "With the cache down, every origin redirect reads the store. Peak load on the store rises from about 2,400 to 12,000 reads a second, which it is provisioned to absorb.", path: ["client", "cdn", "redirect", "store"] },
   ]}
   caption="The store is the only place a link is true. Everything between it and the browser is a copy that may be up to a minute stale."

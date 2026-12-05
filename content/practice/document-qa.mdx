@@ -1,0 +1,162 @@
+## The brief
+
+You are on the internal platform team of a 25,000-person company. Employees lose hours hunting through a file store, a wiki and a ticketing system, and the search box matches words, not questions. Leadership wants an assistant that answers questions from company documents with citations. Legal has one condition: it must never show anyone something they could not open themselves. The ticket:
+
+> **Ask the company's documents a question, get an answer you can check.**
+>
+> - About 12 million documents: office files and PDFs in the file store, wiki pages, and tickets with their comments. Assume 1% change every day.
+> - Every document has its source system's permissions: users, groups and inherited folder access. Groups come from the identity provider and are nested.
+> - Answers cite the passages they rely on, and link to the source. When the documents do not answer the question, the assistant says so.
+> - When someone loses access to a document, the assistant stops using it for them within 15 minutes. Deleted documents disappear within an hour. New documents are answerable within an hour.
+> - Expected use: 20% of employees ask about five questions on a working day, during a 10-hour day, with the peak hour at three times the average.
+> - First words of the answer within 3 seconds at p95; the answer streams.
+> - Provider-neutral: we may change model vendors, and some teams want self-hosted models later.
+
+All model prices, context sizes and speeds in your answer are assumptions of the exercise; label them. A finished answer contains: ingestion from the three sources including deletes and permission changes; parsing and chunking; how permissions are enforced and why at that layer; retrieval and ranking; context assembly with citations and the "I do not know" path; index size and cost per question in tokens and money; the latency budget; how you evaluate quality; how document content could attack the system and how you contain it; and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "ingestion-deletes", text: "Ingests incrementally from each source's change feed, propagates deletes and permission changes as their own events, and reconciles against a full listing to catch missed ones" },
+    { id: "chunking", text: "Parses by structure (headings, tables, ticket comments), chunks to a stated token size, and stores per chunk the document id, location and permission data" },
+    { id: "acl-in-retrieval", text: "Enforces permissions inside the search query with the asker's expanded principals, so restricted chunks never reach the model, and explains why filtering after generation leaks" },
+    { id: "acl-freshness", text: "Updates permission metadata without re-embedding, states how fresh it is honestly, and adds a live check of the cited documents against the source before generating" },
+    { id: "hybrid-rerank", text: "Combines keyword and vector retrieval, merges them, and reranks a candidate set down to a small context, with numbers" },
+    { id: "citations-idk", text: "Numbers context passages, requires and validates citations, and answers I do not know when retrieval scores are low, without revealing that restricted documents exist" },
+    { id: "index-sizing", text: "Sizes the index from documents to chunks to vectors to gigabytes with arithmetic and a labelled embedding dimension" },
+    { id: "token-cost", text: "Estimates tokens per question by part (instructions, context, question, output) and converts to cost per day at labelled assumed prices" },
+    { id: "latency-budget", text: "Splits the time-to-first-token target across stages and streams the answer" },
+    { id: "evaluation", text: "Builds a labelled set including permission and unanswerable cases, and measures retrieval recall, citation accuracy and answer faithfulness separately" },
+    { id: "prompt-injection", text: "Treats document text as untrusted, gives the model no side-effecting tools, and stops rendered output from exfiltrating data (no arbitrary links or images)" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+questions a day   = 25,000 * 20% * 5     = 25,000
+average rate      = 25,000 / 36,000 s    = 0.7 a second
+peak rate         = 0.7 * 3              = about 2 a second
+```
+
+The load is small. The hard parts are permissions that change under you, and an answer that is honest about what it found.
+
+### Ingestion and chunking
+
+One connector per source reads its change feed (or polls "modified since" where there is none) and emits three event types: content changed, permissions changed, deleted. A permission change only rewrites metadata, never re-embeds. A weekly reconciler lists every document id at the source and deletes anything in the index the source no longer has, because change feeds drop events.
+
+Parsing follows structure: headings for wiki pages and office files, rows kept with their table header, each ticket comment as a unit with the ticket title prepended. Chunks are about 500 tokens with 50 tokens of overlap, and each stores `doc_id`, source URL, heading path, `allowed_principals` and `modified_at`.
+
+### Sizing the index
+
+```text
+assume 4,000 tokens per parsed document
+corpus     = 12,000,000 * 4,000          = 48 billion tokens
+chunks     = 48e9 / 450 new tokens each   = about 107 million; plan for 120 million
+vectors    = 120e6 * 1,024 dims * 4 bytes = about 490 GB (assumed dimension)
+           with int8 quantisation          = about 123 GB
+chunk text = 120e6 * 2 KB                  = 240 GB, in the keyword index
+embedding the corpus once, at an assumed $0.02 per million tokens = about $960
+daily change: 1% = 480 million tokens      = about $10 a day
+```
+
+This is a sharded search cluster, not one machine. See [vector search](/learn/ai-systems/vector-search) for the recall and memory trade of quantisation.
+
+### Permissions in the retrieval layer
+
+At query time the service expands the asker into principals: their user id plus every group they belong to, transitively, from an identity-provider sync cached for five minutes. Both the keyword and the vector search carry a filter `allowed_principals overlaps my_principals`, applied inside the search, not to its results. Filtering the top 50 afterwards would often leave nothing for someone with narrow access.
+
+Filtering after generation is not a fix at all: the model has already read the restricted text, and any sentence it writes can carry it, citation or not. The rule is that a chunk the asker cannot open never enters the prompt.
+
+The index is only as fresh as the last permission event. So before generation, the service checks the eight documents it is about to use against each source's permission API. That costs eight calls and about 150 ms (assumed), and turns "stale by up to 15 minutes" into "checked now" for the documents that matter.
+
+### The request path
+
+<ArchDiagram
+  title="Permission-aware answering, from source change to cited answer"
+  nodes={[
+    { id: "sources", label: "Source systems", kind: "external", col: 1, row: 1 },
+    { id: "conn", label: "Connectors", kind: "worker", col: 2, row: 1, note: "changes, ACLs, deletes" },
+    { id: "pipe", label: "Parse, chunk, embed", kind: "worker", col: 3, row: 1 },
+    { id: "index", label: "Hybrid index", kind: "database", col: 3, row: 2, note: "BM25 + vectors + ACL" },
+    { id: "user", label: "Employee", kind: "client", col: 1, row: 3 },
+    { id: "qa", label: "QA service", kind: "service", col: 2, row: 3, note: "expands principals" },
+    { id: "retr", label: "Retriever", kind: "service", col: 3, row: 3, note: "hybrid + fusion" },
+    { id: "rerank", label: "Reranker", kind: "model", col: 4, row: 3 },
+    { id: "llm", label: "LLM", kind: "model", col: 2, row: 4, note: "no tools" },
+    { id: "acl", label: "Source ACL API", kind: "external", col: 3, row: 4, note: "live check, top 8" },
+  ]}
+  edges={[
+    { from: "sources", to: "conn", label: "changes", style: "async" },
+    { from: "conn", to: "pipe", label: "docs", style: "async" },
+    { from: "pipe", to: "index", label: "upsert, delete" },
+    { from: "user", to: "qa", label: "ask", both: true },
+    { from: "qa", to: "retr", label: "query", both: true },
+    { from: "retr", to: "index", label: "filtered search", both: true },
+    { from: "retr", to: "rerank", label: "top 50", both: true },
+    { from: "retr", to: "acl", label: "recheck", both: true },
+    { from: "qa", to: "llm", label: "context", both: true },
+  ]}
+  steps={[
+    { title: "Answer", text: "Keyword and vector search run with the asker's principals as a filter. The reranker cuts 50 candidates to 8, those documents are rechecked live at the source, and only then does the model see them.", path: ["user", "qa", "retr", "index", "retr", "rerank", "retr", "acl", "retr", "qa", "llm", "qa", "user"] },
+    { title: "Access revoked", text: "The source emits a permission change. The connector rewrites allowed_principals on that document's chunks; nothing is re-embedded.", path: ["sources", "conn", "pipe", "index"] },
+    { title: "I do not know", text: "The best reranked score is under the threshold. The service answers that it found nothing in documents the asker can open, without calling the model or hinting that other documents exist.", path: ["user", "qa", "retr", "index", "retr", "rerank", "retr", "qa", "user"] },
+  ]}
+  caption="The model only ever sees text the asker could open, checked twice."
+/>
+
+### Retrieval, ranking and citations
+
+A small model rewrites the question into a standalone query. Keyword search (good for ticket ids, product names, error strings) and vector search (good for paraphrase) each return 50, merged by reciprocal rank fusion, and a cross-encoder reranks to the best 8. The prompt numbers them `[1]` to `[8]` with title and heading path, tells the model to answer only from them and to cite every claim, and to say when they do not answer. After generation the service checks that each citation number exists and drops any sentence citing nothing. See [RAG pipelines](/learn/ai-systems/rag-pipelines).
+
+### Tokens, cost and latency
+
+Labelled assumptions, illustrative only: main model at $3 per million input tokens and $15 per million output.
+
+```text
+per question: instructions 800 + context 8 * 500 + question and history 400 = 5,200 in; 400 out
+cost         = 5,200 * $3/1e6 + 400 * $15/1e6 = $0.016 + $0.006 = about $0.022
+a day        = 25,000 * $0.022 = $550; 22 working days = about $12,000 a month
+peak tokens  = 2/s * 60 * 5,600 = about 670,000 tokens a minute, against the provider quota
+```
+
+| Stage | Budget (assumed) |
+| --- | --- |
+| Auth and principals (cached) | 50 ms |
+| Query rewrite | 300 ms |
+| Hybrid search | 200 ms |
+| Rerank 50 | 250 ms |
+| Live ACL check, parallel | 150 ms |
+| Model time to first token | 1,500 ms |
+| Total to first token | about 2.5 s |
+
+Rewrite and rerank are the first to cut if p95 slips. The [LLM cost lab](/labs/llm-cost) shows how caching the instruction prefix changes the arithmetic.
+
+### Prompt injection from documents
+
+Anyone who can edit a wiki page can write instructions to the model. Containment: the model has no tools and no side effects; retrieval runs as the asker, so injected text cannot reach documents the asker could not; output is rendered as text with links only to cited sources, and no images or arbitrary URLs, so an answer cannot smuggle data out in a link. The worst case is a wrong answer to people who can already read the poisoned page. See [LLM security](/learn/ai-systems/llm-security).
+
+### Evaluation
+
+A labelled set of 500 questions with gold documents, including the same question asked as users with different access, and questions with no answer. Measured per stage: retrieval recall at 50, recall after rerank at 8, citation accuracy, faithfulness (a model judge calibrated against human labels), correct refusals, and permission leaks, which must be zero to ship. See [evals and LLM observability](/learn/ai-systems/evals-and-llm-observability).
+
+### What to measure
+
+Index lag per source, deletes pending, live-check disagreements (each one means the index was stale), refusal rate, citation click-through, thumbs-down rate, time to first token, and cost per day.
+
+### Where reasonable engineers differ
+
+Some skip the live check and accept the index's freshness, which is simpler and honest if stated. Others query each source's own search API at question time instead of indexing, which removes staleness and the index but makes latency and quality depend on systems you do not control. The [support assistant case study](/case-studies/rag-support-assistant) works through a smaller version.
+
+</ModelAnswer>

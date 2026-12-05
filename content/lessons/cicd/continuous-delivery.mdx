@@ -1,0 +1,433 @@
+export const reviewed = "2026-12";
+
+Every merge to `main` in the order service already produces a container image: CI builds it, runs the tests and pushes it to a registry. Getting it to production is still a ritual. Someone retags the image, edits a manifest by hand, runs `kubectl apply` from a laptop on Thursday afternoon, and watches the dashboards. Releases happen twice a month because each one costs an afternoon, and last month's bad release took 50 minutes to undo because nobody was sure which image had been running before.
+
+Your task is to make the path from merge to production a pipeline: the image built by CI goes to a test environment, passes automated checks, moves to staging and then to production behind one human approval, and rolls itself back if it is unhealthy. By the end you will have a GitHub Actions workflow that does this with GitHub environments, short-lived OIDC credentials and promotion by image digest, and you will have run the promotion and approval part on a free GitHub repository. Written against GitHub Actions as of December 2026 (`actions/checkout` v7.0.1, `docker/build-push-action` v7.4.0, `aws-actions/configure-aws-credentials` v6.3.2) and Kubernetes 1.37.
+
+Building the image is covered in [artifacts and immutable builds](/learn/cicd/artifacts-and-versioning); this lesson starts when the image exists.
+
+## Three terms that mean different things
+
+The three phrases are used interchangeably in meetings and mean different commitments.
+
+| Practice | What happens on every merge to main | Who decides a release goes to production | What it requires |
+| --- | --- | --- | --- |
+| Continuous integration | Build and test the merged code, in minutes | Not addressed | Small changes merged at least daily, a fast trustworthy test suite |
+| Continuous delivery | Also produce a releasable artifact and deploy it through every pre-production environment | A person, by pressing a button, at any time | Everything is automated up to the production deploy, and `main` is always releasable |
+| Continuous deployment | Also deploy to production | Nobody: every change that passes the gates ships | Gates good enough that you trust them more than a human glance |
+
+The difference between the last two is one manual step, and the important part is shared: in continuous delivery the production deploy is a business decision, never an engineering project. If shipping a release needs a meeting, a branch merge or a hand-edited file, you have continuous integration plus a manual release process.
+
+## The pipeline after the artifact exists
+
+The rule that makes promotion trustworthy is **build once, deploy many**. CI builds one image and the registry gives it a digest, `sha256:` followed by 64 hex characters, which is the hash of the image manifest. Tags such as `1.4.2` or `latest` are pointers that anyone with push access can move; a digest cannot change without the content changing. Every environment deploys the image by digest, so the bytes that passed the checks in staging are the bytes that reach production.
+
+<ArchDiagram
+  title="Promoting one image digest to production"
+  nodes={[
+    { id: "ci", label: "CI build", kind: "worker", col: 1, row: 2, note: "once per merge" },
+    { id: "registry", label: "Registry", kind: "storage", col: 3, row: 1, note: "orders@sha256:..." },
+    { id: "test", label: "Test environment", kind: "service", col: 2, row: 2 },
+    { id: "checks", label: "Smoke and e2e tests", kind: "worker", col: 2, row: 3 },
+    { id: "staging", label: "Staging", kind: "service", col: 3, row: 2 },
+    { id: "approve", label: "Production approval", kind: "gateway", col: 4, row: 2 },
+    { id: "prod", label: "Production", kind: "service", col: 5, row: 2 },
+    { id: "health", label: "Health and SLO checks", kind: "worker", col: 5, row: 3, note: "rollout, burn rate" },
+  ]}
+  edges={[
+    { from: "ci", to: "registry", label: "push", via: "v" },
+    { from: "registry", to: "test", label: "pull digest" },
+    { from: "registry", to: "staging", label: "pull" },
+    { from: "registry", to: "prod", label: "pull digest" },
+    { from: "test", to: "checks", label: "verify", both: true },
+    { from: "test", to: "staging", label: "promote" },
+    { from: "staging", to: "approve", label: "wait" },
+    { from: "approve", to: "prod", label: "deploy" },
+    { from: "prod", to: "health", label: "watch", both: true },
+  ]}
+  steps={[
+    { title: "Build once", text: "CI builds the image a single time and pushes it. The registry returns the digest, and every later job receives that digest as an input rather than rebuilding.", path: ["ci", "registry"] },
+    { title: "Promote the digest", text: "The test environment runs the digest and the automated checks pass, so the same digest goes to staging. A reviewer approves, and production pulls exactly those bytes.", path: ["registry", "test", "checks", "test", "staging", "approve", "prod"] },
+    { title: "Automatic rollback", text: "The new pods never become ready, or the error rate burns the SLO budget too fast. The pipeline marks the deploy failed and returns production to the previous revision without waiting for a person.", path: ["approve", "prod", "health", "prod"] },
+  ]}
+  caption="Environments differ in configuration and scale. The digest and the way it is deployed are the same in all three."
+/>
+
+Each environment answers a different question. Test asks whether this build starts and its main paths work at all, on cheap infrastructure, within minutes of the merge. Staging asks whether it works with production-shaped configuration, data volumes and dependencies. Production asks whether real users are better off, which is why the checks continue after the deploy.
+
+## What may differ between environments, and what must not
+
+Promotion only proves something if the environments are alike in everything that can break a release. They cannot be identical: production has more replicas, other credentials and real customers. The useful split:
+
+| Allowed to differ | Must be identical |
+| --- | --- |
+| Configuration values: URLs, feature flags, log levels | The image, by digest |
+| Secrets and the identities that read them | The manifests or templates, with values injected per environment |
+| Scale: replicas, CPU and memory requests, database size | The deploy mechanism: the same workflow or the same controller |
+| Data: synthetic in test, real in production | The migration tool and the order of migrate and deploy |
+| Who may approve and when | Health checks and readiness probes |
+
+If staging deploys with a script and production with a different script, the production deploy is being run for the first time every time. If the image is rebuilt for production "with the production profile", you are shipping an artifact nobody tested. Configuration belongs outside the image, in the environment: see [environments and secrets](/learn/platform/environments-and-secrets) and [configuration and profiles](/learn/spring-core/configuration-and-profiles).
+
+## Gates, approvals and automatic rollback
+
+A gate is a condition a release must meet before it moves on. Most gates should be automated, because a machine applies them the same way at 3 a.m. and on the four-hundredth release.
+
+| Gate | Where it runs | What it catches | What it costs |
+| --- | --- | --- | --- |
+| Unit and integration tests | CI, before the image exists | Logic errors | Minutes per merge |
+| Image and dependency scan | CI, after the build | Known vulnerable packages ([pipeline security](/learn/cicd/pipeline-security)) | Triage of findings |
+| Rollout and smoke test | After each deploy | Pods that never become ready, broken configuration | Seconds to minutes |
+| End-to-end tests | Test or staging | Broken user journeys across services | Slow and the flakiest gate |
+| SLO health after deploy | Production | Errors and latency that only real traffic triggers | Needs good metrics and a baseline |
+| Human approval | Before production | Timing, coordination, regulated changes | Hours of queueing, every release |
+
+A human approval adds value where a person knows something the pipeline cannot: that a customer migration is running tonight, that support is not staffed this weekend, or that a regulation requires a named approver. It adds nothing when the approver clicks without looking, and that is where most approvals end up once releases are frequent. Keep one approval in front of production, give it a short checklist, and spend the effort on automated gates.
+
+Automatic rollback is the gate that runs after the deploy. At the simplest level, Kubernetes tells you whether the new pods became ready (`kubectl rollout status` exits non-zero after a timeout), and the pipeline runs `kubectl rollout undo`, which restores the previous ReplicaSet's pod template. The stronger signal is your service level objective: if the error rate after the release burns the error budget many times faster than allowed, roll back. [SLOs and error budgets](/learn/reliability/slos-and-error-budgets) explains burn rates, and canary releases with automated analysis, which expose a small share of traffic first and abort on bad metrics, are covered in [safe deploys](/learn/reliability/safe-deploys) and [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize).
+
+<Callout kind="failure">
+Rollback reverts code, never data. If release 42 drops a column that release 41 reads, rolling back to 41 brings back a service that fails on every request. Every schema change has to be compatible with the version currently running, which means expand first (add the column), deploy, then contract in a later release. [Zero-downtime migrations](/learn/reliability/zero-downtime-migrations) walks through the pattern, and [database migrations](/learn/spring-data/database-migrations) shows Flyway in Spring Boot.
+</Callout>
+
+Where migrations run matters too. Spring Boot runs Flyway on startup when it is on the classpath, so with several replicas the first pod migrates and the others wait on Flyway's lock. That is fine for small, additive changes. For long migrations, run them as a separate pipeline step or Kubernetes Job before the deploy, so a slow migration fails the pipeline instead of failing readiness probes.
+
+## A deployment workflow in GitHub Actions
+
+Three GitHub features carry the design. **Environments** (`test`, `staging`, `production`) hold per-environment variables and secrets and carry protection rules: required reviewers (up to six people or teams, one approval is enough), an option to prevent the person who triggered the run from approving it, and a rule that only `main` may deploy. A job that names an environment cannot read that environment's secrets until a reviewer approves. **OIDC** lets a job exchange a short-lived token signed by GitHub for cloud credentials, so no cloud key is stored anywhere. **Job outputs** carry the digest from the build job to every deploy job.
+
+The workflow is two files. The first builds and fans out, in `.github/workflows/deliver.yml`:
+
+```yaml
+name: deliver
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+```
+
+`permissions: {}` at the top removes every permission from the automatic `GITHUB_TOKEN`, and each job asks only for what it needs: the build may write packages. The actions are pinned to full commit SHAs with the version in a comment, for the reason given in [pipeline security](/learn/cicd/pipeline-security). `build-push-action` reports the pushed manifest's digest as an output, and the job re-exports it. The tag is the commit SHA, so a human can find the image, but nothing downstream uses the tag. The rest of the same file, the three deploys:
+
+```yaml
+  test:
+    needs: build
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: test
+      digest: ${{ needs.build.outputs.digest }}
+
+  staging:
+    needs: [build, test]
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: staging
+      digest: ${{ needs.build.outputs.digest }}
+
+  production:
+    needs: [build, staging]
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: production
+      digest: ${{ needs.build.outputs.digest }}
+```
+
+All three call one reusable workflow, so the deploy mechanism is identical by construction. `needs` chains them: staging starts only if test succeeded, and production only if staging did. A calling job may not name an environment itself, so the reusable workflow does. In `.github/workflows/deploy.yml`:
+
+```yaml
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ vars.APP_URL }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}@${{ inputs.digest }}
+      APP_URL: ${{ vars.APP_URL }}
+      CLUSTER: ${{ vars.EKS_CLUSTER }}
+```
+
+`environment.name` is where the protection rules bite: when the production job reaches this line, GitHub pauses it until a required reviewer approves. `vars` resolves against that environment, so `APP_URL`, `EKS_CLUSTER` and the role below have different values in each environment while the file stays the same. The concurrency group queues a second deploy to the same environment behind the first instead of running them at once. The steps, in the same file:
+
+```yaml
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: aws eks update-kubeconfig --name "$CLUSTER"
+      - id: rollout
+        run: |
+          kubectl -n orders set image deployment/orders orders="$IMAGE"
+          kubectl -n orders rollout status deployment/orders --timeout=5m
+      - run: curl --fail --silent --show-error --retry 10 --retry-all-errors "$APP_URL/orders?size=1"
+      - if: failure() && steps.rollout.outcome != 'skipped'
+        run: |
+          kubectl -n orders rollout undo deployment/orders
+          kubectl -n orders rollout status deployment/orders --timeout=5m
+```
+
+`configure-aws-credentials` requests an OIDC token from GitHub (this is what `id-token: write` permits), presents it to AWS STS and exports temporary credentials and `AWS_REGION` for the rest of the job. The GitHub-hosted Ubuntu runner already has the AWS CLI and `kubectl`. `set image` changes the container's image to the digest, which starts a rolling update; `rollout status` blocks until it completes or the timeout expires. The smoke test calls the list endpoint from [the order service](/learn/spring-core/rest-controllers). If either fails, the last step rolls back, and its condition stops it from undoing a healthy release when the failure happened before the rollout began.
+
+On the AWS side, the role trusts GitHub's OIDC provider only for one repository and one environment. In the production role's trust policy (`acme/orders` is a placeholder for your repository):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com" },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:acme/orders:environment:production"
+        }
+      }
+    }
+  ]
+}
+```
+
+When a job references an environment, GitHub writes `repo:OWNER/REPO:environment:NAME` into the token's `sub` claim. A job that skipped the approval, or a workflow on a feature branch, presents a different subject and AWS refuses it. The role then needs access to the cluster, through an EKS access entry, limited to the `orders` namespace. Any cloud with OIDC federation works the same way; only the action and the trust policy syntax change.
+
+## Push from CI or pull with GitOps
+
+The workflow above is push-based: CI holds credentials to the cluster and changes it. The alternative is pull-based GitOps, where CI only commits the new digest to a configuration repository and a controller inside the cluster applies it.
+
+| Concern | Push from CI | Pull with GitOps |
+| --- | --- | --- |
+| Who holds cluster credentials | The CI system | Only the controller, inside the cluster |
+| Record of what is deployed | Workflow run history | The Git history of the configuration repository |
+| Manual `kubectl` changes | Persist until the next deploy | Detected and, with self-heal, reverted |
+| Rollback | Rerun an old run or `rollout undo` | `git revert` of the promotion commit |
+| Many clusters | One job per cluster, each with credentials | Each cluster pulls on its own |
+| Moving parts | Few: a workflow | A controller to install, upgrade and monitor |
+
+Push is simpler to start and fine for one or two clusters. GitOps wins when several teams share clusters, when auditors want one record of what runs where, or when drift is a recurring problem. [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) builds the pull model for this same service; its promotion step is a commit instead of `kubectl set image`, and everything else in this lesson still applies.
+
+## How you know it is working
+
+DORA's metrics guide (updated January 2026) measures software delivery performance with throughput and instability metrics. The four long-standing ones, with the guide's definitions:
+
+- **Change lead time**: the time it takes for a change to go from committed to version control to deployed in production.
+- **Deployment frequency**: the number of deployments over a given period, or the time between deployments.
+- **Change fail rate**: the ratio of deployments that require immediate intervention following a deployment.
+- **Failed deployment recovery time**: the time it takes to recover from a deployment that fails and requires immediate intervention.
+
+The current guide adds a fifth, **deployment rework rate**: the ratio of deployments that are unplanned but happen as a result of an incident in production. You can compute all of them from data this pipeline already produces: merge time from Git, deploy time and result from the production job, and incidents from your on-call tool. Read them as a set. Deploying more often while change fail rate rises means the gates are too weak; long lead time with a low fail rate usually means the approval queue is the bottleneck.
+
+## Hands-on
+
+You need a free GitHub account and a **public** repository (required reviewers on environments are available for public repositories on the Free plan), containing the order service from [REST controllers](/learn/spring-core/rest-controllers). No cloud account is needed: you replace the cluster deploy with a job that runs the image by digest on the runner and smoke-tests it, which exercises everything except `kubectl`.
+
+1. Add a `Dockerfile` at the repository root, multi-stage as in [writing Dockerfiles](/learn/containers/writing-dockerfiles):
+
+```dockerfile
+FROM eclipse-temurin:25-jdk AS build
+WORKDIR /src
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN ./mvnw -q dependency:go-offline
+COPY src/ src/
+RUN ./mvnw -q package -DskipTests && cp target/orders-*.jar app.jar
+
+FROM eclipse-temurin:25-jre
+RUN useradd --system --uid 10001 app
+USER 10001
+WORKDIR /app
+COPY --from=build /src/app.jar app.jar
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "app.jar"]
+```
+
+2. In the repository, open **Settings**, then **Environments**, and create `test`, `staging` and `production`. On `production`, select **Required reviewers**, add yourself, click **Save protection rules**, and under **Deployment branches** allow only `main`. Leave **Prevent self-review** off, since you are the only reviewer.
+
+3. Create `.github/workflows/deliver.yml` from the two blocks in the workflow section. In each of the three deploy jobs, add `packages: read` under `permissions`, because this version pulls the image on the runner.
+
+4. Create `.github/workflows/deploy.yml` with this runner-only version instead of the cluster one:
+
+```yaml
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}@${{ inputs.digest }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker run --detach --name orders --publish 8080:8080 "$IMAGE"
+      - run: curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors "localhost:8080/orders?size=1"
+      - run: docker inspect --format '{{index .RepoDigests 0}}' orders
+```
+
+5. Commit and push to `main`, then open the **Actions** tab. Build, test and staging run in turn. Each deploy job's curl step prints the empty first page, and its last step prints the image reference with the digest:
+
+```text
+{"items":[],"page":0,"size":1,"totalItems":0}
+ghcr.io/OWNER/REPO@sha256:<the digest from the build job>
+```
+
+6. The production job shows as waiting for review. Click **Review deployments**, select `production`, then **Approve and deploy**. Compare the digest the production job prints with the staging one: they are identical, and nothing was rebuilt.
+
+7. Break it on purpose: change the curl path to `/nope` in `deploy.yml` and push. The test job fails on curl's `The requested URL returned error: 404`, and staging and production never start.
+
+## Common mistakes
+
+**Promoting by tag.** Symptom: staging passed, production misbehaves, and `kubectl get pods -o yaml` shows a different `imageID` in each environment because someone pushed `:1.4.2` again between the two deploys. Fix: pass the digest between jobs and deploy `image@sha256:...`.
+
+**Rebuilding per environment.** Symptom: a workflow with a `docker build` step inside each deploy job, and a production incident caused by a dependency version that was never in staging. Fix: one build job, outputs consumed by the rest.
+
+**Uppercase in the repository name.** Symptom: the build fails with `repository name must be lowercase` because `github.repository` is `Acme/Orders`. Fix: rename the repository in lowercase or compute a lowercase image name in a step.
+
+**Missing `id-token: write`.** Symptom: `configure-aws-credentials` fails with `Could not load credentials from any providers` or a message that the ACTIONS_ID_TOKEN_REQUEST_URL is missing. Fix: grant `id-token: write` in the calling job; a reusable workflow can only reduce the permissions its caller grants.
+
+**A trust policy matching the wrong subject.** Symptom: `Not authorized to perform sts:AssumeRoleWithWebIdentity` from the deploy job even though the role exists. A job with an environment presents `repo:OWNER/REPO:environment:NAME`, not `ref:refs/heads/main`. Fix: match the environment subject, and never `repo:OWNER/REPO:*` on a production role.
+
+**Rolling back across a destructive migration.** Symptom: after `rollout undo`, every request fails with a SQL error naming a missing column. Fix: expand and contract, as in the callout above.
+
+## Checklist
+
+- [ ] One build per merge, and every environment deploys the image by digest.
+- [ ] Test, staging and production use the same reusable workflow or the same controller.
+- [ ] Per-environment differences live only in environment variables, secrets and scale settings.
+- [ ] Production requires a reviewer and only `main` may deploy to it.
+- [ ] Cloud credentials come from OIDC, and each role's trust policy names one repository and one environment.
+- [ ] A failed rollout or smoke test triggers an automatic rollback, and you have watched it happen once.
+- [ ] Every migration is compatible with the version currently running.
+- [ ] Change lead time, deployment frequency, change fail rate and recovery time are measured from pipeline data.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Staging passed with ghcr.io/acme/orders:1.4.2. An hour later production deploys the same tag and fails on a dependency nobody saw in staging. What is the most likely cause?",
+      options: [
+        "Production has different configuration values",
+        "The tag was pushed again in between, so production pulled a different image",
+        "The production cluster runs a different Kubernetes version",
+        "The rollout timeout was too short",
+      ],
+      answer: 1,
+      why: "A tag is a movable pointer, so the bytes behind 1.4.2 can change between deploys. Configuration differences are possible, but a new dependency points at a different image. Deploying by digest makes this impossible.",
+    },
+    {
+      q: "The production deploy job's configure-aws-credentials step fails with Not authorized to perform sts:AssumeRoleWithWebIdentity. The trust policy's sub condition is repo:acme/orders:ref:refs/heads/main. Why?",
+      options: [
+        "The job references the production environment, so the token's subject is repo:acme/orders:environment:production",
+        "OIDC tokens are not issued on pushes to main",
+        "The audience must be the repository URL",
+        "The role needs a stored access key as well",
+      ],
+      answer: 0,
+      why: "When a job references an environment, GitHub puts the environment, not the branch, in the sub claim. Match repo:acme/orders:environment:production. The audience for the AWS action is sts.amazonaws.com.",
+    },
+    {
+      q: "Release 42 renames a column in one migration. Its pods fail readiness for an unrelated reason and the workflow runs kubectl rollout undo. What happens next?",
+      options: [
+        "Release 41 runs normally, because rollback also reverts the migration",
+        "Flyway detects the rollback and undoes the migration",
+        "Release 41 starts and fails queries that use the old column name",
+        "Kubernetes refuses the undo because the schema changed",
+      ],
+      answer: 2,
+      why: "Rollback restores the previous pod template, not the database. The schema now has only the new column name, which release 41 does not know. Expand and contract keeps both versions working during the transition.",
+    },
+    {
+      q: "Your team deploys to production twice a day and every deploy waits for an approval that is always granted within a minute. Change fail rate is rising. What change is most likely to help?",
+      options: [
+        "Add a second required reviewer",
+        "Strengthen automated gates, such as a smoke test and SLO-based rollback after deploy",
+        "Deploy less often to batch changes together",
+        "Remove the staging environment to shorten the pipeline",
+      ],
+      answer: 1,
+      why: "An approval granted in a minute is not inspecting anything, so another approver adds queueing without catching failures. Automated checks catch them every time. Batching makes each release larger and riskier, which tends to raise the fail rate.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Managing environments for deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments), GitHub Docs. Required reviewers, self-review prevention, deployment branches and environment variables.
+- [Configuring OpenID Connect in Amazon Web Services](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws), GitHub Docs. The provider, the audience and the trust policy conditions used above.
+- [Reuse workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows), GitHub Docs. Inputs, outputs and permissions for `workflow_call`.
+- [DORA's software delivery performance metrics](https://dora.dev/guides/dora-metrics/), DORA. The current definitions of the delivery metrics and how to collect them.
+- [Continuous Delivery](https://continuousdelivery.com/) by Jez Humble. The deployment pipeline, build once and deploy many, from one of the authors of the book of the same name.

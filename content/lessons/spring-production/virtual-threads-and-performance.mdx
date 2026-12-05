@@ -1,0 +1,286 @@
+export const reviewed = "2026-12";
+
+The order service spends most of each request waiting: on the database, on pricing, on the payment provider. At 150 requests a second with one-second downstream calls, it falls over with CPU at 10%. Someone suggests more instances, someone else suggests rewriting it in WebFlux, and a third person says "just turn on virtual threads".
+
+This lesson gives you the model to decide, and the measurements to check it. You will load a blocking endpoint, watch throughput hit the thread-pool ceiling, switch on virtual threads and measure again, then look at what still limits you: pinning, the database pool, the CPU and the JVM's view of its container. Written against Spring Boot 4.2.0 (Spring Framework 7.1, Tomcat 11) and Java 25. You start from the order service built in [REST controllers](/learn/spring-core/rest-controllers).
+
+## Why blocking I/O caps throughput at the pool size
+
+Spring MVC on Tomcat is thread-per-request: a worker thread owns each request from the first byte to the last. Tomcat's pool defaults to 200 threads (`server.tomcat.threads.max`). A thread that waits on a socket does no work, but it is still taken.
+
+The arithmetic from [REST controllers](/learn/spring-core/rest-controllers) is Little's law: throughput is at most threads divided by time held. 200 threads held for 2 s each serve 100 requests a second, whatever the CPU is doing. At 1 s it is 200 a second. Above that, requests wait in Tomcat's queue, latency climbs for every endpoint, and the CPU stays idle.
+
+You cannot fix this by setting the pool to 20,000: each platform thread is an operating system thread with its own stack, scheduled by the kernel, and a few thousand is already a lot.
+
+## What virtual threads change
+
+A virtual thread is a `java.lang.Thread` scheduled by the JVM rather than the operating system, final since Java 21 (JEP 444). The JVM runs virtual threads on a small pool of carrier threads, one per CPU core by default. When a virtual thread blocks on I/O, a lock or `Thread.sleep`, the JVM unmounts it, saving its stack to the heap, and the carrier picks up another one. Blocking becomes cheap, so one thread per request stops being a limit.
+
+Turning it on is one property. In `application.properties`:
+
+```properties
+spring.threads.virtual.enabled=true
+```
+
+On Java 21 or later, Spring Boot then switches the things that own threads:
+
+| Component | Without the property | With `spring.threads.virtual.enabled=true` |
+| --- | --- | --- |
+| Tomcat request handling | Pool of up to 200 platform threads | A new virtual thread per request (`tomcat-handler-N`) |
+| `applicationTaskExecutor` (`@Async`, MVC async) | `ThreadPoolTaskExecutor` | `SimpleAsyncTaskExecutor` on virtual threads |
+| Task scheduler (`@Scheduled`) | `ThreadPoolTaskScheduler` | `SimpleAsyncTaskScheduler` on virtual threads |
+| Pool sizing properties | Apply | Ignored: there is no pool to size |
+
+Virtual threads are daemon threads, so an app whose only work is a scheduler can exit on its own; Boot's documentation recommends `spring.main.keep-alive=true` for that case. It also strongly recommends Java 24 or later, for the pinning reason below.
+
+What virtual threads fix is the waiting. What they do not fix:
+
+- **CPU-bound work.** Carriers equal cores. If a request spends 50 ms computing, 16 cores serve about 320 of them a second, virtual or not.
+- **The next pool down.** A thousand virtual threads that each need a database connection meet HikariCP's default of 10 connections. 990 of them now wait inside `getConnection()`, and after HikariCP's 30 s default `connectionTimeout` they fail. The bottleneck moved; it did not vanish. [Connection pools and database performance](/learn/spring-data/connection-pools-and-performance) covers sizing.
+- **Downstream capacity.** The pool used to throttle you by accident. Without it, a slow dependency receives every request at once. Bound it on purpose with a bulkhead or Spring Framework 7's `@ConcurrencyLimit`, which its documentation recommends specifically for virtual threads.
+
+<ArchDiagram
+  title="A slow dependency, with a thread pool and with virtual threads"
+  nodes={[
+    { id: "clients", label: "1,000 clients", kind: "client", col: 1, row: 2 },
+    { id: "backlog", label: "Accept queue", kind: "queue", col: 2, row: 1, note: "800 waiting" },
+    { id: "pool", label: "Tomcat pool", kind: "worker", col: 3, row: 1, note: "200 platform threads" },
+    { id: "vthreads", label: "Virtual threads", kind: "worker", col: 2, row: 3, note: "one per request" },
+    { id: "carriers", label: "Carrier threads", kind: "service", col: 3, row: 3, note: "one per core" },
+    { id: "dep", label: "Slow dependency", kind: "external", col: 5, row: 2, note: "1 s per call" },
+    { id: "db", label: "HikariCP", kind: "database", col: 4, row: 4, note: "10 connections" },
+  ]}
+  edges={[
+    { from: "clients", to: "backlog", label: "connect", via: "v", both: true },
+    { from: "backlog", to: "pool", label: "take", both: true },
+    { from: "pool", to: "dep", label: "blocking call", both: true },
+    { from: "clients", to: "vthreads", label: "connect", via: "v", both: true },
+    { from: "vthreads", to: "carriers", label: "mount", both: true },
+    { from: "carriers", to: "dep", label: "call, unmount", both: true },
+    { from: "carriers", to: "db", label: "getConnection", both: true },
+  ]}
+  steps={[
+    { title: "Pool saturated", text: "The first 200 requests each hold a platform thread for the full second. Throughput is 200 a second, and the CPU is idle.", path: ["clients", "backlog", "pool", "dep", "pool", "backlog", "clients"] },
+    { title: "Request 201 waits", text: "Every thread is blocked on the dependency, so request 201 sits in the queue. Its latency is its wait plus one second.", path: ["clients", "backlog"] },
+    { title: "Virtual threads", text: "Each request gets its own virtual thread. When it blocks, it unmounts and the carrier runs another. All 1,000 wait on the dependency at once and finish in about a second.", path: ["clients", "vthreads", "carriers", "dep", "carriers", "vthreads", "clients"] },
+    { title: "The next limit", text: "If each request also needs a database connection, 1,000 virtual threads queue on 10 connections. The bottleneck is now the pool you did not resize.", path: ["clients", "vthreads", "carriers", "db"] },
+  ]}
+  caption="Virtual threads remove the thread limit, which exposes the next one."
+/>
+
+## Pinning, thread-locals and what to watch
+
+A virtual thread that cannot unmount while it blocks is pinned: it holds its carrier, and with few carriers, a handful of pinned threads stalls everything. Until Java 23, blocking inside a `synchronized` block or method pinned the thread, which is why early virtual-thread advice said to replace `synchronized` with `ReentrantLock`. JEP 491, delivered in JDK 24, reimplemented monitors so a virtual thread can unmount inside `synchronized`, while waiting to enter one, and in `Object.wait()`. On Java 25 you no longer need to rewrite `synchronized` for this reason.
+
+Pinning still exists in narrower cases, chiefly when native code (JNI or the foreign function API) is on the stack. The JDK records each case as a `jdk.VirtualThreadPinned` Flight Recorder event. In one run of this lesson's hands-on, the first burst of requests produced two such events, 26 ms and 40 ms long, both `Contended monitor enter` inside `ClassLoader.loadClass` as Spring MVC loaded a class for the first time; two later runs on a warmed-up service produced none. Blocking during class loading is one of the cases JEP 491 says still pins, because of a native frame on the stack. A warm-up cost, but it shows why you measure instead of assuming.
+
+Thread-locals still work, with a cost model that changes. Every virtual thread has its own copies, so a `ThreadLocal` used as a cache of expensive objects (a formatter, a buffer) was 200 copies and is now one per request. Use thread-locals for request context, which is what Spring Security and tracing do, not as an object pool. Java 25 also finalised scoped values (JEP 506), an immutable, bounded alternative for passing context down a call.
+
+<Callout kind="production">
+`jcmd <pid> Thread.print` and `jstack` show platform threads only, so a dump of a virtual-thread service looks almost empty. Use `jcmd <pid> Thread.dump_to_file -format=json threads.json`, which includes virtual threads, grouped by the executor that started them.
+</Callout>
+
+## Virtual threads or WebFlux
+
+Both let one instance wait on thousands of slow calls. They differ in what your code looks like and what your libraries must support.
+
+| Concern | Spring MVC with virtual threads | Spring WebFlux |
+| --- | --- | --- |
+| Programming model | Plain blocking code, stack traces read top to bottom | `Mono` and `Flux` pipelines, operators instead of statements |
+| Libraries | JDBC, JPA and every blocking client work | Needs non-blocking drivers end to end (R2DBC, `WebClient`); one blocking call stalls an event loop |
+| Concurrency limit | None by default; add one per dependency | Bounded by event loops; backpressure built in |
+| Streaming and backpressure | Possible but manual | First-class |
+| Debugging and profiling | Ordinary thread dumps and profilers | Needs reactor-specific tooling to read async stacks |
+| Team cost | Almost none for an MVC team | A different way of writing every method |
+
+For a new service that calls databases and HTTP APIs, start with Spring MVC on virtual threads: you get most of the throughput benefit of reactive code with none of the rewrite. Choose WebFlux when the work is genuinely a stream (server-sent events, long-lived connections, proxying large bodies with backpressure), or when the team already writes reactive code well.
+
+## Measure before you tune
+
+Change one thing at a time, under a load that answers a question ([load testing and finding the bottleneck](/learn/scaling/load-testing-and-profiling)). Four tools cover most of it:
+
+- **A load generator** with fixed concurrency and a fixed request count, so before and after are comparable. The hands-on uses `curl` and `xargs`; for real tests use a tool that records latency percentiles.
+- **Actuator metrics.** `http.server.requests` for latency and throughput per endpoint, `jvm.threads.live` for platform threads, `hikaricp.connections.pending` for the pool, `process.cpu.usage` to tell waiting from working.
+- **Java Flight Recorder**, built into the JDK and designed to run in production. `jcmd <pid> JFR.start duration=60s filename=orders.jfr` records CPU samples, lock contention, GC pauses and pinning, and `jfr print --events jdk.VirtualThreadPinned orders.jfr` reads one event type.
+- **Thread dumps**, taken two or three times a few seconds apart. The same stack in the same place every time is your bottleneck.
+
+## JVM settings that matter in a container
+
+The JVM sizes itself from the container's cgroup limits, not the host. Its defaults are conservative, and two of them surprise people. These were checked with `java -XX:+PrintFlagsFinal -version` in the `eclipse-temurin:25-jre` image (Java 25.0.5) under different `docker run` limits:
+
+| Setting | Default on Java 25 | What to do |
+| --- | --- | --- |
+| Maximum heap | 25% of the container memory limit (`MaxRAMPercentage=25`): 256 MB in a 1 GB container | Set `-XX:MaxRAMPercentage=75`, leaving the rest for metaspace, thread stacks, direct buffers and the code cache |
+| Garbage collector | Serial if the JVM sees fewer than 2 CPUs or less than 1792 MB of memory, G1 otherwise | Choose explicitly (`-XX:+UseG1GC`) so a limit change does not silently swap collectors |
+| CPU count | From the CPU limit, rounded up: `--cpus=1.5` gives 2; with no limit, every host core | Set limits; override with `-XX:ActiveProcessorCount` only when you know why |
+
+The collector rule is the one that bites: `--cpus=2 -m 1791m` gave Serial, `-m 1792m` gave G1. A service resized from 2 GB to 1.5 GB changes garbage collector with no config change. JDK 27, released in September 2026, makes G1 the default in every environment (JEP 523), but Java 25 is the current long-term support release and keeps the old rule.
+
+<Callout kind="rule">
+Heap at 75% of the limit is a starting point. Many threads, large direct buffers or a big metaspace need more headroom: watch the container's memory, not just the heap.
+</Callout>
+
+Two options trade build effort for startup time and footprint. The **AOT cache** (JEP 483, used by Spring Boot on Java 25 and later; CDS on earlier versions) records loaded and linked classes during a training run: `java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar orders.jar` on the extracted jar, then start with `-XX:AOTCache=app.aot`. It keeps the JVM, the JIT and all its tooling. **GraalVM native images** (GraalVM 25 or later for Boot 4, built with `./mvnw -Pnative native:compile`) start fastest and use the least memory, at the cost of long builds, a closed world fixed at build time (no `@ConditionalOnProperty` flipping at runtime, reflection only with hints) and a platform-specific binary. [Packaging Spring Boot for containers](/learn/spring-production/packaging-and-containers) puts these into an image.
+
+## Hands-on
+
+You need JDK 25, `curl` and `xargs`, and the order service from [REST controllers](/learn/spring-core/rest-controllers). The numbers below are from one run on a 16-core Linux laptop, with the jar built for Java 25 and run on JDK 26; yours will differ, the shape should not.
+
+1. Add an endpoint that blocks for one second, standing in for a slow downstream call, in `SlowController.java`. It returns the name of the thread that served it:
+
+```java
+package com.example.orders;
+
+import java.time.Duration;
+
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+class SlowController {
+
+    @GetMapping("/slow")
+    String slow() throws InterruptedException {
+        Thread.sleep(Duration.ofSeconds(1));
+        return Thread.currentThread().toString();
+    }
+}
+```
+
+2. Add Spring Boot Actuator (`spring-boot-starter-actuator`) to `pom.xml` if the project does not have it, and expose the metrics endpoint in `application.properties`:
+
+```properties
+management.endpoints.web.exposure.include=health,metrics
+```
+
+3. Start the service with platform threads, call the endpoint once, then send 1,000 concurrent requests and time them:
+
+```bash
+./mvnw spring-boot:run
+curl localhost:8080/slow
+time (seq 1000 | xargs -P 1000 -I{} curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/slow | sort | uniq -c)
+curl localhost:8080/actuator/metrics/jvm.threads.live
+```
+
+```text
+Thread[#58,http-nio-8080-exec-1,5,main]
+   1000 200
+
+real	0m5.121s
+{"availableTags":[],"baseUnit":"threads","description":"The current number of live threads including both daemon and non-daemon threads","measurements":[{"statistic":"VALUE","value":213.0}],"name":"jvm.threads.live"}
+```
+
+1,000 requests in 5.1 s is about 195 a second: 200 threads, one second each, exactly the arithmetic. The pool grew to its maximum, and 213 platform threads are alive.
+
+4. Stop the service, restart it with virtual threads, and repeat:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments=--spring.threads.virtual.enabled=true
+curl localhost:8080/slow
+time (seq 1000 | xargs -P 1000 -I{} curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/slow | sort | uniq -c)
+curl localhost:8080/actuator/metrics/jvm.threads.live
+```
+
+```text
+VirtualThread[#61,tomcat-handler-0]/runnable@ForkJoinPool-1-worker-1
+   1000 200
+
+real	0m1.650s
+{"availableTags":[],"baseUnit":"threads","description":"The current number of live threads including both daemon and non-daemon threads","measurements":[{"statistic":"VALUE","value":31.0}],"name":"jvm.threads.live"}
+```
+
+The same 1,000 requests finish in 1.65 s (1.65 to 2.0 s over four runs), two and a half to three times the throughput, on 31 platform threads. The thread name shows a virtual thread mounted on a `ForkJoinPool` carrier. At 4,000 requests the run took 4.5 s while `curl` itself used 27 s of CPU: the load generator, not the service, had become the limit.
+
+5. While the virtual-thread service is under load, record a flight and a thread dump. Run the load from step 4 in another terminal right after the first command:
+
+```bash
+jcmd com.example.orders.OrdersApplication JFR.start duration=30s filename=orders.jfr
+jcmd com.example.orders.OrdersApplication Thread.dump_to_file -format=json threads.json
+grep -c '"virtual": true' threads.json
+jcmd com.example.orders.OrdersApplication JFR.dump filename=orders.jfr
+jfr summary orders.jfr
+```
+
+Depending on timing, the dump catches hundreds of virtual threads mid-sleep (573 and 814 in two runs). In `jfr summary`, `jdk.ThreadSleep` shows 1,000 events, one per request. `jdk.VirtualThreadPinned` showed 0 on a warmed-up service and 2 once on a cold one; read any you get with `jfr print --events jdk.VirtualThreadPinned orders.jfr`.
+
+## Common mistakes
+
+**Expecting virtual threads to speed up CPU work.** Symptom: a report endpoint at 100% CPU is no faster after the switch, and p99 latency gets worse because nothing queues it any more. Fix: virtual threads help waiting, not computing. Measure CPU first.
+
+**Moving the bottleneck to the connection pool.** Symptom: after enabling virtual threads, `SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms` under load, where before there were none. Fix: size the pool for the database, and bound concurrency in front of it with `@ConcurrencyLimit` or a bulkhead.
+
+**Rewriting `synchronized` on Java 25.** Symptom: a week spent replacing monitors with `ReentrantLock` to avoid pinning that JEP 491 removed in JDK 24. Fix: record `jdk.VirtualThreadPinned` events first and fix only what shows up.
+
+**Default heap in a container.** Symptom: a service in a 2 GB container fails with `java.lang.OutOfMemoryError: Java heap space` while the container is far below its memory limit. The heap was capped at 512 MB, 25% of the limit. Fix: `-XX:MaxRAMPercentage=75`.
+
+<Callout kind="failure">
+A service that ran fine with a pool of 200 can overload its dependencies the day you switch to virtual threads, because the pool was the only thing limiting how many calls went out at once. Add an explicit limit per dependency before you flip the property in production.
+</Callout>
+
+## Checklist
+
+- [ ] There is a load test with fixed concurrency and a recorded baseline before any tuning change.
+- [ ] The service is on Java 24 or later before virtual threads are enabled, so `synchronized` does not pin.
+- [ ] Every dependency reached from a virtual thread has an explicit concurrency limit or bulkhead.
+- [ ] The database pool is sized for the database, and `hikaricp.connections.pending` is on a dashboard.
+- [ ] A JFR recording under load shows no long or frequent `jdk.VirtualThreadPinned` events.
+- [ ] `-XX:MaxRAMPercentage` is set, and the garbage collector is chosen explicitly.
+- [ ] Container CPU limits are set, and the JVM's `Runtime.availableProcessors()` matches what you expect.
+- [ ] `spring.main.keep-alive=true` is set if the app has no non-daemon threads of its own.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "With platform threads, a /slow endpoint that waits 2 s on a dependency serves 100 requests a second at 5% CPU. You enable virtual threads and nothing else changes. What do you expect?",
+      options: [
+        "No change, because the dependency still takes 2 s",
+        "Throughput rises well above 100 a second, until the dependency, the load generator or another pool limits it",
+        "Throughput rises until CPU reaches 100%, because virtual threads use more CPU",
+      ],
+      answer: 1,
+      why: "The ceiling was 200 threads divided by 2 s. Virtual threads remove it, so the next limit decides. Each request's latency stays at 2 s; only how many run at once changes.",
+    },
+    {
+      q: "After enabling virtual threads, the order service starts failing with HikariPool-1 - Connection is not available, request timed out after 30000ms at a load it used to handle. Why?",
+      options: [
+        "Virtual threads are incompatible with JDBC",
+        "Virtual threads leak connections",
+        "The Tomcat pool used to cap concurrent database work at 200; now far more requests wait on HikariCP's 10 connections",
+        "The connection timeout default changed when virtual threads were enabled",
+      ],
+      answer: 2,
+      why: "JDBC works fine on virtual threads. The 200-thread pool was an accidental limit; without it, hundreds of requests queue on the connection pool and time out.",
+    },
+    {
+      q: "A service runs in a container with --cpus=2 and a 1.5 GB memory limit, on Java 25 with no GC flags. Which collector does it use?",
+      options: [
+        "G1, because it has two CPUs",
+        "Serial, because the memory limit is under 1792 MB",
+        "ZGC, the default on Java 25",
+        "Parallel, the default for server-class machines",
+      ],
+      answer: 1,
+      why: "The JVM treats a machine as server class only with at least 2 CPUs and 1792 MB; below either, it picks Serial. Set the collector explicitly.",
+    },
+    {
+      q: "On Java 25, a virtual-thread service has a synchronized method that makes a blocking HTTP call. What happens to the carrier thread while it waits?",
+      options: [
+        "It is released: since JDK 24 a virtual thread can unmount inside synchronized",
+        "It is pinned until the call returns",
+        "The JVM throws IllegalStateException",
+      ],
+      answer: 0,
+      why: "JEP 491 in JDK 24 let virtual threads unmount while holding a monitor. Pinning remains mainly for native frames, which jdk.VirtualThreadPinned events show.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Virtual threads](https://docs.oracle.com/en/java/javase/25/core/virtual-threads.html), Oracle Java 25 core libraries guide. Scheduling, pinning, thread-locals and how to detect pinning with JFR and `jcmd`.
+- [JEP 491: Synchronize virtual threads without pinning](https://openjdk.org/jeps/491), OpenJDK. What changed in JDK 24 and which cases still pin.
+- [SpringApplication: virtual threads](https://docs.spring.io/spring-boot/reference/features/spring-application.html), Spring Boot reference. The property, its side effects and the keep-alive setting.
+- [Task execution and scheduling](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html), Spring Boot reference. Which executors and schedulers change when virtual threads are on.
+- [AOT cache](https://docs.spring.io/spring-boot/reference/packaging/aot-cache.html), Spring Boot reference. Training runs, the JVM flags and how CDS compares.

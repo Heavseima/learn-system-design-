@@ -1,0 +1,387 @@
+export const reviewed = "2026-12";
+
+The platform team will run the order service on Kubernetes and scrape it with Prometheus. Their onboarding doc asks for three things: a liveness and a readiness endpoint, a metrics endpoint in Prometheus format, and traces sent over OTLP to their collector. The product manager adds one more: a count of orders placed, on a dashboard, by Friday.
+
+By the end you will have all of it: Actuator health groups for the probes, the built-in HTTP and JVM metrics, a custom `orders.placed` counter and an `orders.place` timer scraped as Prometheus text, trace and span ids in every log line, and spans arriving at a real OpenTelemetry Collector in Docker. Written against Spring Boot 4.2, Micrometer 1.18, Micrometer Tracing 1.8 and the OpenTelemetry Java SDK 1.68, on Java 25, starting from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). [Observability](/learn/reliability/observability) covers what to measure and why; this lesson is the Spring wiring.
+
+## Actuator endpoints, and why exposing all of them is a hole
+
+`spring-boot-starter-actuator` adds management endpoints under `/actuator`. Most exist from the start but are not reachable over HTTP: as of Boot 4.2, only `health` is exposed by default. You choose the rest with `management.endpoints.web.exposure.include`.
+
+The tempting line is `include=*`. On this lesson's service that publishes `beans`, `conditions`, `configprops`, `env`, `loggers`, `mappings`, `metrics`, `sbom`, `scheduledtasks` and `threaddump` to anyone who can reach the port. Values in `env` and `configprops` are masked as `******` by default, but the property names, the dependency list from `sbom` and the full route map from `mappings` are a reconnaissance gift. Worse, `loggers` accepts writes: an unauthenticated `POST /actuator/loggers/com.example.orders` with `{"configuredLevel":"DEBUG"}` returned 204 in testing, and anyone can now fill your disks or switch on logging of request bodies. `heapdump`, which contains every secret in memory, is access-restricted by default in Boot 4 and `shutdown` is off; a configuration that turns those on is a breach waiting for a scanner.
+
+| Endpoint | Purpose | Expose in production |
+| --- | --- | --- |
+| `health` | Status for load balancers and probes | Yes; details `never` or `when-authorized` |
+| `info` | Build and git version | Yes, if you curate its contents |
+| `prometheus` | Metrics in Prometheus text format | Only to the scraper's network |
+| `metrics` | The same metrics as browsable JSON | No; `prometheus` covers it |
+| `loggers` | Read and change log levels at runtime | Admins only, authenticated |
+| `env`, `configprops`, `beans`, `mappings`, `threaddump` | Debugging internals | No, or admins only |
+| `heapdump`, `shutdown` | Memory dump, stop the app | Never on a reachable port |
+
+Two controls work together. `management.server.port=8081` moves Actuator to a separate port that the ingress never routes, so only the cluster network reaches it. And if Spring Security is on the classpath, as it is after [Spring Security fundamentals](/learn/spring-production/spring-security-fundamentals), give management endpoints their own filter chain. In `ManagementSecurityConfig.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+class ManagementSecurityConfig {
+
+    @Bean
+    @Order(1)
+    SecurityFilterChain management(HttpSecurity http) throws Exception {
+        http
+            .securityMatcher(EndpointRequest.toAnyEndpoint())
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers(EndpointRequest.to("health", "prometheus")).permitAll()
+                .anyRequest().hasRole("ADMIN"))
+            .httpBasic(Customizer.withDefaults());
+        return http.build();
+    }
+}
+```
+
+`EndpointRequest` (in Boot 4's `org.springframework.boot.security.autoconfigure` package) builds a matcher from the configured base path, so the rule survives a move to another path or port. `@Order(1)` puts this chain first, since only the first matching chain runs. Tested against the previous lesson's users: `health` and `prometheus` answered 200 to anyone, `loggers` gave 401 without credentials, 403 to alice and 200 to bob.
+
+## Health groups for Kubernetes probes
+
+Kubernetes asks two different questions, and Boot 4.2 answers each at its own path, enabled by default: `/actuator/health/liveness` and `/actuator/health/readiness`.
+
+**Liveness** asks: is this process broken beyond recovery, so that restarting it would help? It should reflect only the application's own state (Boot's `livenessState`). Never put the database in it. If the database goes down and liveness fails, Kubernetes restarts every instance at once, and they come back to the same missing database. The Spring Boot reference warns about exactly this cascade.
+
+**Readiness** asks: should this instance receive traffic right now? It is `DOWN` during startup until the application is ready, and during graceful shutdown so the load balancer drains it. Add a dependency only when this instance cannot serve without it and other instances could. A shared database usually fails that test, because every instance would go unready together and the service would return nothing instead of fast errors.
+
+```properties
+management.endpoint.health.group.readiness.include=readinessState
+management.endpoint.health.probes.add-additional-paths=true
+```
+
+The first line is the default made explicit; to add a check, append its name (`db`, `redis`, or your own `HealthIndicator` bean) after careful thought. The second also serves the groups at `/livez` and `/readyz` on the main port, useful when the management port is not reachable by the kubelet. [Probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) wires these paths into a Deployment.
+
+## Metrics with Micrometer
+
+Micrometer is to metrics what SLF4J is to logging: you record against its API, and a registry translates to a backend's format. With Actuator present, Boot instruments a lot without any code:
+
+- **HTTP server**: `http.server.requests`, a timer tagged with `method`, `uri`, `status`, `outcome` and `exception`. The `uri` tag is the route template, `/orders/{id}`, not the literal path.
+- **JVM**: memory per pool, GC pauses, threads, classes loaded, CPU.
+- **Pools**: executor metrics for `applicationTaskExecutor`, HikariCP connection pool metrics once a datasource exists ([connection pools](/learn/spring-data/connection-pools-and-performance)).
+
+Add `micrometer-registry-prometheus` and Boot exposes `/actuator/prometheus` in Prometheus text format; Prometheus pulls it on its scrape interval, typically every 15 to 60 seconds. [Monitoring with Prometheus and Grafana](/learn/platform/monitoring-with-prometheus-and-grafana) covers the server side.
+
+For your own metrics, inject `MeterRegistry` and build meters once, at construction. A **counter** only goes up; Prometheus derives rates from it. A **timer** records count, total time and maximum, and can publish histogram buckets for percentiles.
+
+<Callout kind="failure">
+Every distinct combination of tag values is a separate time series in Prometheus. Tag `orders.placed` with `customerId` and 50,000 customers become 50,000 series for one counter, each held in memory by the server and listed on every scrape. Tags must come from small, fixed sets: status, outcome, region, a size bucket. Never ids, emails, raw URLs or exception messages.
+</Callout>
+
+## The Observation API: instrument once, get a metric and a span
+
+Spring Framework, Spring Security and Micrometer all instrument through the Observation API. An observation is "this operation happened, with these key values, taking this long", and registered handlers decide what to make of it: the metrics handler records a timer, the tracing handler opens a span. You instrument once and get both.
+
+Replace the start of `OrderService.java` with this version, which adds a counter, an observation and a log line:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+@Service
+public class OrderService {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
+    private final OrderRepository orders;
+    private final ObservationRegistry observations;
+    private final Counter placed;
+
+    public OrderService(OrderRepository orders, ObservationRegistry observations,
+                        MeterRegistry meters) {
+        this.orders = orders;
+        this.observations = observations;
+        this.placed = Counter.builder("orders.placed")
+                .description("Orders accepted by the service")
+                .register(meters);
+    }
+```
+
+Then replace `place` with the observed version; `find`, `list`, `count` and `delete` stay as they were:
+
+```java
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        return Observation.createNotStarted("orders.place", observations)
+                .lowCardinalityKeyValue("size", lineItems.size() > 10 ? "large" : "small")
+                .observe(() -> {
+                    Order order = new Order(orders.nextId(), customerId, lineItems,
+                            Order.Status.NEW, Instant.now());
+                    Order saved = orders.save(order);
+                    placed.increment();
+                    log.info("Placed order {} for {}", saved.id(), customerId);
+                    return saved;
+                });
+    }
+```
+
+`lowCardinalityKeyValue` becomes a metric tag and a span attribute; `highCardinalityKeyValue` goes only on the span, which is where a customer id may live. `observe` times the lambda and, if it throws, records the exception in an `error` tag. The scrape shows the counter and a timer named after the observation:
+
+```text
+# HELP orders_placed_total Orders accepted by the service
+# TYPE orders_placed_total counter
+orders_placed_total 2.0
+orders_place_seconds_count{error="none",size="small"} 2
+orders_place_seconds_sum{error="none",size="small"} 9.95374E-4
+```
+
+Micrometer converts names for Prometheus: dots become underscores, counters gain `_total`, timers gain `_seconds`.
+
+## Traces and logs with OpenTelemetry
+
+In Boot 4 the tracing setup is one starter, `spring-boot-starter-opentelemetry`. It brings the Micrometer Tracing bridge to OpenTelemetry, the OpenTelemetry SDK and OTLP exporters for traces, metrics and logs. Boot 3's separate `micrometer-tracing-bridge-otel` plus exporter dependencies, and its `management.otlp.tracing.*` properties, are replaced; since 4.0 the old property names fail at startup with the new name in the error.
+
+```properties
+management.tracing.sampling.probability=1.0
+management.opentelemetry.tracing.export.otlp.endpoint=http://localhost:4318/v1/traces
+management.otlp.metrics.export.enabled=false
+```
+
+The default sampling probability is 0.1, so nine requests in ten produce no trace; 1.0 is right for a lab and usually too much for a busy production service. The starter also turns on OTLP metric export, publishing every minute to `localhost:4318`; the third line switches it off because Prometheus already scrapes this service. Pick one metrics path, or you pay for every series twice.
+
+With tracing active, Boot adds the trace and span id to the logging MDC, and the default console pattern prints them:
+
+```text
+INFO 573466 --- [orders] [io-18320-exec-1] [a116c3854fbe4aa1ac24e2191cf113e5-dc0fe6b405b50da1] com.example.orders.OrderService : Placed order 1 for c-42
+```
+
+For log shippers, Boot writes structured JSON with one property, `logging.structured.format.console=ecs` (also `logstash` and `gelf`). The same line becomes an object with `traceId` and `spanId` fields, so the log store can jump from a log line to its trace.
+
+<ArchDiagram
+  title="The order service emitting metrics, traces and logs"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "app", label: "Order service", kind: "service", col: 2, row: 2, note: "Micrometer + OTel SDK" },
+    { id: "prom", label: "Prometheus", kind: "database", col: 3, row: 1, note: "scrape every 15 s" },
+    { id: "collector", label: "OTel Collector", kind: "worker", col: 3, row: 2, note: "OTLP :4318" },
+    { id: "shipper", label: "Log shipper", kind: "worker", col: 3, row: 3 },
+    { id: "traces", label: "Trace store", kind: "database", col: 4, row: 2 },
+    { id: "logs", label: "Log store", kind: "storage", col: 4, row: 3 },
+    { id: "grafana", label: "Grafana", kind: "service", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "client", to: "app", label: "HTTP", both: true },
+    { from: "prom", to: "app", label: "GET /prometheus", both: true },
+    { from: "app", to: "collector", label: "OTLP", style: "async" },
+    { from: "app", to: "shipper", label: "JSON stdout", via: "v", style: "async" },
+    { from: "collector", to: "traces", label: "spans" },
+    { from: "shipper", to: "logs", label: "lines" },
+    { from: "grafana", to: "traces", label: "query", both: true },
+    { from: "grafana", to: "logs", label: "query", via: "v", both: true },
+    { from: "grafana", to: "prom", label: "PromQL", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Metrics are pulled", text: "Prometheus calls /actuator/prometheus on its interval and stores whatever counters and timers exist at that moment. The service keeps no history; a crash loses only the increments since the last scrape.", path: ["prom", "app", "prom"] },
+    { title: "One request, one trace", text: "The request opens a server span and the orders.place observation a child span. The SDK batches finished spans and posts them over OTLP; the collector forwards them to the trace store.", path: ["client", "app", "collector", "traces"] },
+    { title: "From a log line to its trace", text: "The JSON log line carries traceId. In Grafana you search logs for an error, take its traceId, and open the trace that shows which span was slow or failed.", path: ["app", "shipper", "logs", "grafana", "traces"] },
+    { title: "Collector unreachable", text: "Export is asynchronous: requests still succeed, the exporter logs failures, and spans beyond the 2,048-span queue are dropped. Telemetry must never be able to take the service down.", path: ["client", "app", "collector"] },
+  ]}
+  caption="Metrics are pulled, traces are pushed, logs go to stdout. The trace id is the thread that ties the three together."
+/>
+
+## Hands-on
+
+Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, `curl` and, for the last steps, Docker. If you added Spring Security in the previous lessons, add `ManagementSecurityConfig` from the first section as well.
+
+1. Add Actuator and the Prometheus registry to `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+<dependency>
+    <groupId>io.micrometer</groupId>
+    <artifactId>micrometer-registry-prometheus</artifactId>
+    <scope>runtime</scope>
+</dependency>
+```
+
+2. Expose the three endpoints you need, in `application.properties`:
+
+```properties
+management.endpoints.web.exposure.include=health,info,prometheus
+```
+
+3. Make the `OrderService.java` changes from the Observation section (both blocks), start the service with `./mvnw spring-boot:run`, and look at what is exposed:
+
+```bash
+curl localhost:8080/actuator/health
+curl localhost:8080/actuator/health/liveness
+curl localhost:8080/actuator/health/readiness
+```
+
+```text
+{"groups":["liveness","readiness"],"status":"UP"}
+{"status":"UP"}
+{"status":"UP"}
+```
+
+4. Place two orders, read one, ask for one that does not exist, then scrape:
+
+```bash
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-7","items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}]}'
+curl -s localhost:8080/orders/1
+curl -s localhost:8080/orders/99
+curl -s localhost:8080/actuator/prometheus | grep -E '^orders_|^http_server_requests_seconds_count.*orders'
+```
+
+```text
+http_server_requests_seconds_count{error="none",exception="none",method="GET",outcome="CLIENT_ERROR",status="404",uri="/orders/{id}"} 1
+http_server_requests_seconds_count{error="none",exception="none",method="GET",outcome="SUCCESS",status="200",uri="/orders/{id}"} 1
+http_server_requests_seconds_count{error="none",exception="none",method="POST",outcome="SUCCESS",status="201",uri="/orders"} 2
+orders_place_seconds_count{error="none",size="small"} 2
+orders_place_seconds_sum{error="none",size="small"} 9.95374E-4
+orders_place_seconds_max{error="none",size="small"} 8.73212E-4
+orders_placed_total 2.0
+```
+
+Both reads share `uri="/orders/{id}"`: the template keeps the series count bounded no matter how many orders exist.
+
+5. Add tracing. Add `spring-boot-starter-opentelemetry` to `pom.xml` (no version; Boot manages it) and the three properties from the traces section to `application.properties`. Create `otel/collector.yaml`, a collector that receives OTLP over HTTP and prints what arrives:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: normal
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+6. Start the collector, restart the service, and place an order:
+
+```bash
+docker run -d --name otel -p 127.0.0.1:4318:4318 -v "$PWD/otel/collector.yaml:/etc/otelcol/config.yaml:ro" otel/opentelemetry-collector:0.166.0
+docker logs -f otel
+```
+
+Within five seconds (the exporter's batch delay) the collector prints two spans sharing one trace id, the HTTP server span and your observation as its child, and the service log shows the same id:
+
+```text
+ScopeTraces #0 org.springframework.boot@4.2.0
+orders.place a116c3854fbe4aa1ac24e2191cf113e5 dc0fe6b405b50da1 size=small
+ResourceTraces #1 service.name=orders telemetry.sdk.language=java telemetry.sdk.name=opentelemetry telemetry.sdk.version=1.68.0
+ScopeTraces #0 org.springframework.boot@4.2.0
+http post /orders a116c3854fbe4aa1ac24e2191cf113e5 6326dffe478a031e exception=none http.url=/orders method=POST outcome=SUCCESS status=201 uri=/orders
+```
+
+7. Restart once more with `--logging.structured.format.console=ecs` and place an order. The log line is now JSON with `"traceId"` and `"spanId"` fields. Remove the collector with `docker rm -f otel`.
+
+## Common mistakes
+
+**`include=*` in production.** Symptom: a penetration test report listing `/actuator/env`, `/actuator/mappings` and a writable `/actuator/loggers`. Fix: an explicit list, a management port the ingress does not route, and a security chain for the rest.
+
+**The database in the liveness probe.** Symptom: a 30-second database failover turns into every pod restarting, and the outage lasts as long as the slowest JVM startup. Fix: liveness checks the process only; readiness gets dependencies only after thought.
+
+**High-cardinality tags.** Symptom: Prometheus memory climbs steadily, scrapes of `/actuator/prometheus` take seconds, and someone's bill doubles. A `uri` tag built from the raw path, or a tag with an order id, is the usual cause. Fix: route templates, bounded values, ids on spans only.
+
+**No traces, no error.** Symptom: the starter is present, the collector shows nothing for most requests. Sampling defaults to 0.1. Fix: set `management.tracing.sampling.probability` on purpose, higher in staging than in production.
+
+**Boot 3 property names.** Symptom: startup fails with an `InvalidConfigurationPropertyNameException`-style report naming `management.otlp.tracing.endpoint` and its replacement. Fix: `management.opentelemetry.tracing.export.otlp.endpoint`.
+
+**Meters built per call.** Symptom: `Counter.builder(...).register(registry)` inside the request path works, but costs a registry lookup on every call and invites per-request tags. Fix: build meters once, in the constructor.
+
+## Checklist
+
+- [ ] Only `health`, `info` and `prometheus` are exposed, or the rest sit behind a separate port and an admin-only chain.
+- [ ] Health details are `never` or `when-authorized`.
+- [ ] Liveness checks the process only; every readiness dependency has a written reason.
+- [ ] Custom metrics are built once and every tag has a small, fixed set of values.
+- [ ] Latency SLOs have histograms (`management.metrics.distribution.percentiles-histogram`) to compute percentiles from.
+- [ ] The sampling probability is a decision, and traces reach the collector in staging.
+- [ ] Logs are structured JSON with `traceId` and `spanId`.
+- [ ] Exactly one metrics path is enabled: Prometheus scrape or OTLP push.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Readiness includes the db health indicator. The shared Postgres fails over and is unreachable for 40 seconds. What do users see?",
+      options: [
+        "Errors only on endpoints that touch the database",
+        "Every instance goes unready together, so the load balancer has no backends and every request fails, including ones that need no database",
+        "Kubernetes restarts all pods",
+        "Nothing, because readiness is only checked at startup",
+      ],
+      answer: 1,
+      why: "A shared dependency in readiness takes all instances out at once. Restarts come from liveness, not readiness. Without the check, only database-backed requests would fail, and they would fail fast.",
+    },
+    {
+      q: "A teammate adds .tag(\"customer\", customerId) to the orders.placed counter. The shop has 200,000 customers. What happens over the next weeks?",
+      options: [
+        "Nothing; Prometheus compresses repeated tags",
+        "The counter stops incrementing after 1,000 tag values",
+        "Up to 200,000 time series for one counter, growing Prometheus memory and scrape size",
+        "Micrometer rejects the tag at startup",
+      ],
+      answer: 2,
+      why: "Each tag value combination is its own series, kept in memory and listed on every scrape. Micrometer does not cap this by default. Put the customer id on the span as a high-cardinality key value instead.",
+    },
+    {
+      q: "The service has spring-boot-starter-opentelemetry and a collector endpoint configured, but the collector receives spans for about one request in ten. Why?",
+      options: [
+        "management.tracing.sampling.probability defaults to 0.1",
+        "The collector drops spans under load",
+        "Only requests slower than 100 ms are traced",
+        "Spans are exported once a minute and most are lost",
+      ],
+      answer: 0,
+      why: "Boot samples 10% of traces by default. The exporter batches spans every few seconds, not once a minute, and nothing in the default setup samples by latency.",
+    },
+    {
+      q: "After an upgrade from Spring Boot 3.5 to 4.2, startup fails with a report naming management.otlp.tracing.endpoint. What changed?",
+      options: [
+        "OTLP export was removed in Boot 4",
+        "The property moved to management.opentelemetry.tracing.export.otlp.endpoint, and the old name is an error since 4.0",
+        "The endpoint must now use gRPC",
+        "Tracing now needs the Zipkin starter",
+      ],
+      answer: 1,
+      why: "Boot 4 regrouped the OpenTelemetry properties under management.opentelemetry and marks the old names as errors with a named replacement. HTTP remains the default transport.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Endpoints](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html), Spring Boot reference. Exposure, access control, health groups and the liveness and readiness guidance quoted above.
+- [Metrics](https://docs.spring.io/spring-boot/reference/actuator/metrics.html), Spring Boot reference. Supported registries, the built-in instrumentation and distribution settings.
+- [Tracing](https://docs.spring.io/spring-boot/reference/actuator/tracing.html), Spring Boot reference. The OpenTelemetry starter, sampling and log correlation.
+- [Micrometer Observation](https://docs.micrometer.io/micrometer/reference/observation.html), Micrometer documentation. Observation handlers, conventions and low versus high cardinality key values.
+- [OpenTelemetry Collector configuration](https://opentelemetry.io/docs/collector/configuration/), OpenTelemetry documentation. Receivers, processors, exporters and pipelines.
+- [Prometheus naming and labels](https://prometheus.io/docs/practices/naming/), Prometheus documentation. Why label cardinality matters and how to name metrics.

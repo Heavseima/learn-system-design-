@@ -1,0 +1,267 @@
+export const reviewed = "2026-12";
+
+A support assistant answers 500,000 questions a day. Each request carries about 6,000 tokens of instructions, retrieved articles and history, and returns about 350 tokens. Finance wants the bill halved, product wants answers to start appearing in under a second, and the provider returns 429 every weekday at 9:00. The obvious fix, a cheaper model for everything, would have halved quality as well.
+
+Every one of these is a question about where tokens go. Input and output tokens are priced differently and cost time differently, and each optimisation lever moves one of them at a price in correctness or complexity. This lesson gives you the cost model and the latency model with worked arithmetic, the levers with their catches, how rate limits set your throughput, and how to attribute and cap spend.
+
+All prices and speeds below are labelled assumptions for illustrative arithmetic. Real prices differ by provider and model and change often; put your own into the same formulas.
+
+## Where the money goes
+
+Providers bill input and output tokens separately, with output usually priced several times higher per token. Which one dominates your bill depends on the shape of the request.
+
+```text
+Assumed prices: $3 per million input tokens, $15 per million output tokens
+
+RAG request: 1,200 instructions + 4,000 retrieved + 800 history + 100 question = 6,100 in, 350 out
+  input  = 6,100 * 3 / 1e6  = $0.0183
+  output =   350 * 15 / 1e6 = $0.0053
+  total  = about $0.0236 per request; input is 78% of it
+  500,000 a day = about $11,800 a day
+
+Agent run: 12 steps, 5,000-token prefix, each step adds 1,500 tokens, 250 out per step
+  input  = 12 * 5,000 + 1,500 * (0 + 1 + ... + 11) = 60,000 + 99,000 = 159,000 tokens
+  cost   = 159,000 * 3 / 1e6 + 3,000 * 15 / 1e6 = 0.477 + 0.045 = about $0.52; input is 91%
+
+Chat reply: 500 in, 800 out
+  cost   = 0.0015 + 0.012 = $0.0135; output is 89%
+```
+
+Three lessons fall out. Output is the expensive token, but in retrieval and agent workloads input volume wins, so the first questions are how much context you send and how often you resend it. Agents are expensive because every step resends everything before it. And short-prompt, long-answer features are the ones where output length is the cost lever.
+
+## Where the time goes
+
+A model call's latency has two parts with different causes.
+
+```text
+latency = time to first token (TTFT) + output tokens / output tokens per second
+
+TTFT includes network, queueing at the provider and processing the input (prefill).
+Generation is sequential: one token at a time, at a roughly steady rate per stream.
+
+Assume TTFT 0.7 s and 60 output tokens/s
+  RAG answer, 350 tokens: 0.7 + 350 / 60 = 0.7 + 5.8 = 6.5 s
+  halve the output:       0.7 + 175 / 60 = 0.7 + 2.9 = 3.6 s
+  halve the input:        TTFT falls by a fraction of 0.7 s; still about 6.3 s
+
+12-step agent, 250 tokens per step, TTFT 0.9 s: 12 * (0.9 + 250 / 60) = 12 * 5.1 = about 61 s plus tool time
+```
+
+Output length dominates total time, which is why OpenAI's latency guide lists generating fewer tokens among its first principles and attributes long input mainly to a delayed first token. Input size shows up in TTFT; output size shows up in everything after it. For agents, the step count multiplies both.
+
+<ArchDiagram
+  title="Where cost and latency accrue on one request"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Your API", kind: "service", col: 2, row: 2 },
+    { id: "rcache", label: "Response cache", kind: "cache", col: 2, row: 1, note: "no tokens" },
+    { id: "retr", label: "Vector index", kind: "database", col: 2, row: 3, note: "+4,000 input tokens" },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 3, row: 2, note: "routes, meters" },
+    { id: "large", label: "Large model", kind: "model", col: 4, row: 1, note: "prefix cached" },
+    { id: "small", label: "Small model", kind: "model", col: 4, row: 3, note: "eval-gated route" },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "SSE", both: true },
+    { from: "api", to: "rcache", label: "get, set", both: true },
+    { from: "api", to: "retr", label: "search", both: true },
+    { from: "api", to: "gw", label: "prompt", both: true },
+    { from: "gw", to: "large", label: "hard cases", via: "v", both: true },
+    { from: "gw", to: "small", label: "simple cases", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Response cache hit", text: "The same normalised question for the same tenant and permissions was answered recently. The API returns it in milliseconds and no tokens are spent. This is safe only for answers that do not depend on who is asking or on data that changes.", path: ["client", "api", "rcache", "api", "client"] },
+    { title: "Cache miss, large model", text: "Retrieval adds the bulk of the input tokens. The gateway sends the prompt with the stable prefix first, so the provider's prompt cache can serve that part at a lower price and faster prefill; the answer then streams at the model's generation speed, where most of the time goes.", path: ["client", "api", "rcache", "api", "retr", "api", "gw", "large", "gw", "api", "client"] },
+    { title: "Routed to small model", text: "The router classifies the question as simple, a class where the small model passed the eval gate. The same tokens cost a fraction as much and usually generate faster; a wrong routing decision costs quality instead.", path: ["client", "api", "rcache", "api", "retr", "api", "gw", "small", "gw", "api", "client"] },
+  ]}
+  caption="Input tokens accrue at retrieval and context assembly, output tokens and most of the time at the model; the gateway is where both are measured."
+/>
+
+## The levers, and what each one costs you
+
+### Levers that cut cost
+
+| Lever | Mechanism | Catch |
+| --- | --- | --- |
+| Prompt caching | Provider reuses processing of an identical prompt prefix; cached input is billed at a discount | Needs a byte-identical prefix above a minimum length; entries expire; writes may cost more than plain input |
+| Batch processing | Submit requests asynchronously, results within hours, at a discount | Only for work nobody is waiting for; you handle partial failures and result collection |
+| Routing to smaller models | A classifier or rule sends easy requests to a cheaper model | Misrouted hard requests lose quality; each route needs its own eval gate |
+| Shorter and structured output | Ask for less, set the output token limit from measured lengths, use a schema instead of prose | Too tight a limit truncates answers; check the finish reason |
+| Trimming context | Fewer, better retrieved chunks; summarised history; small tool results | Dropped context can remove the fact the answer needed; measure retrieval recall |
+| Response or semantic caching | Return a stored answer for a repeated or similar question | A near-match can be the wrong answer; cross-user leaks if keys ignore tenant and permissions |
+
+### Levers that cut latency
+
+| Lever | Mechanism | Catch |
+| --- | --- | --- |
+| Streaming | Show tokens as they arrive; perceived wait becomes TTFT | Total time unchanged; errors arrive mid-stream; output cannot be validated before it is shown |
+| Shorter output | Fewer tokens to generate | Same as above: truncation, lost detail |
+| Parallelising independent calls | Run retrieval branches, classifiers or independent tool calls concurrently | Only for calls with no data dependency; more concurrent load on rate limits |
+| Hedged or speculative calls | Send a second request if the first has no first token by a deadline; take the first to answer | Pays for duplicate work on the hedged fraction; must cancel the loser |
+| Prompt caching | Cached prefix skips part of prefill, lowering TTFT on long prompts | Same prefix discipline as for cost |
+| Smaller model | Generally faster generation | Same quality catch as routing |
+
+**Prompt caching in detail.** As of late 2026, the major providers' documentation describes the same core mechanism. A cache entry covers a prefix of the prompt, a hit needs that prefix to match exactly, and any change early in the prompt invalidates everything after it. There is a minimum cacheable length, and entries expire after a period of inactivity that ranges from minutes to hours depending on the provider and the option chosen. Anthropic documents explicit cache breakpoints and cache writes priced above plain input; OpenAI documents caching on by default, with write charges on its newer models. The design rule is the same everywhere: stable content first (instructions, tool definitions, reference documents), variable content last, and history appended rather than rewritten.
+
+Caching pays most where the same long prefix is resent within the cache lifetime, which describes an agent loop exactly. Illustrative arithmetic for the 12-step run above, assuming cache reads at 0.1 times and writes at 1.25 times the input price:
+
+```text
+tokens written to cache = 5,000 + 11 * 1,500 = 21,500   (each step's new tokens, once)
+tokens read from cache  = 159,000 - 21,500   = 137,500  (everything already seen)
+
+cost = 21,500 * 3.75 / 1e6 + 137,500 * 0.30 / 1e6 + 3,000 * 15 / 1e6
+     = 0.081 + 0.041 + 0.045 = about $0.17, against $0.52 uncached
+```
+
+For the RAG request, only the 1,200-token instruction block is stable; the retrieved articles change per question. Caching saves about 1,200 * 2.7 / 1e6, roughly a third of a cent, about 14% of the request. To cache more, move anything shared (a product manual every request uses) into the prefix.
+
+**Routing with an eval gate.** Assume a small model at $0.25 input and $1.25 output per million. The RAG request costs about $0.002 there. If 60% of traffic is simple enough to route, the blended cost is `0.4 * 0.0236 + 0.6 * 0.00196 = about $0.0106`, a cut of roughly 55%. That holds only if the small model passes the eval suite on exactly the slice you route to it, and the router's own errors are measured. Run the router as a cheap classifier or rules, never as a call to the large model.
+
+<Callout kind="failure">
+A semantic cache keyed on embedding similarity will one day answer "how do I cancel my order" with the stored answer to "how do I cancel my subscription". Use it only for questions with tenant-independent, slow-changing answers, include tenant and permission scope in the key, set a strict similarity threshold measured against an eval set, and give entries a TTL.
+</Callout>
+
+<Lab id="llm-cost">Model a workload's token spend and latency, then switch on prompt caching, batching, routing and streaming one at a time and see which lever matters for your traffic shape.</Lab>
+
+## Rate limits set your throughput
+
+Providers limit requests and tokens per minute, per model and organisation, and some limit input and output tokens separately. Plan throughput from whichever limit binds first. Illustrative arithmetic with assumed limits of 2,000,000 input and 400,000 output tokens per minute:
+
+```text
+RAG request: 6,100 input, 350 output
+  by input:  2,000,000 / 6,100 = about 328 requests/min
+  by output:   400,000 /   350 = about 1,143 requests/min
+  input binds: about 5.5 requests/s
+
+open streams at that rate = 5.5 requests/s * 6.5 s = about 36 concurrent
+```
+
+How tokens are counted differs by provider, and the differences change your plan. The [anatomy lesson](/learn/ai-systems/llm-app-architecture) covers two documented examples: one provider counts the requested `max_tokens` against the limit at admission, another excludes tokens read from the prompt cache from its input limit. Under the second rule, caching the 1,200-token prefix raises the ceiling here to `2,000,000 / 4,900 = about 408` requests a minute without a limit increase.
+
+Around those limits:
+
+- **Enforce your own quotas first.** Per-tenant token budgets in the [model gateway](/learn/ai-systems/model-gateway), so one tenant's spike gets 429 from you, not the whole organisation from the provider.
+- **Separate priority classes.** Interactive traffic gets reserved capacity; background work goes through batch interfaces or a queue drained below the limit.
+- **Back off on the provider's signal.** Honour `retry-after`, retry with jitter and a cap, and fall back to another model or region only if your evals cover it.
+- **Ask early.** Limit increases are granted on provider timelines, not yours; size launches with this arithmetic weeks ahead.
+
+## Budgets, attribution and alerts
+
+You cannot cut what you cannot attribute. Tag every model call at the gateway with tenant, feature, route, model and prompt version, and record input, cached and output tokens from the provider's usage field. Compute cost at write time from a versioned price table, as described in [Evals and observability](/learn/ai-systems/evals-and-llm-observability).
+
+From that, the controls follow the pattern in [Cost as a design constraint](/learn/reliability/cost-engineering):
+
+- **Unit cost dashboards**: cost per request, per resolved conversation and per tenant, by feature. A rising cost per request with flat traffic is a prompt or retrieval change, a routing regression or a cache that stopped hitting.
+- **Budgets with two thresholds**: alert at, say, 80% of a tenant's or feature's daily budget; at 100%, degrade (smaller model, shorter answers, queue background work) rather than fail outright.
+- **Run-level ceilings for agents**: a cost cap per run, enforced in the loop, as in [Agents, tool use and MCP](/learn/ai-systems/agents-and-tools).
+- **Cache hit rate as a monitored metric**: a deploy that puts a timestamp at the top of the prompt can quietly multiply input cost.
+
+<Callout kind="production">
+Provider-side spend caps are a backstop, not a budget. When an organisation-wide cap trips, every feature and tenant stops at once. Put the per-tenant and per-feature limits in your own gateway, below the provider's.
+</Callout>
+
+## When self-hosting changes the equation
+
+Running open-weight models on your own GPUs changes the cost unit from tokens to GPU hours. The marginal token is nearly free; the idle hour is not.
+
+```text
+cost per million output tokens = hourly cost / (tokens per second * 3,600 * utilisation / 1e6)
+
+Assume a GPU server at $30/hour, 3,000 output tokens/s aggregate when well batched
+  at 60% utilisation: 30 / (3,000 * 3,600 * 0.6 / 1e6) = 30 / 6.48 = about $4.60 per million
+  at 15% utilisation: 30 / 1.62 = about $18.50 per million
+```
+
+The same hardware is cheap at steady high load and expensive at low or spiky load, before counting engineering time, on-call and the quality gap between models. Hosting tends to pay off for high, steady volume on a model you have evaluated as good enough, or when data cannot leave your network. Batching, sizing and autoscaling for that case are in [Serving models yourself](/learn/ai-systems/inference-serving).
+
+## Failure modes
+
+**Cache that never hits.** A timestamp, request id or reordered tool list at the top of the prompt makes every prefix unique. Stable content first, deterministic ordering, and an alert on cache hit rate.
+
+**Silent quality loss from routing.** Traffic shifts toward questions the small model fails, and nobody notices because cost looks great. Per-route evals and online grading on a sample of routed traffic.
+
+**Wrong answer from a semantic cache.** A similar question returns a stored answer to a different question, or another tenant's answer. Scope keys by tenant and permissions, strict thresholds, short TTLs, or no semantic cache.
+
+**Truncated output.** A tight output limit cuts answers or JSON mid-way. Set limits from measured length distributions and alert on the length finish reason.
+
+**Throttled at peak.** Planned in requests, limited in tokens. Capacity arithmetic in tokens per minute, own quotas, priority classes.
+
+**Runaway spend.** A retry loop, an unbounded agent or one tenant's batch job. Per-run, per-tenant and per-feature budgets enforced in the gateway, with alerts before they trip.
+
+## Checklist
+
+- [ ] Cost per request is computed from input, cached and output tokens for each feature, with the arithmetic written down.
+- [ ] Latency is broken into TTFT and generation time, and the output token limit is set from measured lengths.
+- [ ] Prompts put stable content first, and cache hit rate is on a dashboard with an alert.
+- [ ] Work nobody waits for goes through a batch interface or an off-peak queue.
+- [ ] Every routing rule to a smaller model has its own eval gate on the routed slice.
+- [ ] Any response or semantic cache is keyed by tenant and permissions, thresholded against an eval set and has a TTL.
+- [ ] Interactive responses stream, and client disconnects cancel the model call.
+- [ ] Throughput is planned against input and output token limits, with per-tenant quotas below the provider's.
+- [ ] Every call is tagged with tenant, feature, model and prompt version, and costed at write time.
+- [ ] Budgets alert before they trip and degrade service instead of failing it.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A RAG feature sends 8,000 input tokens and gets 300 output tokens per request. Prices are assumed at $3 per million input and $15 per million output. Where is most of the money going?",
+      options: [
+        "Output, because output tokens are five times the price",
+        "Input: $0.024 of input against $0.0045 of output",
+        "Evenly split",
+        "Retrieval infrastructure, not tokens",
+      ],
+      answer: 1,
+      why: "8,000 * 3 / 1e6 = $0.024 and 300 * 15 / 1e6 = $0.0045, so input is over 80%. The higher output price misleads people into trimming answers when the context is the cost.",
+    },
+    {
+      q: "Users complain that answers take 9 seconds. TTFT is 0.6 s and answers average 500 tokens. Which change cuts total time most?",
+      options: [
+        "Halve the retrieved context",
+        "Add a response cache with a 1% hit rate",
+        "Move the API closer to users",
+        "Ask for answers half as long, and stream them",
+      ],
+      answer: 3,
+      why: "About 8.4 of the 9 seconds is generation, which scales with output length; streaming also cuts the perceived wait to TTFT. Halving the input only trims part of the 0.6 s TTFT.",
+    },
+    {
+      q: "After a deploy, input cost per request doubles though prompts are the same size. What do you check first?",
+      options: [
+        "Whether the provider raised prices",
+        "Whether something variable, such as a timestamp, now sits before the stable prefix and broke prompt caching",
+        "Whether output length increased",
+        "Whether traffic doubled",
+      ],
+      answer: 1,
+      why: "Same size, higher input cost per request points to the discount disappearing. Any change early in the prompt invalidates the cached prefix after it. Traffic growth changes the total, not cost per request.",
+    },
+    {
+      q: "You want to send 60% of traffic to a model one tenth the price. Offline evals pass on average. What must be true before you ship?",
+      options: [
+        "The small model passes the eval gate on the specific slice the router sends it, and router mistakes are measured",
+        "The small model's average score is within 5 points of the large model's",
+        "The router uses the large model to classify each request",
+        "Nothing; average eval scores are enough",
+      ],
+      answer: 0,
+      why: "An average can hide a slice where the small model fails, and the router decides which slice it gets. Using the large model to route would spend much of the saving on classification.",
+    },
+    {
+      q: "Your limits are assumed at 2,000,000 input and 400,000 output tokens per minute. Requests use 10,000 input and 200 output tokens. Roughly what request rate can you sustain?",
+      options: ["About 200 per minute", "About 2,000 per minute", "About 3.3 per minute", "About 20,000 per minute"],
+      answer: 0,
+      why: "Input allows 2,000,000 / 10,000 = 200 per minute; output would allow 2,000. The tighter limit wins, so input-heavy workloads are capped by input tokens.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), Claude API documentation. Cache breakpoints, prefix order, lifetimes and what invalidates an entry.
+- [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching), OpenAI API documentation. Automatic caching, minimum lengths, retention options and how to structure prompts for hits.
+- [Latency optimization](https://developers.openai.com/api/docs/guides/latency-optimization), OpenAI API documentation. Seven principles for faster LLM features, from generating fewer tokens to parallelising requests.
+- [Batch API](https://developers.openai.com/api/docs/guides/batch), OpenAI API documentation. Asynchronous batch submission, the completion window and its separate rate limits.
+- [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), Claude API documentation. Request, input and output token limits, cache-aware counting and response headers.
+- [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/) (Dean and Barroso, Communications of the ACM, 2013). Hedged and tied requests as a general technique for cutting tail latency.
