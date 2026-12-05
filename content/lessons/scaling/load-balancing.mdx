@@ -1,0 +1,235 @@
+export const reviewed = "2026-12";
+
+Twelve instances sit behind a round-robin balancer. One of them lands on a host with a failing disk and starts answering in 900 ms instead of 40 ms. It still passes its health check, because the check only asks whether the process is up. Round robin keeps sending it one request in twelve, which is 8.3% of traffic. Since 8.3% is more than 1%, your p99 is now that instance's latency, and the dashboard says the whole service got 20 times slower.
+
+A load balancer decides which instance gets each request and which instances get none. Both halves can cause outages. This lesson covers what a balancer can see at each layer, which algorithm to pick and where each one fails, how to write health checks that do not empty the pool, and how traffic is spread across regions and inside a cluster.
+
+## What layer 4 and layer 7 can see
+
+A layer 4 balancer works on TCP or UDP. It sees addresses and ports and picks a backend per connection. A layer 7 balancer terminates the connection, parses HTTP and picks a backend per request.
+
+| | Layer 4 (TCP/UDP) | Layer 7 (HTTP) |
+| --- | --- | --- |
+| Sees | Source and destination IP and port | Method, path, host, headers, cookies, status codes |
+| Balances | Connections | Individual requests |
+| TLS | Passes it through, or terminates without reading HTTP | Must terminate it to read anything |
+| Can route by path or header | No | Yes |
+| Can retry a failed request | No | Yes, if the request is safe to repeat |
+| Cost | Very little per packet; some forward packets without proxying | Parses every request; more CPU and memory |
+| Examples | AWS Network Load Balancer, Linux IPVS, Google Maglev | Envoy, NGINX, HAProxy in HTTP mode, AWS Application Load Balancer |
+
+The distinction bites hardest with long-lived connections. HTTP/2 and gRPC multiplex every request from a client over one TCP connection. A layer 4 balancer places that connection once, so every request from that client lands on one backend for as long as the connection lives. Ten clients and twenty backends means at least ten idle backends. Kubernetes `Service` objects balance at layer 4 through kube-proxy, which is why gRPC traffic inside a cluster is so often lopsided. The fix is a layer 7 hop (a proxy, a mesh sidecar or a client-side balancer) that spreads requests, not connections.
+
+<Callout kind="rule">
+Use layer 7 by default for HTTP services: you get per-request balancing, retries, routing and useful logs. Reach for layer 4 when the protocol is not HTTP, when you need the client's TCP connection to reach the backend untouched, or when you need millions of packets per second at very low cost.
+</Callout>
+
+## Choosing an algorithm
+
+Every algorithm is a guess about which backend will finish this request soonest. They differ in what information the guess uses, and each fails in a recognisable way.
+
+| Algorithm | How it picks | Works well when | Fails when |
+| --- | --- | --- | --- |
+| Round robin | Next backend in order | Backends identical, requests similar in cost | One backend is slow; it keeps getting its full share |
+| Weighted round robin | Round robin with more turns for bigger backends | Mixed instance sizes with stable capacity | Weights are static; they do not react to a slow host |
+| Least connections | Backend with fewest open connections | Long-lived connections of similar weight | Connections are reused (HTTP/2), so the count says little about load |
+| Least outstanding requests | Backend with fewest requests in flight | Request costs vary widely | Many balancers each see a partial picture and all pick the same idle backend |
+| Power of two choices | Sample two at random, send to the less loaded | Many balancers, large pools | Pools of two or three backends, where sampling adds little |
+| Consistent hashing | Hash a key (user id, tenant) onto a ring of backends | You want the same key on the same backend for cache locality | One hot key overloads one backend; adding a backend moves some keys and cools their caches |
+
+Two of these deserve more words.
+
+**Power of two choices.** Picking the single least-loaded backend sounds best, but with many balancers working from slightly stale counts, they all see the same backend as idle and stampede it. Picking two at random and taking the better one avoids the herd while capturing most of the benefit. Michael Mitzenmacher's analysis shows that two random choices instead of one gives an exponential improvement in how long requests wait, and that a third choice adds far less. Envoy's least-request policy samples two backends by default for exactly this reason.
+
+**A fast failure looks like a light load.** A backend that returns 500 in 2 ms has fewer requests in flight than its healthy peers, so least-request algorithms send it more traffic, and it fails more of it. Pair any load-aware algorithm with error-based ejection, described next.
+
+<Lab id="load-balancer">Send traffic at a pool, slow one server down, then fail one outright. Compare round robin, least connections and power of two choices on p99 and on error rate.</Lab>
+
+## Health checks that do not cause outages
+
+A balancer learns that a backend is unhealthy in two ways.
+
+- **Active checks** call an endpoint on a schedule, for example `GET /ready` every 5 seconds, and mark the backend down after a run of failures. They find a dead backend even with no traffic, but only as fast as the interval times the threshold: 5 s × 3 failures is 15 seconds of errors.
+- **Passive checks** (outlier detection) watch real responses and eject a backend after, say, five consecutive 5xx responses. They react at the speed of traffic and catch a backend that is up but misbehaving, the case active checks miss.
+
+Use both. And separate the two questions a check can ask:
+
+- **Liveness:** is this process stuck beyond repair? If yes, restart it. In Kubernetes a failing liveness probe restarts the container.
+- **Readiness:** should this instance receive traffic right now? If no, stop sending it, and do not restart it. A failing readiness probe removes the pod from Service endpoints and leaves it running.
+
+Here is the trap. A readiness check that queries the database looks thorough. When the database has a bad minute, every instance fails that check at the same moment, and the balancer removes all of them. Endpoints that never touch the database, such as the health page, cached product pages and static config, go down too. You have turned a partial outage into a total one.
+
+<ArchDiagram
+  title="Ejecting one bad instance, and emptying the pool by mistake"
+  nodes={[
+    { id: "client", label: "Clients", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "check every 5 s" },
+    { id: "app1", label: "app-1", kind: "service", col: 3, row: 1 },
+    { id: "app2", label: "app-2", kind: "service", col: 3, row: 2, note: "disk failing" },
+    { id: "app3", label: "app-3", kind: "service", col: 3, row: 3 },
+    { id: "db", label: "Postgres", kind: "database", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "client", to: "lb", both: true },
+    { from: "lb", to: "app1", via: "v", both: true },
+    { from: "lb", to: "app2", both: true },
+    { from: "lb", to: "app3", via: "v", both: true },
+    { from: "app1", to: "db", label: "queries" },
+    { from: "app2", to: "db", label: "queries" },
+    { from: "app3", to: "db", label: "queries" },
+  ]}
+  steps={[
+    { title: "Healthy pool", text: "Requests spread across three instances. Each one reads from the shared database.", path: ["client", "lb", "app1", "db"] },
+    { title: "app-2 is ejected", text: "app-2 times out on three checks in a row, or returns five 5xx responses in a row to real traffic. The balancer stops sending it requests, and the others absorb its third of the load.", path: ["client", "lb", "app2", "lb", "app3"] },
+    { title: "Shared dependency fails", text: "Postgres stalls. If readiness checks query it, all three instances fail together and the pool is empty, so even requests that need no database get a 503. A local-only check, or a balancer that fails open, keeps them serving.", path: ["client", "lb", "app3", "db"] },
+  ]}
+  caption="Ejection protects users from one bad instance. The same mechanism, fed a check on a shared dependency, removes every instance at once."
+/>
+
+Three defences, in order of preference:
+
+1. **Keep balancer checks local.** The readiness endpoint reports what only this instance can get wrong: it has finished starting, it is not shutting down, its own thread pool is not saturated. Report dependency health on a separate endpoint for dashboards and alerts.
+2. **Fail open.** When too many backends are unhealthy, send traffic to all of them rather than to none. AWS Application and Network Load Balancers fail open when every target is unhealthy. Envoy has a panic threshold, 50% by default: below that share of healthy hosts, it ignores health status and balances across all of them.
+3. **Cap ejection.** Envoy's outlier detection ejects at most 10% of a cluster by default. A cap means a bug that makes everything return 5xx cannot remove the whole pool.
+
+In an Envoy cluster, both checks and their limits look like this:
+
+```yaml
+lb_policy: LEAST_REQUEST            # power of two choices by default
+health_checks:
+  - timeout: 1s
+    interval: 5s
+    unhealthy_threshold: 3          # about 15 s to mark a dead host down
+    healthy_threshold: 2
+    http_health_check:
+      path: /ready                  # local readiness only, no database call
+outlier_detection:
+  consecutive_5xx: 5                # passive: eject on real errors
+  interval: 10s
+  base_ejection_time: 30s
+  max_ejection_percent: 34          # never eject more than one host in three
+common_lb_config:
+  healthy_panic_threshold:
+    value: 50                       # below 50% healthy, balance across all hosts
+```
+
+## Draining, slow start and TLS termination
+
+**Connection draining.** When an instance is removed for a deploy or scale-in, the balancer stops sending new requests and lets in-flight ones finish. AWS calls this the deregistration delay and sets it to 300 seconds by default. If your slowest request takes 10 seconds, five minutes of draining per instance makes every rolling deploy crawl. Set it a little above your longest normal request. The instance has to cooperate too, by finishing work on `SIGTERM`; see [stateless services](/learn/scaling/stateless-services).
+
+**Slow start.** A new instance has a cold cache, a cold JIT and an empty connection pool. Given a full share of traffic at once, its first minute is slow. Slow start ramps its share up over a configured window. On an AWS Application Load Balancer the ramp is linear, and it is available only with round robin, not with least outstanding requests. Least-request algorithms partly protect new instances anyway, since a slow new instance accumulates in-flight requests and gets fewer new ones.
+
+**TLS termination.** Terminating TLS at the balancer puts certificates and their renewal in one place and lets a layer 7 balancer read the request. The cost is that traffic from balancer to backend is plaintext unless you re-encrypt it. Inside a trusted network many teams accept that; where policy requires encryption everywhere, the balancer opens a new TLS or mutual TLS connection to the backend. TLS passthrough at layer 4 keeps the private key on the backend only, and gives up everything layer 7 offers. The [secrets and encryption lesson](/learn/security/secrets-and-encryption) covers service-to-service TLS.
+
+## Balancing across regions and inside the cluster
+
+A regional balancer cannot send users to the nearest region. Two mechanisms work above it.
+
+| Mechanism | How it steers | Failover speed | Watch out for |
+| --- | --- | --- | --- |
+| DNS-based (geo, latency, weighted) | Returns a different address per resolver location, and drops unhealthy regions | Bounded below by the record TTL, and some clients cache longer than the TTL | Users behind a distant resolver get routed by the resolver's location |
+| Anycast | The same IP is announced over BGP from many sites; the internet routes each packet to the nearest one | As fast as routing reconverges when a site withdraws its announcement | Needs your own address space and network, so in practice you buy it from a CDN or cloud provider |
+
+DNS decides which region; anycast decides which edge site. Behind both, a regional layer 7 balancer picks the instance. The [network path lesson](/learn/foundations/network-path) traces how DNS resolution and caching work, and [multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) covers when to fail a region over.
+
+Inside a cluster, the balancer can move into the caller. **Client-side balancing** gives each client the list of backends from service discovery and lets it choose per request: no extra hop, but every client library must implement the algorithm, health tracking and retries correctly, in every language you use. A **service mesh** moves that logic into a sidecar proxy, usually Envoy, next to every instance. You get layer 7 balancing, outlier detection, retries and mutual TLS for every call without touching application code. You pay with an extra proxy hop on each side of every call, CPU and memory for a proxy per pod, and a control plane that is now part of every request's availability.
+
+## Failure modes
+
+**Empty pool.** Every instance fails a deep health check because of one shared dependency, and the service returns 503 for everything. Keep balancer checks local, fail open, and cap ejection.
+
+**Slow but healthy.** An instance passes its liveness check and serves at ten times normal latency, setting the p99 for everyone, as in the opening. Use passive outlier detection on latency or errors and a load-aware algorithm, which naturally sends a slow instance less.
+
+**Black hole.** A backend fails fast with 5xx, so least-request routing sends it more traffic. Error-based ejection fixes it; load-only algorithms make it worse.
+
+**Sticky gRPC.** HTTP/2 or gRPC behind a layer 4 balancer leaves some backends hot and others idle, and adding backends does not help. Balance per request with a layer 7 proxy, a mesh or a client-side balancer, or cap connection lifetime so clients reconnect and spread out.
+
+**Retry storm.** The balancer retries failed requests, the client retries, and the service retries its own calls. One slow dependency multiplies load at every layer. Retry in one layer only, with a budget; see [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+
+**Slow deploys.** A 300-second drain per instance across 40 instances, a few at a time, turns a deploy into an hour. Set the drain to your real longest request.
+
+<Callout kind="failure">
+Test the empty-pool case on purpose: in staging, make the database unreachable and see whether the service still serves what it can. If everything returns 503, a health check is wired to a dependency.
+</Callout>
+
+## Checklist
+
+- [ ] The balancer works at layer 7 for HTTP, or you can say why it does not.
+- [ ] HTTP/2 and gRPC traffic is balanced per request, not per connection.
+- [ ] The algorithm reacts to load (least request or power of two choices) unless backends and requests are uniform.
+- [ ] Readiness checks test only the instance itself; dependency health is reported elsewhere.
+- [ ] Passive outlier detection ejects instances on real errors, with a cap on how many.
+- [ ] The balancer fails open, or has a panic threshold, when most backends look unhealthy.
+- [ ] The drain time is a little above the longest normal request, and instances shut down gracefully.
+- [ ] New instances ramp up through slow start or a load-aware algorithm.
+- [ ] Retries happen at one layer, with a budget.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A gRPC service has 20 pods behind a Kubernetes Service. Five client pods call it. CPU shows 5 server pods busy and 15 nearly idle. What is the cause?",
+      options: [
+        "The Service uses round robin, which ignores CPU",
+        "kube-proxy balances connections, and each client sends every request over one long-lived HTTP/2 connection",
+        "The idle pods are failing readiness checks",
+        "gRPC requires sticky sessions",
+      ],
+      answer: 1,
+      why: "A layer 4 balancer places each connection once. With one multiplexed connection per client, five clients reach at most five pods. Round robin is not the issue: per-connection round robin is exactly what produced five busy pods.",
+    },
+    {
+      q: "During a 2-minute database stall, the whole API returned 503, including endpoints that only read from Redis. What change would have kept those endpoints up?",
+      options: [
+        "Lower the health check interval so instances recover faster",
+        "Make readiness checks local to the instance, and fail open when most targets are unhealthy",
+        "Switch from round robin to least connections",
+        "Add more API instances",
+      ],
+      answer: 1,
+      why: "The readiness check queried the database, so every instance failed it together and the pool emptied. Faster checks and more instances fail together just the same; the check itself has to stop depending on the shared database.",
+    },
+    {
+      q: "With least outstanding requests, one instance starts returning 500 in 3 ms while the others take 60 ms. What happens to its share of traffic?",
+      options: [
+        "It falls, because errors count against it",
+        "It stays the same",
+        "It rises, because it always has the fewest requests in flight",
+        "It drops to zero after the next active health check",
+      ],
+      answer: 2,
+      why: "Fast failures leave few requests in flight, so a load-aware algorithm prefers that instance. It only stops once outlier detection ejects it on errors. An active check may still pass if it only tests that the process answers.",
+    },
+    {
+      q: "You run 30 balancer nodes, each picking the least-loaded backend from counts that are a second old. Newly added backends get overwhelmed then shed. What is the standard fix?",
+      options: [
+        "Power of two choices: sample two backends at random and pick the less loaded",
+        "Switch to weighted round robin with equal weights",
+        "Use consistent hashing on the client IP",
+        "Refresh counts every 10 ms",
+      ],
+      answer: 0,
+      why: "Every node sees the same idle backend and sends to it at once. Sampling two at random spreads choices across nodes while still avoiding busy backends. Fresher counts narrow the window but do not remove the herd.",
+    },
+    {
+      q: "Rolling deploys of a 40-instance service take over an hour. Requests finish within 5 seconds. Which setting is the first to check?",
+      options: [
+        "Health check healthy threshold",
+        "Slow start duration",
+        "Connection draining (deregistration delay), which defaults to 300 seconds on AWS load balancers",
+        "The load balancing algorithm",
+      ],
+      answer: 2,
+      why: "Each batch waits out the drain before it proceeds. Five minutes per batch adds up fast, while requests need only 5 seconds. Slow start affects instances joining, not leaving, and is usually much shorter.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Load balancers](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers), Envoy documentation. Round robin, least request with power of two choices, ring hash and Maglev, with the trade-offs of each.
+- [The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/postscripts/tpds2001.pdf) (Michael Mitzenmacher, IEEE TPDS 2001). The result behind sampling two backends instead of one.
+- [Implementing health checks](https://aws.amazon.com/builders-library/implementing-health-checks/), Amazon Builders' Library. Shallow against deep checks, and why fail-open exists.
+- [Maglev: A Fast and Reliable Software Network Load Balancer](https://www.usenix.org/conference/nsdi16/technical-sessions/presentation/eisenbud) (Eisenbud et al., NSDI 2016). How Google balances at layer 4 with consistent hashing and connection tracking.
+- [Liveness, readiness and startup probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/), Kubernetes documentation. What each probe does when it fails.

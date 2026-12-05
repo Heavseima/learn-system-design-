@@ -1,0 +1,15 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
+/* Request timeline: filled marks were allowed, outlined marks were rejected. */
+.scroll { overflow-x: auto; min-width: 0; }
+.svg { display: block; width: 100%; min-width: 600px; height: auto; }
+.allowed { fill: var(--color-ink); }
+.rejected { fill: none; stroke: var(--color-ink); stroke-width: 1; }
+.baseline { fill: none; stroke: var(--color-rule); stroke-width: 1; }
+.boundary { fill: none; stroke: var(--color-rule-2); stroke-width: 1; stroke-dasharray: 4 4; }
+.bracket { fill: none; stroke: var(--color-ink); stroke-width: 2.5; }
+.bandLabel { fill: var(--color-ink-2); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
+.tick { fill: var(--color-muted); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
+.overflow { fill: var(--color-ink); font-family: var(--font-outlier); font-size: 10px; font-weight: 500; }
+.key { display: flex; flex-wrap: wrap; gap: var(--space-xs) var(--space-lg); margin: var(--space-sm) 0 0; padding: 0; list-style: none; font-size: var(--text-sm); color: var(--color-ink-2); }
+.key li { display: flex; align-items: center; gap: var(--space-xs); }
+.memory { margin: 0; font-size: var(--text-sm); color: var(--color-ink-2); max-width: 68ch; }

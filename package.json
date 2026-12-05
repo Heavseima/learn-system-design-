@@ -5,7 +5,7 @@
   "scripts": {
     "gen": "node scripts/gen-manifest.mjs",
     "dev": "node scripts/gen-manifest.mjs && next dev",
-    "build": "node scripts/gen-manifest.mjs && next build",
+    "build": "node scripts/gen-manifest.mjs --strict && next build",
     "start": "next start",
     "lint": "node scripts/gen-manifest.mjs && eslint",
     "typecheck": "node scripts/gen-manifest.mjs && next typegen && tsc --noEmit",

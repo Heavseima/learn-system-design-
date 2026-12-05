@@ -1,0 +1,328 @@
+export const reviewed = "2026-12";
+
+Your mobile app calls `POST /orders` with a 10 second client timeout. On a weak train connection the request reaches the server, the order is created and the card is charged, and the response is lost on the way back. The app retries, as it was told to. The customer now has two orders and two charges, and support has a ticket that nobody can reproduce on office Wi-Fi.
+
+Two months later the same API's admin export pages through orders with `?page=4000&size=50`, and each page takes longer than the one before. Neither problem is a bug in the business logic. Both are interface decisions made on the first day and expensive to change once clients depend on them.
+
+This lesson covers the interface decisions to get right before the first external caller arrives.
+
+## Choose the style by who calls and how
+
+The style follows from the caller. Pick per interface, not per company: one system often has all four.
+
+| Style | Best caller | What it gives you | What it costs you |
+| --- | --- | --- | --- |
+| REST over HTTP and JSON | Public and partner APIs, browsers, mobile apps | Every language and tool speaks it; HTTP caching, proxies and status codes work unchanged | Loose contracts unless you publish a schema (OpenAPI); chatty for deeply nested reads |
+| gRPC | Service to service inside your network | Protobuf contracts with generated clients, HTTP/2 multiplexing, streaming RPCs, deadlines that propagate | Browsers cannot call it directly (gRPC-Web needs a proxy); binary payloads are harder to inspect and cache |
+| GraphQL | Your own front ends aggregating many backends | The client asks for exactly the fields a screen needs in one round trip | Queries usually go as `POST` to one endpoint, which bypasses URL-based HTTP caching; one query can fan out to thousands of resolver calls, so you need depth and cost limits |
+| Webhooks | Notifying a third party that something happened | No polling; the receiver learns within seconds | You deliver to servers you do not run: retries, signing, ordering and a dead endpoint are now your problem |
+
+<Callout kind="decision">
+Default to REST for anything a customer or another team outside your service boundary will call. Use gRPC between your own services when you control both ends and want generated, typed clients. Reach for GraphQL when one front end aggregates many backends and over-fetching is a measured problem. Use webhooks for events, never as the only way to read state: a receiver that missed an event must be able to fetch the current state with a plain `GET`.
+</Callout>
+
+## Make methods and status codes mean something
+
+RFC 9110 defines two properties that clients, proxies and retry libraries rely on. A **safe** method does not change state on the server: `GET`, `HEAD`, `OPTIONS`, `TRACE`. An **idempotent** method has the same effect whether it is sent once or many times: the safe methods plus `PUT` and `DELETE`. `POST` and `PATCH` are neither.
+
+These are promises. HTTP clients and proxies may retry an idempotent request on a broken connection without asking you, and if `GET /orders/42/confirm` sends an email, a crawler will send it too. Here is a small order API that keeps the promises.
+
+| Method and path | Does | Safe | Idempotent | Success |
+| --- | --- | --- | --- | --- |
+| `GET /orders?customer_id=c_81&limit=50&cursor=...` | List a customer's orders, newest first | Yes | Yes | `200` |
+| `GET /orders/{id}` | Read one order; returns an `ETag` | Yes | Yes | `200`, or `304` with `If-None-Match` |
+| `POST /orders` | Create an order; requires `Idempotency-Key` | No | With the key | `201` and a `Location` header |
+| `PUT /orders/{id}/gift-note` | Replace the gift note | No | Yes | `200` |
+| `PATCH /orders/{id}` | Change the shipping address; requires `If-Match` | No | No | `200`, or `412` if the order changed |
+| `POST /orders/{id}/cancel` | Request cancellation, a state transition | No | Effectively, cancelling twice is a no-op | `202` while the refund runs |
+
+Model state transitions such as cancel as actions you `POST` to, not a `PATCH` that sets `status`, so the transition can check the current state and be audited as one action. The `If-Match` on `PATCH` is optimistic concurrency: the client sends back the `ETag` it read, and if another writer changed the order since, the server answers `412` instead of silently overwriting their change.
+
+Status codes are for the caller's code. Each one should tell the client what to do next.
+
+| Code | Means | The client should |
+| --- | --- | --- |
+| `400` | The request is malformed | Fix the request; do not retry |
+| `401` / `403` | Not authenticated / authenticated but not allowed | Refresh credentials / stop |
+| `404` | No such resource (or you may not know it exists) | Stop |
+| `409` | Conflicts with current state, such as cancelling a shipped order | Re-read the resource and decide |
+| `412` | An `If-Match` precondition failed | Re-read, merge, retry |
+| `422` | Well-formed but semantically invalid | Fix the data; do not retry |
+| `429` | Rate limited | Wait for `Retry-After`, then retry |
+| `500` / `503` | Server failure / temporarily unavailable | Retry with backoff, only if the request is idempotent or keyed |
+
+A `200` with `{"error": ...}` in the body breaks every client, proxy and dashboard that counts errors by status. Do not do it.
+
+## Paginate with a cursor, not an offset
+
+Offset pagination is `LIMIT 50 OFFSET 199950` for page 4,000. The database cannot jump to row 199,950: it walks the index and discards every row before it. Page 1 reads 50 rows; page 4,000 reads 200,000 to return 50. The cost grows linearly with depth, which is why the export slows down page by page.
+
+It is also wrong under writes. If a new order arrives while a client is on page 3, every row shifts down by one and the first row of page 4 is one the client already saw. A deletion does the opposite and a row is skipped.
+
+Keyset pagination (also called seek or cursor pagination) asks for rows after the last one the client saw, using the sort key itself. The sort must be unique, so add the primary key as a tie-breaker:
+
+```sql
+-- One index serves every page
+CREATE INDEX orders_by_customer ON orders (customer_id, created_at DESC, id DESC);
+
+-- Next page: $2 and $3 are the created_at and id of the last row returned
+SELECT id, created_at, status, total_cents
+FROM orders
+WHERE customer_id = $1
+  AND (created_at, id) < ($2, $3)
+ORDER BY created_at DESC, id DESC
+LIMIT 50;
+```
+
+Every page costs one index seek plus 50 rows, whether it is page 1 or page 4,000. Encode the last row's `(created_at, id)` into an opaque string, such as base64 of a small JSON object, and return it as `next_cursor`. Opaque matters: clients cannot construct or edit cursors, so you can change what is inside later.
+
+| | Offset | Cursor (keyset) |
+| --- | --- | --- |
+| Cost of a deep page | Grows with the offset | Constant |
+| Rows inserted or deleted while paging | Duplicates and skips | Stable |
+| Jump to page 37 | Yes | No, only next (and previous with a second query) |
+| Fits | Small admin tables with page numbers | Feeds, exports, sync, any public list |
+
+## Make every write safe to retry
+
+Back to the double charge. The client cannot tell a lost request from a lost response, so it must retry, and the retry is only safe if the server recognises it. That is an idempotency key: a unique value the client generates once per logical operation and sends on every attempt. Stripe uses an `Idempotency-Key` header this way, and the IETF is standardising it; as of late 2026 it is still an Internet-Draft.
+
+<SequenceDiagram
+  title="A retried create with an idempotency key"
+  actors={["Client", "Order API", "Database"]}
+  messages={[
+    { from: "Client", to: "Order API", label: "POST /orders, key k1" },
+    { from: "Order API", to: "Database", label: "insert order + key k1, one txn" },
+    { from: "Database", to: "Order API", label: "commit", kind: "reply" },
+    { from: "Order API", to: "Client", label: "201 Created", kind: "fail" },
+    { note: "The response is lost. The client times out and cannot tell what happened." },
+    { from: "Client", to: "Order API", label: "retry POST /orders, key k1" },
+    { from: "Order API", to: "Database", label: "select key k1" },
+    { from: "Database", to: "Order API", label: "found, stored 201 for order 981", kind: "reply" },
+    { from: "Order API", to: "Client", label: "201 Created, order 981", kind: "reply" },
+    { note: "One order, one charge. Without the key the retry creates order 982." },
+  ]}
+  caption="The key and the order commit in one transaction, so the server cannot record one without the other."
+/>
+
+The server side needs four rules, and the draft names the status codes for the edge cases:
+
+1. **Scope the key** to the caller (account plus key), so two customers cannot collide.
+2. **Store a hash of the request** with the key. The same key with a different body is a client bug: answer `422`.
+3. **Mark the key in progress** before doing work that cannot sit in one transaction, such as charging a card. A retry that arrives meanwhile gets `409`, not a second execution.
+4. **Store the response** and replay it on every later retry with that key.
+
+```sql
+CREATE TABLE idempotency_keys (
+  account_id   bigint      NOT NULL,
+  key          text        NOT NULL,
+  request_hash bytea       NOT NULL,
+  state        text        NOT NULL,  -- in_progress, done
+  status_code  int,
+  response     jsonb,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (account_id, key)
+);
+```
+
+The primary key does the hard part: two concurrent attempts both try to insert, and exactly one wins. Keys cannot live forever. Stripe's documentation says its keys may be pruned once they are at least 24 hours old, and a retry after that is treated as a new request. Pick a retention longer than your clients' longest retry window and publish it. The same idea applies to message consumers, covered in [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+<Callout kind="failure">
+Users press the button again and clients retry on timeouts. Any endpoint that moves money, sends a message or allocates something scarce must require an idempotency key or be naturally idempotent. Check which before the first double charge.
+</Callout>
+
+## Evolve the contract without breaking callers
+
+Once a client is deployed, especially a mobile app nobody updates, every field you return is part of the contract. Most evolution can happen without a new version if you stick to additive changes and clients are tolerant readers that ignore fields they do not know.
+
+| Change | Safe for existing clients | Why |
+| --- | --- | --- |
+| Add an optional request field or a response field | Yes | Old clients do not send or read it |
+| Add a new endpoint or resource | Yes | Nothing calls it yet |
+| Add a value to an enum in a response | Risky | A client with an exhaustive `switch` breaks; document that enums are open |
+| Make an optional request field required | No | Old clients stop validating |
+| Rename or remove a field, or change its type or units | No | Old clients read nothing, or the wrong thing |
+| Change the default sort, page size or error code | No | Clients depend on behaviour, not just shape |
+
+When you do need a breaking change, version it. A major version in the path (`/v1/`, `/v2/`) is the most visible and the easiest to route. Stripe instead pins each account to a dated version that a `Stripe-Version` header can override, which allows many small breaking changes without a big-bang `v2`, at the price of supporting every old date.
+
+Retiring an old version is a migration, not an announcement. Measure who still calls it, by client id, signal it in band with the `Deprecation` header (RFC 9745, March 2025) and the shutoff date with `Sunset` (RFC 8594), and contact the remaining callers by name.
+
+## Return errors and limits a program can act on
+
+Agree on one error shape for every endpoint. RFC 9457, which replaced RFC 7807 in 2023, defines problem details: a JSON object served as `application/problem+json` with standard members and room for your own.
+
+```json
+{
+  "type": "https://api.example.com/problems/insufficient-stock",
+  "title": "Not enough stock",
+  "status": 409,
+  "detail": "SKU 8812 has 2 units available; 5 were requested.",
+  "instance": "/orders/requests/7f3c9a",
+  "sku": "8812",
+  "available": 2
+}
+```
+
+`type` is a stable identifier clients branch on; `detail` explains this occurrence and `instance` identifies it, so support can find it in logs. `sku` and `available` are extension members, which the RFC allows. Never put stack traces or SQL in `detail`.
+
+For rate limits, return `429 Too Many Requests` (defined in RFC 6585) with a `Retry-After` header (RFC 9110, section 10.2.3) in seconds. Send `503` with `Retry-After` when shedding load. Clients wait that long, and fall back to exponential backoff with jitter when the header is absent. The IETF `RateLimit` and `RateLimit-Policy` fields, which report remaining quota in advance, are still an Internet-Draft as of late 2026. The server side is in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure).
+
+## Deliver webhooks you would want to receive
+
+A webhook is a `POST` to a URL a customer registered, on a server that will sometimes be slow, down or misconfigured. Treat delivery as at least once, in no guaranteed order.
+
+<ArchDiagram
+  title="Webhook delivery from an order service"
+  nodes={[
+    { id: "api", label: "Order service", kind: "service", col: 1, row: 2 },
+    { id: "outbox", label: "Outbox table", kind: "database", col: 2, row: 2 },
+    { id: "worker", label: "Delivery worker", kind: "worker", col: 3, row: 2, note: "timeout 15 s" },
+    { id: "endpoint", label: "Customer endpoint", kind: "external", col: 5, row: 2 },
+    { id: "retry", label: "Retry schedule", kind: "queue", col: 3, row: 4, note: "backoff over days" },
+    { id: "dead", label: "Failed deliveries", kind: "queue", col: 5, row: 4 },
+  ]}
+  edges={[
+    { from: "api", to: "outbox", label: "insert" },
+    { from: "outbox", to: "worker", label: "poll" },
+    { from: "worker", to: "endpoint", label: "signed POST" },
+    { from: "worker", to: "retry", label: "non-2xx", both: true },
+    { from: "retry", to: "dead", label: "attempts used up" },
+  ]}
+  steps={[
+    { title: "Delivered", text: "The event is written in the same transaction as the order change, so it cannot be lost. The worker signs it, posts it and gets a 2xx within the timeout.", path: ["api", "outbox", "worker", "endpoint"] },
+    { title: "Endpoint failing", text: "A timeout, a 5xx or a redirect counts as failure. The event goes back on the schedule with exponential backoff and jitter, and a later attempt succeeds.", path: ["worker", "endpoint", "worker", "retry", "worker", "endpoint"] },
+    { title: "Attempts exhausted", text: "After days of failures the event is parked, the endpoint is disabled, and the customer is told through another channel. They can replay from the dashboard or fetch current state with GET.", path: ["retry", "dead"] },
+  ]}
+  caption="The outbox makes sending reliable; signing, timestamps and event ids make receiving safe."
+/>
+
+The open Standard Webhooks specification is a good template. On the sending side:
+
+- **Write the event with the state change** in one transaction (the [outbox pattern](/learn/distributed/outbox-and-sagas)), then deliver asynchronously.
+- **Sign it.** Send `webhook-id`, `webhook-timestamp` and `webhook-signature`, where the signature is an HMAC-SHA256 over `id.timestamp.body` with a per-endpoint secret. Allow two secrets during rotation.
+- **Retry with backoff over days.** The spec's example schedule runs from 5 seconds to 24 hours between attempts, about three days in total; Stripe documents retries for up to three days in live mode.
+- **Time out quickly.** The spec recommends 15 to 30 seconds. Treat `3xx` as failure, and `410 Gone` as a request to disable the endpoint.
+
+On the receiving side, verify before you trust anything:
+
+```ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const TOLERANCE_S = 300; // Stripe's libraries default to 5 minutes
+
+export function verify(rawBody: string, h: Headers, secret: Buffer): string | null {
+  const id = h.get("webhook-id");
+  const ts = h.get("webhook-timestamp");
+  if (!id || !ts) return null;
+  // A captured request replayed later fails here: the timestamp is signed.
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > TOLERANCE_S) return null;
+
+  const expected = createHmac("sha256", secret).update(`${id}.${ts}.${rawBody}`).digest();
+  const ok = (h.get("webhook-signature") ?? "").split(" ").some((entry) => {
+    const [version, sig] = entry.split(",");
+    const given = Buffer.from(sig ?? "", "base64");
+    return version === "v1" && given.length === expected.length && timingSafeEqual(given, expected);
+  });
+  return ok ? id : null; // caller records id with a unique constraint before acting
+}
+```
+
+Three details matter. Verify against the **raw bytes**: parsing and re-serialising the JSON changes them and the signature fails. Compare in **constant time**. And **deduplicate on the event id** with a unique constraint in the same transaction as the side effect, because a legitimate retry arrives with the same id and a fresh signature. Acknowledge with `2xx` as soon as the event is durably queued, then do the work.
+
+## Failure modes
+
+**Duplicate writes on retry.** A timeout, a double tap or a proxy retry creates two orders. Require an idempotency key on every non-idempotent write that has a side effect, and store it in the same transaction.
+
+**Deep-page collapse.** Offset pagination makes exports and crawlers slower with every page, and the database pays for it. Switch public lists to keyset cursors and cap `limit`.
+
+**Accidental breaking change.** A renamed field or a new enum value crashes an old mobile client. Run contract tests against the published schema in CI, treat enums as open, and only remove fields after a measured deprecation.
+
+**Retry storm on 429.** Clients retry immediately and keep the limiter saturated. Send `Retry-After`, and make your own SDKs honour it with jittered backoff.
+
+**Forged or replayed webhooks.** An attacker posts a fake `payment.succeeded`, or replays a captured real one. Verify the signature over the raw body, reject stale timestamps and deduplicate on event id.
+
+**Webhook as the only source of truth.** A receiver that was down for four days has lost events for good. Keep a `GET` for current state and an event list the receiver can catch up from.
+
+## Checklist
+
+- [ ] Each interface has a stated style and the reason, based on who calls it.
+- [ ] No `GET` changes state, and `PUT` and `DELETE` are truly idempotent.
+- [ ] Every error uses one problem-details shape with a stable `type`, and no error returns `200`.
+- [ ] Every public list uses an opaque cursor over a unique sort key, with a maximum `limit`.
+- [ ] Every non-idempotent write with a side effect requires an idempotency key, scoped per caller, with a published retention.
+- [ ] Concurrent updates use `ETag` and `If-Match`, or another version check.
+- [ ] The contract is published as a schema and checked for breaking changes in CI.
+- [ ] Rate-limited and shed responses carry `Retry-After`.
+- [ ] Webhooks are written via an outbox, signed with a timestamp, retried with backoff over days, and deduplicated by id on receipt.
+- [ ] There is a written process for deprecating a version, with per-client usage metrics.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A client sends POST /payments with an idempotency key. The first attempt is still running when a retry with the same key arrives. What should the server do?",
+      options: [
+        "Process the retry as well, since the first may fail",
+        "Return 409 Conflict and let the client retry later",
+        "Return 200 with an empty body",
+        "Block the retry until the first finishes, however long that takes",
+      ],
+      answer: 1,
+      why: "The key is marked in progress, so executing again risks a double payment. A 409 tells the client to come back; once the first attempt finishes, the retry gets the stored response. Blocking indefinitely ties up a connection per retry.",
+    },
+    {
+      q: "An export job pages through 10 million orders with LIMIT 100 OFFSET n. Pages get slower and occasionally contain an order already seen. What is the fix?",
+      options: [
+        "Add an index on created_at",
+        "Increase the page size to 10,000",
+        "Use a cursor over (created_at, id) with an index matching that order",
+        "Run the export on a read replica",
+      ],
+      answer: 2,
+      why: "Offset forces the database to walk and discard every earlier row, and inserts shift rows between pages. A keyset cursor seeks straight to the last seen row and is stable under inserts. A replica moves the cost elsewhere but keeps both problems.",
+    },
+    {
+      q: "You need to add the value 'partially_refunded' to the order status field. Which risk do you plan for?",
+      options: [
+        "None; adding things is always backward compatible",
+        "Old clients with an exhaustive switch on status may crash or mis-handle the order",
+        "Old clients will send the new value and fail validation",
+        "HTTP caches will serve the old enum",
+      ],
+      answer: 1,
+      why: "Adding a response enum value is the classic change that looks additive and is not. Document enums as open from day one, test with an unknown value, and roll out behind a version or flag if old clients cannot cope.",
+    },
+    {
+      q: "Your webhook receiver verifies the HMAC correctly but processes a payment.succeeded event twice. What was missing?",
+      options: [
+        "A longer timestamp tolerance",
+        "Deduplication on the event id, recorded with the side effect",
+        "TLS on the endpoint",
+        "A second signing secret",
+      ],
+      answer: 1,
+      why: "A legitimate retry carries the same event id with a new timestamp and a valid signature, so verification passes both times. Only recording the id under a unique constraint in the same transaction as the side effect makes processing happen once.",
+    },
+    {
+      q: "A mobile client and three partner companies will call your new booking API. A teammate proposes gRPC because it is faster. What do you choose?",
+      options: [
+        "REST with a published schema, and gRPC internally if it helps",
+        "gRPC for everyone, with generated clients sent to partners",
+        "GraphQL, so partners can choose their own fields",
+      ],
+      answer: 0,
+      why: "External callers need something every language, proxy and debugging tool handles, and partners will not adopt your toolchain. gRPC earns its place between your own services; GraphQL adds query-cost risk with no screen-shaped aggregation need here.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110). The definitions of safe and idempotent methods, every status code, conditional requests and `Retry-After`.
+- [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457). The standard error format and how to define your own problem types.
+- [Idempotent requests](https://docs.stripe.com/api/idempotent_requests), Stripe API reference. A production idempotency-key contract, including retention and replay of stored responses.
+- [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/), IETF Internet-Draft. The proposed standard, with status codes for reuse and concurrent retries.
+- [We need tool support for keyset pagination](https://use-the-index-luke.com/no-offset), Markus Winand. Why offset gets slower and drifts, and how the seek method fixes both.
+- [Standard Webhooks specification](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md). Headers, signing, retry schedule and receiver rules for webhooks.

@@ -1,0 +1,231 @@
+export const reviewed = "2026-12";
+
+The orders database, a single Postgres primary, runs at 85% CPU every weekday afternoon, and the order API's p99 climbs from 120 ms to 900 ms with it. In the incident review someone says the word "sharding", and half the room nods. Then someone opens `pg_stat_statements` and finds that three queries account for most of the database's execution time, and one of them scans the whole `orders` table because an index is missing.
+
+Most database scaling problems are solved by steps much cheaper than sharding, and those steps have a natural order: each one is cheaper and less disruptive than the next, and each one has a signal that tells you it is the one you need now. This lesson walks that order for a relational database, Postgres in the examples, with what each step costs you to run.
+
+## The order that works, and the signal for each step
+
+| Step | The signal that you need it | What it costs |
+| --- | --- | --- |
+| 1. Fix queries and indexes | A few statements dominate total execution time; plans show sequential scans or row estimates far off | Engineering time; each index slows writes and takes disk |
+| 2. Pool connections | Connection count near `max_connections`, memory pressure from idle backends, errors on scale-out | A pooler to run; transaction mode breaks session features |
+| 3. Scale vertically | CPU or memory saturated after steps 1 and 2; working set no longer fits in RAM | Price roughly doubles per size step; a resize means a failover or restart |
+| 4. Cache reads | Many identical reads of data that tolerates seconds of staleness | Invalidation bugs, stale reads, a cache the database may not survive losing |
+| 5. Add read replicas | Reads dominate, vary too much to cache, and the primary is busy serving them | Replication lag, so reads can be stale; routing logic in the app |
+| 6. Partition large tables | One table is far larger than memory; vacuum, index builds and retention deletes take hours | Partition key in every unique constraint; queries without it touch every partition |
+| 7. Move workloads off the primary | Reports, search or batch writes compete with user traffic | A queue, a warehouse or a search cluster to run, and pipelines to keep them in sync |
+| 8. Shard, or adopt distributed SQL | Write volume or data size exceeds the largest machine, after everything above | Cross-shard queries and transactions, resharding, a new operational discipline |
+
+The order is not a law. If your workload is 95% identical reads, a cache might come before everything else. But each step down the table removes options and adds machines, so skipping one should be a decision you can explain.
+
+<Callout kind="rule">
+Never scale the database on a hunch. Every step in the table starts from a measurement: the top queries by total time, connection counts, CPU and I/O on the primary, replica lag. If you cannot name the signal, you are not ready to take the step.
+</Callout>
+
+## Fix the queries before anything else
+
+The cheapest capacity you will ever find is the work the database is doing for no reason. `pg_stat_statements` records execution statistics for every normalised statement. It must be added to `shared_preload_libraries` (which needs a restart) and created with `CREATE EXTENSION pg_stat_statements` in the database you query. Then rank statements by total time, not mean time, because a 2 ms query run 50 million times a day matters more than a 4-second report run twice:
+
+```sql
+SELECT left(query, 80)                         AS query,
+       calls,
+       round(total_exec_time)                  AS total_ms,
+       round(mean_exec_time::numeric, 2)       AS mean_ms,
+       round((100 * total_exec_time
+              / sum(total_exec_time) OVER ())::numeric, 1) AS pct_of_total
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+```
+
+For each statement near the top, run `EXPLAIN (ANALYZE, BUFFERS)` and look for a sequential scan on a large table, a sort spilling to disk, or estimated rows that differ from actual rows by orders of magnitude. The usual fixes are an index that matches the filter and sort, a rewrite that stops an N+1 loop issuing hundreds of queries per request, and keyset pagination instead of large offsets. The [schema and indexes lesson](/learn/data/schema-and-indexes) covers reading plans and choosing indexes.
+
+Two costs to keep in mind. Every index is written on every insert and on updates to its columns, so remove indexes nobody uses. And `CREATE INDEX` without `CONCURRENTLY` blocks writes to the table while it builds; on a live table, use the concurrent form, as described in [zero-downtime migrations](/learn/reliability/zero-downtime-migrations).
+
+## Connection pooling, and what transaction mode breaks
+
+Postgres uses a process per connection. The documentation describes it as a "process per user" model: the postmaster starts a new backend process for every client that connects, and each backend holds its own memory. The default `max_connections` is 100. Thousands of mostly idle connections cost memory and scheduling work even when they run nothing.
+
+Application pools multiply quickly:
+
+```text
+30 API pods x 20 connections per pool        = 600
++ 8 worker pods x 10 connections per pool    =  80
+total                                         = 680 connections
+default max_connections                       = 100
+```
+
+Raising `max_connections` to 700 lets them connect but does not let the server run 700 queries at once; it only moves the queue inside the database. A pooler such as PgBouncer sits between the application and Postgres and multiplexes many client connections onto a few server connections.
+
+PgBouncer has three modes. In **session** mode a client keeps its server connection until it disconnects, which saves only connection setup. In **transaction** mode a client holds a server connection only for the length of a transaction, so 680 clients that are mostly idle can share, say, 40 server connections. That is the mode that solves the problem, and it changes what a session means. According to the PgBouncer documentation, these do not work in transaction mode:
+
+- `SET` and `RESET` of session settings (use `SET LOCAL` inside the transaction instead);
+- `LISTEN` for notifications;
+- `WITH HOLD` cursors;
+- SQL-level `PREPARE` and `DEALLOCATE`;
+- temporary tables that outlive a transaction;
+- session-level advisory locks (use transaction-level `pg_advisory_xact_lock`).
+
+Protocol-level prepared statements, which most drivers use, are supported when `max_prepared_statements` is set to a non-zero value. The worst failures are silent: a `SET search_path` on one client's transaction can remain on the server connection and apply to the next client that borrows it. Keep a direct, unpooled connection for migrations, `LISTEN` consumers and anything that needs a real session. The Spring track covers sizing the application pool itself in [connection pools and database performance](/learn/spring-data/connection-pools-and-performance).
+
+## A bigger machine, then a cache
+
+**Vertical scaling** is the most underrated step. If queries are sound and connections pooled, and CPU is still saturated or the working set has outgrown memory (rising disk reads, falling buffer cache hits), a larger instance fixes it with no code change. On managed databases a resize usually means a failover to a resized standby, so expect a short interruption and test that your application reconnects. The ceiling is the largest instance you can buy, and on most clouds the price roughly doubles with each size step.
+
+**Caching** comes next for read-heavy, repetitive traffic: the product page, the user's plan, the feature flags. It is the step most likely to make the database dependent on something else, because a database sized for a 90% hit ratio receives ten times its normal reads when the cache empties. The [caching strategies lesson](/learn/scaling/caching-strategies) covers that trade in full.
+
+## Read replicas and their lag
+
+A replica receives the primary's write-ahead log and replays it, so it can serve reads. Add replicas when reads dominate and are too varied to cache: search filters, dashboards, list endpoints with many parameters. Replicas do nothing for write load, since every replica replays every write.
+
+The cost is lag. Replication is usually asynchronous, so a replica is some milliseconds to seconds behind, and more under heavy write load or when a long query on the replica holds replay back. The bug it causes is always the same: a user saves something, the next page reads from a replica, and their change is not there.
+
+<ArchDiagram
+  title="Taking load off a Postgres primary"
+  nodes={[
+    { id: "app", label: "Order API", kind: "service", col: 1, row: 2 },
+    { id: "queue", label: "Job queue", kind: "queue", col: 2, row: 1 },
+    { id: "worker", label: "Batch worker", kind: "worker", col: 3, row: 1 },
+    { id: "pooler", label: "PgBouncer", kind: "gateway", col: 2, row: 2, note: "transaction mode" },
+    { id: "primary", label: "Primary", kind: "database", col: 3, row: 2 },
+    { id: "replica", label: "Read replica", kind: "database", col: 3, row: 3, note: "async, can lag" },
+    { id: "olap", label: "Analytics store", kind: "database", col: 5, row: 2 },
+  ]}
+  edges={[
+    { from: "app", to: "pooler", both: true },
+    { from: "pooler", to: "primary", label: "writes", both: true },
+    { from: "pooler", to: "replica", label: "reads", via: "v", both: true },
+    { from: "primary", to: "replica", label: "WAL", style: "async" },
+    { from: "app", to: "queue", label: "enqueue", via: "v", style: "async" },
+    { from: "queue", to: "worker", label: "jobs" },
+    { from: "worker", to: "primary", label: "batched" },
+    { from: "primary", to: "olap", label: "CDC", style: "async" },
+  ]}
+  steps={[
+    { title: "Write", text: "Writes go through the pooler to the primary, which is the only node that accepts them.", path: ["app", "pooler", "primary"] },
+    { title: "Read from a replica", text: "Reads that tolerate a little staleness go to a replica, freeing primary CPU for writes.", path: ["app", "pooler", "replica"] },
+    { title: "Stale read after a write", text: "A user saves an order and the next read lands on a replica that has not replayed it yet. Route that user's reads to the primary for a few seconds after they write, or read at a known log position.", path: ["app", "pooler", "primary", "replica", "pooler", "app"] },
+    { title: "Work off the primary", text: "Bulk imports go through a queue and land in batches the primary can absorb. Reports run on an analytics store fed by change data capture, not on the primary.", path: ["app", "queue", "worker", "primary", "olap"] },
+  ]}
+  caption="Every arrow away from the primary is load it no longer carries, and each one adds a copy that can be behind."
+/>
+
+The standard fixes for stale reads are to send a user's reads to the primary for a short window after they write, to read from a replica only once it has replayed past the write's log position, or to keep reads that must be current on the primary. The [replication lesson](/learn/data/replication) covers these, and failover, in depth.
+
+## Partitioning, moving work out, and only then sharding
+
+**Partition large tables.** Declarative partitioning splits one logical table into child tables by a key, most often time. The Postgres documentation gives a rule of thumb: partitioning is worth it when the table would otherwise exceed the server's physical memory. The wins are concrete. Queries that filter on the key skip irrelevant partitions, vacuum and index builds work on one partition at a time, and retention becomes `DROP TABLE` or `DETACH PARTITION` on an old partition instead of a multi-hour `DELETE` that bloats the table. The cost is that every primary key and unique constraint must include the partition key, and any query that does not filter on it touches every partition.
+
+**Move workloads off the primary.** Some load is not user traffic at all. Monthly reports that scan a year of orders belong in an analytics store fed by change data capture. Full-text and faceted search belong in a search engine. A bulk import of two million rows belongs on a queue, written in batches at a rate the primary can absorb. The [search, analytics and change data capture lesson](/learn/data/search-analytics-cdc) shows how to feed those systems without dual writes.
+
+**Then shard, or adopt distributed SQL.** Sharding splits data across independent primaries by a key, so each holds a fraction of the writes. It is the only step in the table that raises the write ceiling beyond one machine, and the most expensive. Queries and transactions that span shards become application problems, a hot key can saturate one shard, and moving data between shards is a project of its own. Distributed SQL databases such as CockroachDB, YugabyteDB and Spanner shard and rebalance for you behind a SQL interface, replicating each range with consensus. You trade application complexity for higher write latency on each commit, behaviour that differs from single-node Postgres in places, and a migration. The [partitioning and sharding lesson](/learn/data/partitioning-and-sharding) covers choosing a shard key and resharding.
+
+<Callout kind="decision">
+Shard when the write rate or data size you will reach within your planning horizon exceeds the largest machine you can run, with every cheaper step already taken. If your problem is reads, connections or one slow query, sharding multiplies it by the number of shards.
+</Callout>
+
+## Serverless Postgres: what scale to zero means
+
+Serverless Postgres services separate compute from storage and stop the compute when idle. Two examples, as stated in their own documentation in late 2026:
+
+- **Neon** suspends compute after 5 minutes of inactivity by default (fixed on the free plan; paid plans can disable it) and says it reactivates "within a few hundred milliseconds" on the next query. Its pooled endpoint runs PgBouncer in transaction mode and accepts up to 10,000 client connections, with the transaction-mode restrictions listed above.
+- **Aurora Serverless v2** can scale to 0 capacity units and pause after an idle period of 300 seconds to one day. AWS gives a typical resume time of about 15 seconds, 30 seconds or more after a pause longer than 24 hours, and recommends client connection timeouts above those figures. Any open connection, including one held by RDS Proxy, keeps the instance from pausing.
+
+What this means for design: the first request after idle pays the resume time, so either set connection timeouts and retries to cover it or keep the database awake for anything users wait on. A resumed instance may start at lower capacity and scale up. And because serverless functions open many short-lived connections, always connect them through the pooled endpoint. Scale to zero is excellent for development, preview environments and internal tools, and a poor fit for a latency target on traffic that comes and goes. The [autoscaling and serverless lesson](/learn/scaling/autoscaling-and-serverless) covers cold starts on the compute side.
+
+## Failure modes
+
+**Sharding the wrong problem.** A team shards because of CPU caused by a missing index, and now has eight databases with the same missing index. Run `pg_stat_statements` before any architectural change.
+
+**Connection storm.** An autoscaler adds 20 pods during a spike, each opens its pool, and the database hits `max_connections` exactly when it is busiest. Pool through PgBouncer and cap pods times pool size below the server limit.
+
+**Leaked session state.** Under transaction pooling, a `SET` or a session advisory lock from one request affects another. Use `SET LOCAL` and transaction-level locks, and keep session-dependent work on a direct connection.
+
+**Stale reads.** Users do not see their own changes because reads go to a lagging replica. Route reads after a write to the primary, and alert on replica lag.
+
+**Replica held back by reporting.** A long analytical query on a replica conflicts with replay, so either the query is cancelled or replication falls behind. Run reports on a dedicated replica or an analytics store.
+
+**Migration that blocks writes.** An index build without `CONCURRENTLY` locks the busiest table at peak. Build indexes concurrently and schedule large changes.
+
+## Checklist
+
+- [ ] `pg_stat_statements` is enabled, and the top statements by total time are reviewed regularly.
+- [ ] Every scaling change names the signal that justified it.
+- [ ] Application instances × pool size stays below `max_connections` at maximum scale, or a pooler sits in between.
+- [ ] Code that runs through a transaction-mode pooler uses no session state.
+- [ ] Reads that must reflect a user's own writes go to the primary or wait for the replica to catch up.
+- [ ] Replica lag is graphed and alerted on.
+- [ ] Tables larger than memory are partitioned by the key that queries and retention use.
+- [ ] Reports, search and bulk imports do not run against the primary.
+- [ ] Serverless databases have connection timeouts longer than their documented resume time.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Primary CPU is at 85% at peak. pg_stat_statements shows one query is 60% of total execution time and its plan has a sequential scan on a 200 GB table. What is the first step?",
+      options: [
+        "Add two read replicas",
+        "Add an index that matches the query's filter, built concurrently",
+        "Move to the next instance size",
+        "Start planning a sharding migration",
+      ],
+      answer: 1,
+      why: "One statement is most of the load, and its plan shows why. Fixing it can remove most of the CPU use for the price of one index. Replicas or a bigger machine would pay for the same wasted scan at greater cost.",
+    },
+    {
+      q: "After putting PgBouncer in transaction mode in front of a multi-tenant app, some requests read another tenant's schema. The app runs SET search_path at the start of each request. What is happening?",
+      options: [
+        "PgBouncer is routing queries to the wrong database",
+        "The SET persists on the server connection, which is lent to other clients between transactions",
+        "Prepared statements are cached across tenants",
+        "Replication lag is serving old schema data",
+      ],
+      answer: 1,
+      why: "In transaction mode a server connection serves different clients between transactions, so session-level SET leaks. Use SET LOCAL inside each transaction or schema-qualified names. Prepared statements are a separate issue and would fail, not cross tenants.",
+    },
+    {
+      q: "Users report that after editing their profile, the page sometimes shows the old values for a second or two. Reads go to replicas. Which fix addresses this without giving up replicas?",
+      options: [
+        "Increase the replica instance size",
+        "Route a user's reads to the primary for a few seconds after that user writes",
+        "Lower the cache TTL on profiles",
+        "Switch PgBouncer to session mode",
+      ],
+      answer: 1,
+      why: "This is a read-your-writes failure caused by replica lag. Sending that user's reads to the primary briefly removes it while other reads stay on replicas. A bigger replica may lag less but does not guarantee it.",
+    },
+    {
+      q: "An events table grows by 50 GB a month and keeps 13 months. The nightly DELETE of expired rows runs for hours and causes bloat. What is the best change?",
+      options: [
+        "Shard the events table across four databases",
+        "Partition by month and drop the oldest partition each month",
+        "Add an index on the created_at column",
+        "Move the table to a read replica",
+      ],
+      answer: 1,
+      why: "Dropping a partition removes a month of data almost instantly, with no vacuum overhead. An index speeds finding the rows but still deletes them one by one, and sharding spreads the same slow delete across four databases.",
+    },
+    {
+      q: "An internal tool uses Aurora Serverless v2 with minimum capacity 0. The first request each morning fails with a connection timeout set to 5 seconds. What should you change?",
+      options: [
+        "Raise the client connection timeout above the documented resume time, about 15 seconds, and retry",
+        "Add RDS Proxy so connections are pooled",
+        "Increase maximum capacity",
+        "Disable the pooled endpoint",
+      ],
+      answer: 0,
+      why: "AWS documents a typical resume of about 15 seconds, longer after a day paused, so a 5-second timeout fails. RDS Proxy holds connections open, which stops the instance pausing at all, removing the savings rather than fixing the timeout.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html), PostgreSQL documentation. Setup and every column of the view you will use to find expensive statements.
+- [PgBouncer features](https://www.pgbouncer.org/features.html). The pooling modes and the exact list of SQL features each mode supports.
+- [Table partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html), PostgreSQL documentation. Declarative partitioning, partition pruning, the constraint rules and the size rule of thumb.
+- [Scale to zero](https://neon.com/docs/introduction/scale-to-zero), Neon documentation. When Neon suspends compute and how quickly it reactivates.
+- [Scaling to zero ACUs with automatic pause and resume](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2-auto-pause.html), AWS documentation. Pause intervals, resume times and what keeps an Aurora Serverless v2 instance awake.

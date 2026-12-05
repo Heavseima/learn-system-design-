@@ -1,0 +1,166 @@
+## The brief
+
+You work on an invoicing platform. Customers subscribe HTTPS endpoints to events such as `invoice.paid` and `invoice.overdue`, and today the API process posts each event inline, once, with a 30 s timeout. When a customer's endpoint is down the event is lost; when it is slow, API requests queue behind it. The product manager writes:
+
+> **Webhooks customers can rely on.**
+>
+> - 50 million events a day today, with the daily peak hour at three times the average rate. An event goes to 1.2 subscribed endpoints on average.
+> - About 30,000 customer endpoints. Payloads average 2 KB and never exceed 64 KB.
+> - We do not control the endpoints. Some are down for a day, some take 20 s to answer, some return 200 to everything.
+> - Keep retrying a failed delivery for up to three days. After that, mark it failed and tell the customer.
+> - Customers must be able to verify that a request came from us and was not replayed.
+> - Customers can see every attempt (status code, latency) for 30 days and replay one event or a time range from the dashboard.
+> - One customer's broken endpoint must not delay anyone else's events.
+> - A webhook URL is typed in by the customer.
+
+A finished answer contains: the delivery volume and the concurrency it needs, with arithmetic; how an event gets from the product database to a durable delivery record; the retry policy; signing; how slow endpoints are isolated; the delivery guarantee receivers can rely on; and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "volume", text: "Converts 50 million events a day into peak deliveries per second, including the peak factor and the fan-out to 1.2 endpoints" },
+    { id: "concurrency", text: "Sizes in-flight HTTP requests as rate times latency, and accounts for endpoints that hold a connection until the timeout" },
+    { id: "no-lost-events", text: "Gets the event from the product transaction to a durable delivery record without a gap where it can be lost (an outbox, or change data capture)" },
+    { id: "retry-schedule", text: "Gives a concrete retry schedule with exponential backoff and jitter that spans the three days, and a final failed state that notifies the customer" },
+    { id: "isolation", text: "Stops one slow or failing endpoint from delaying others, with a specific mechanism (per-endpoint concurrency caps, per-endpoint scheduling, a breaker)" },
+    { id: "signing", text: "Signs each request with an HMAC over the message id, a timestamp and the body, and says how receivers reject old timestamps and how secrets rotate" },
+    { id: "guarantee", text: "States the guarantee as at least once, gives receivers a stable event id to deduplicate on, and says ordering is not guaranteed" },
+    { id: "ssrf", text: "Blocks deliveries to private, loopback and metadata addresses, checked after DNS resolution, not only on the URL text" },
+    { id: "attempt-log", text: "Stores each attempt with status code and latency for 30 days, sized in gigabytes, and replays from stored payloads" },
+    { id: "measure", text: "Names what to measure: delivery lag from event to first attempt, success rate per endpoint, retry queue depth and dead deliveries" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+```text
+events per second, average  = 50,000,000 / 86,400  = 579
+events per second, peak     = 579 * 3              = 1,737
+deliveries per second, peak = 1,737 * 1.2          = about 2,100
+```
+
+The guarantee is at least once, with retries for 72 hours. Isolation between customers matters more than raw throughput: 2,100 a second is modest, but one endpoint that holds every connection for 20 s can starve the rest.
+
+### Concurrency: the estimate that drives the design
+
+By Little's law, requests in flight equal arrival rate times time in the system. Assume (illustrative, not measured) that 95% of endpoints answer in 300 ms and 5% hang until a 10 s timeout:
+
+```text
+fast:  2,100 * 0.95 * 0.3 s = 599 in flight
+slow:  2,100 * 0.05 * 10 s  = 1,050 in flight
+total                       = about 1,650 concurrent requests
+```
+
+The 5% of slow endpoints hold almost two thirds of the connections. That is why the timeout is 10 s, not the 30 s the API uses today (it would triple the slow share), and why isolation is a sizing problem, not only a fairness one. With an asynchronous HTTP client, 20 workers holding up to 100 requests each covers this with headroom.
+
+### Storage
+
+```text
+payloads:  50,000,000 * 2 KB             = 100 GB a day; 30 days = 3 TB
+attempts:  assume 70 million a day * 300 B = 21 GB a day; 30 days = 630 GB
+```
+
+Payloads go to object storage keyed by event id, partitioned by day so 30-day expiry is a lifecycle rule. Attempts live in a Postgres table partitioned by day; dropping a partition is cheap, deleting 70 million rows is not.
+
+### Interface
+
+Customers manage endpoints with `POST /webhook-endpoints` (URL, event types; the response returns the signing secret once) and replay with `POST /webhook-endpoints/{id}/replay` taking an event id or a time range. Every delivery is a `POST` with JSON and three headers, following the [Standard Webhooks](https://www.standardwebhooks.com/) specification: `webhook-id` (the event id, stable across retries), `webhook-timestamp` (seconds since the epoch) and `webhook-signature` (`v1,` then the base64 HMAC-SHA256 of `id.timestamp.body` under the endpoint's secret).
+
+### Data model
+
+```sql
+CREATE TABLE deliveries (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_id        uuid        NOT NULL,
+  endpoint_id     bigint      NOT NULL,
+  state           text        NOT NULL,  -- pending, succeeded, failed
+  attempts        int         NOT NULL DEFAULT 0,
+  next_attempt_at timestamptz NOT NULL,
+  UNIQUE (event_id, endpoint_id)
+);
+CREATE INDEX deliveries_due ON deliveries (next_attempt_at) WHERE state = 'pending';
+```
+
+The unique constraint makes fan-out idempotent: if the fan-out worker crashes and reprocesses an event, the insert is a no-op. The partial index keeps the "what is due" query small, because finished deliveries leave it.
+
+### Architecture
+
+<ArchDiagram
+  title="From a committed event to a customer endpoint"
+  nodes={[
+    { id: "app", label: "Invoicing API", kind: "service", col: 1, row: 1, note: "writes outbox row" },
+    { id: "stream", label: "Event stream", kind: "queue", col: 2, row: 1 },
+    { id: "fanout", label: "Fan-out worker", kind: "worker", col: 3, row: 1 },
+    { id: "db", label: "Deliveries DB", kind: "database", col: 3, row: 2, note: "next_attempt_at" },
+    { id: "dash", label: "Dashboard", kind: "client", col: 2, row: 2 },
+    { id: "workers", label: "Delivery workers", kind: "worker", col: 3, row: 3, note: "10 s timeout" },
+    { id: "proxy", label: "Egress proxy", kind: "gateway", col: 4, row: 3, note: "blocks private IPs" },
+    { id: "endpoint", label: "Customer endpoint", kind: "external", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "app", to: "stream", label: "publish", style: "async" },
+    { from: "stream", to: "fanout", label: "consume", style: "async" },
+    { from: "fanout", to: "db", label: "row per endpoint" },
+    { from: "dash", to: "db", label: "replay" },
+    { from: "db", to: "workers", label: "claim, record", both: true },
+    { from: "workers", to: "proxy", label: "POST", both: true },
+    { from: "proxy", to: "endpoint", label: "HTTPS", both: true },
+  ]}
+  steps={[
+    { title: "First delivery", text: "The event row commits with the invoice. A relay publishes it, fan-out inserts one delivery per subscribed endpoint, and a worker claims the due row and posts it through the egress proxy.", path: ["app", "stream", "fanout", "db", "workers", "proxy", "endpoint"] },
+    { title: "Failure and retry", text: "The endpoint times out. The worker records the attempt and sets next_attempt_at from the schedule; the row returns to the due index and nothing else waits on it.", path: ["workers", "proxy", "endpoint", "proxy", "workers", "db"] },
+    { title: "Replay", text: "The customer replays an event. A new delivery row with a fresh schedule is inserted, and the payload is read back from object storage by event id.", path: ["dash", "db", "workers", "proxy", "endpoint"] },
+  ]}
+  caption="Every hop before the network call is durable, so a crash anywhere leads to a retry, never a lost event."
+/>
+
+The API writes the event into an outbox table in the same transaction as the invoice change, and a relay publishes outbox rows to the stream. Without the outbox there is a window where the invoice commits and the publish fails, and the event never exists anywhere. See [the outbox pattern](/learn/distributed/outbox-and-sagas).
+
+Delivery workers claim due rows with `SELECT ... WHERE state = 'pending' AND next_attempt_at <= now() ORDER BY next_attempt_at LIMIT 100 FOR UPDATE SKIP LOCKED`, so many workers share the table without taking the same row.
+
+### Retries
+
+Exponential backoff, capped at 10 hours between attempts. Each delay below gets up to 20% random jitter so endpoints that failed together do not retry together:
+
+```text
+attempt   1    2    3     4      5     6     7 to 12
+delay     0    1m   5m    30m    2h    5h    10h each
+elapsed   0    1m   6m    36m    2h36  7h36  67h36 at attempt 12
+```
+
+Twelve attempts span about 2.8 days, inside the three-day window. If the twelfth fails, the delivery ends as `failed` and the account owner gets an email. Only a 2xx response counts as success. A 410 Gone disables the endpoint at once.
+
+### Isolating bad endpoints
+
+Each endpoint may have at most 10 requests in flight; workers skip a due row whose endpoint is at its cap and leave it for the next pass. An endpoint that has failed every attempt for an hour is marked unhealthy: its new deliveries are scheduled straight onto the backoff curve instead of trying immediately. After five days of nothing but failures the endpoint is disabled and the customer is told. The 1,050 slow connections from the estimate are now spread over many endpoints, each capped, instead of being concentrated by whichever endpoint is worst.
+
+### Security
+
+Customer URLs are an SSRF risk: a URL pointing at `169.254.169.254` or an internal hostname turns the delivery fleet into a proxy into your network. All deliveries leave through an egress proxy that resolves DNS itself and refuses private, loopback, link-local and metadata ranges after resolution, so a hostname that resolves differently on the second lookup does not slip through.
+
+Receivers verify the HMAC with a constant-time comparison and reject timestamps more than five minutes old, which stops a captured request being replayed later. Secrets rotate with an overlap: for 24 hours both the old and new secret sign each request, as two space-separated signatures, so customers can deploy the new secret without dropping events.
+
+### Guarantees for receivers
+
+At least once, unordered. A delivery that succeeded but whose 200 was lost to a timeout will be sent again with the same `webhook-id`, so receivers deduplicate on it. Ordering cannot survive retries, so payloads carry the resource's `updated_at` and receivers that care fetch the current state from the API. See [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+### What to measure
+
+Lag from event commit to first attempt (the SLO: p99 under 30 s), success rate per endpoint, due rows older than five minutes (the backlog), deliveries entering `failed`, and egress proxy refusals.
+
+### Where reasonable engineers differ
+
+A queue per endpoint (or per customer) in a broker gives isolation for free but makes 30,000 queues an operational object. A managed webhook service removes the whole system in exchange for a per-message cost and a vendor on your delivery path. Some teams deliver in order per endpoint, which is simpler for receivers and means one stuck event blocks that customer's stream until it succeeds or fails.
+
+</ModelAnswer>

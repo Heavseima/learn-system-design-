@@ -1,0 +1,273 @@
+export const reviewed = "2026-12";
+
+Marketing wants single-use discount codes for a three-day winter campaign. The brief is one line: "It has to be fast and reliable, and nobody can use a code twice." The campaign email goes to 5 million customers on Monday, and checkout traffic is expected to jump tenfold for the first hour.
+
+Two engineers can read that line and build very different systems. One adds a column to the orders table and ships on Friday. The other builds a sharded counter service with a cache in front. Either might be right. The difference is whether anyone wrote down what "fast", "reliable" and "nobody" mean in numbers before drawing a box.
+
+This lesson gives you the loop that turns an ask like this into a design you can defend: separate what the system does from how well it must do it, convert adjectives into targets, cut scope on purpose, find the one constraint that dominates, then draw a first cut and attack its bottleneck. The discount codes run through every step.
+
+## Functional needs and quality attributes
+
+Start by splitting the ask into two lists. **Functional needs** are what the system does: verbs a user or another service performs. **Quality attributes** are how well it does them: latency, availability, durability, consistency, cost and security. Teams usually write the first list and leave the second implicit, and the second list is where the architecture comes from.
+
+For the discount codes, the functional list is short:
+
+1. Marketing generates a batch of codes with a discount, an expiry and a usage limit.
+2. A customer enters a code in the cart and sees whether it applies.
+3. Checkout redeems the code as part of placing an order.
+4. If payment fails, the code becomes usable again.
+5. Finance gets a daily report of redemptions.
+
+Item 4 did not appear in the brief. You find needs like it by walking the user's path and asking what happens at each failure. A code that is burned by a declined card becomes a support ticket.
+
+The quality list needs numbers, and you will not get them by asking "how fast should it be". Ask questions whose answers are numbers: how many checkouts a second at peak, what the checkout page's latency target already is, what a double redemption costs, how long the campaign runs.
+
+## Turning fast and reliable into targets
+
+Every adjective in the brief becomes a target with a number, a percentile or a window, and a reason. The reason matters because it tells you what to give up when two targets collide.
+
+| Attribute | Target for discount codes | Where the number comes from |
+| --- | --- | --- |
+| Latency | Validate and redeem under 50 ms at p99 | Checkout already has an 800 ms p99 budget; this is its share |
+| Availability | 99.95% of redeem calls succeed during the campaign | Checkout's own target; a promo outage blocks orders |
+| Durability | A redemption acknowledged to checkout is never lost | Losing it means a code can be used twice |
+| Consistency | A single-use code is redeemed at most once, ever | Each double use costs the full discount |
+| Cost | No new always-on cluster for a three-day campaign | Campaign budget |
+| Security | Codes cannot be guessed; attempts are rate limited | Codes are worth money, so they will be attacked |
+
+The figures in the middle column are assumptions agreed with the product owner for this example, not industry constants. What matters is that each is checkable.
+
+Some targets turn into time once you do the arithmetic. 99.95% availability allows 0.05% failure. Over the 72-hour campaign that is:
+
+```text
+72 h * 60 min = 4,320 min
+4,320 min * 0.0005 = about 2.2 minutes of failed redemptions
+```
+
+Two minutes is less than one deploy that goes wrong and gets rolled back by hand. That single line of arithmetic tells you to freeze deploys to this path during the campaign, or to make rollback automatic. The [availability lesson](/learn/foundations/availability-math) covers how a chain of dependencies eats into a number like this, and [SLOs and error budgets](/learn/reliability/slos-and-error-budgets) covers how to run against one.
+
+<Callout kind="rule">
+State latency targets as a percentile at a load: "p99 under 50 ms at 2,000 redemptions a second". A target without the load is untestable, and one stated as an average hides the slow requests users actually complain about. The Dynamo paper states its requirements in exactly this form, a response within 300 ms for 99.9% of requests at a peak of 500 requests a second.
+</Callout>
+
+Consistency is the attribute engineers most often leave vague. Be specific about which operation needs which guarantee. Here, **redeem** needs at-most-once across every concurrent checkout. **Validate** in the cart does not: if the cart says a code is valid and it was used a second ago, the redeem step rejects it and the customer sees an error at checkout. That is annoying, not costly. Splitting the guarantee this way lets validation be served from a replica or a cache while only redemption touches the primary.
+
+Security needs a number too. Assume 10-character codes from a 32-character alphabet:
+
+```text
+32^10 = 2^50 = about 1.1 * 10^15 possible codes
+5 * 10^6 valid codes / 1.1 * 10^15 = about 4.5 * 10^-9 chance per random guess
+```
+
+Guessing is hopeless one try at a time, so the real risk is a script trying millions. A per-account and per-IP limit on failed validations closes it.
+
+## Scoping and explicit non-goals
+
+A design without non-goals grows until it misses the date. Write down what you will not build, and get the product owner to agree in writing, because each one is a decision someone will otherwise reopen during review.
+
+For the codes:
+
+- **No stacking.** One code per order. Stacking rules are a pricing engine, not a campaign.
+- **No real-time dashboard.** Finance gets the daily report; marketing can wait an hour for numbers.
+- **No personalised code generation.** Codes are random and pre-generated in a batch.
+- **No multi-region writes.** Redemption runs in the primary region. If that region is down, checkout is down anyway.
+
+The last one is the most valuable. Multi-region at-most-once redemption is a consensus problem. Saying no to it removes the hardest part of the design, and the reason ("checkout is already single-region") makes the no easy to defend.
+
+## Finding the dominant constraint
+
+Most systems are shaped by one constraint, and naming it early stops you optimising the wrong thing. The usual four:
+
+| Dominant constraint | How you recognise it | What you reach for first |
+| --- | --- | --- |
+| Read-heavy | Reads outnumber writes 10 to 1 or more; data changes slowly | Caches, replicas, CDN |
+| Write-heavy | Sustained writes near what one primary can absorb | Batching, append-only logs, partitioning |
+| Latency-bound | A tight p99 on a path with several hops | Fewer hops, precomputation, co-location |
+| Consistency-bound | An invariant that concurrent requests can break | One authority per key, conditional writes, transactions |
+
+Put numbers on the discount codes. Assume peak checkout of 2,000 orders a second (ten times a normal 200) and five cart views per order:
+
+```text
+validations: 2,000 * 5 = 10,000 per second, mostly cacheable
+redemptions: up to 2,000 per second, spread over 5 million distinct rows
+```
+
+Ten thousand cacheable reads a second is ordinary work for a cache, and 2,000 writes a second spread across millions of rows means no single row is hot. Neither volume shapes the design. The constraint is the invariant: a code is redeemed at most once while two browsers, a retry and a payment failure race each other. This is a **consistency-bound** system, so the design question is where the single authority for each code lives and how a write checks it. The [capacity estimation lesson](/learn/foundations/capacity-estimation) covers how to get numbers like these quickly.
+
+The race you must design against looks like this.
+
+<SequenceDiagram
+  title="Check then write redeems one code twice"
+  actors={["Checkout A", "Checkout B", "Promo DB"]}
+  messages={[
+    { from: "Checkout A", to: "Promo DB", label: "select status of WINTER-7Q2" },
+    { from: "Promo DB", to: "Checkout A", label: "available", kind: "reply" },
+    { from: "Checkout B", to: "Promo DB", label: "select status of WINTER-7Q2" },
+    { from: "Promo DB", to: "Checkout B", label: "available", kind: "reply" },
+    { from: "Checkout A", to: "Promo DB", label: "set status = redeemed" },
+    { from: "Checkout B", to: "Promo DB", label: "set status = redeemed" },
+    { note: "Both orders get the discount. Each read was correct when it ran." },
+  ]}
+  caption="Reading the state and then writing it is two operations; another writer fits between them."
+/>
+
+The fix is to make the check and the write one statement. In Postgres, a conditional update does this: under the default read committed isolation, a second concurrent update waits for the first to commit and then re-evaluates its `WHERE` clause against the new row, as the Postgres documentation on transaction isolation describes. The loser updates zero rows.
+
+```sql
+-- Reserve: succeeds for exactly one caller.
+UPDATE promo_codes
+SET    state = 'reserved', order_id = $2, reserved_until = now() + interval '15 minutes'
+WHERE  code = $1
+  AND  (state = 'available'
+        OR (state = 'reserved' AND reserved_until < now()))
+RETURNING discount_cents;
+
+-- Confirm after payment succeeds.
+UPDATE promo_codes SET state = 'redeemed'
+WHERE  code = $1 AND order_id = $2 AND state = 'reserved';
+```
+
+The reservation with an expiry covers functional need 4: a failed payment releases the code explicitly, and a crashed checkout releases it when `reserved_until` passes. Keying the confirm on `order_id` makes a retried confirm harmless, the pattern covered in [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+## A first cut, then the bottleneck
+
+The first architecture should be the simplest thing that meets every target, drawn so a reviewer can attack it.
+
+<ArchDiagram
+  title="Discount codes, first cut"
+  nodes={[
+    { id: "client", label: "Browser", kind: "client", col: 1, row: 2 },
+    { id: "checkout", label: "Checkout service", kind: "service", col: 2, row: 2 },
+    { id: "promo", label: "Promo service", kind: "service", col: 3, row: 2, note: "p99 target 50 ms" },
+    { id: "db", label: "Postgres primary", kind: "database", col: 4, row: 2, note: "one row per code" },
+    { id: "replica", label: "Read replica", kind: "database", col: 4, row: 4 },
+    { id: "payments", label: "Payment provider", kind: "external", col: 2, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "checkout", label: "HTTPS", both: true },
+    { from: "checkout", to: "promo", label: "reserve", both: true },
+    { from: "promo", to: "db", label: "UPDATE", both: true },
+    { from: "promo", to: "replica", label: "validate", via: "v", both: true },
+    { from: "checkout", to: "payments", label: "charge", both: true },
+  ]}
+  steps={[
+    { title: "Validate in cart", text: "The cart asks whether a code applies. The promo service reads a replica, because a stale answer here is caught at redemption.", path: ["client", "checkout", "promo", "replica"] },
+    { title: "Redeem at checkout", text: "Checkout reserves the code with one conditional update on the primary, then charges the card. Only one concurrent reserve can match the row.", path: ["client", "checkout", "promo", "db", "promo", "checkout", "payments"] },
+    { title: "Payment declined", text: "The charge fails, so checkout asks the promo service to release the reservation. If checkout crashes instead, the reservation expires after 15 minutes.", path: ["checkout", "payments", "checkout", "promo", "db"] },
+  ]}
+  caption="Reads that may be stale go to the replica; the one write that guards the invariant goes to the primary."
+/>
+
+Then you look for the bottleneck, and the requirements change under you, which is normal. Two days before launch, marketing adds a public code, WINTER25, that anyone can use, capped at 20,000 redemptions. That is one row with a counter, and every checkout using it updates the same row.
+
+Each update holds the row lock until its transaction commits. Assume a commit, including the write-ahead log flush, takes 2 ms on this database (measure yours):
+
+```text
+one row, one lock at a time: 1,000 ms / 2 ms = at most 500 updates per second
+public code share of peak: assume half of 2,000 = 1,000 per second
+1,000 arriving / 500 served: the queue on that row grows without bound
+```
+
+The constraint just changed from consistency to contention on one key. The standard fix is to split the counter. Store WINTER25 as 16 rows of 1,250 uses each. A redeem picks a bucket at random and decrements it with the same conditional update (`WHERE remaining > 0`); if that bucket is empty, it tries another. Sixteen rows give sixteen independent locks, about 8,000 updates a second by the same arithmetic.
+
+You pay for it: the remaining count is now a sum across rows, and near the end a redeem may try several empty buckets before finding the last few uses. Both costs are acceptable for a campaign, and both go in the design doc as known behaviour.
+
+<Callout kind="decision">
+Iterate on the bottleneck the numbers point at, one at a time. Here it was never request volume; it was one hot row. Adding a cache or more promo service instances would have changed nothing, because every redemption still waits for the same lock.
+</Callout>
+
+The loop ends when every target in the table has a mechanism next to it and a reviewer cannot find a request pattern that breaks the invariant. Write it up using [design docs and defending trade-offs](/learn/foundations/design-docs); the [flash sale exercise](/practice/flash-sale) is the same problem at a larger scale.
+
+## Failure modes
+
+**Adjectives as requirements.** The design is reviewed against "fast" and "reliable", so every reviewer argues from a different number. It shows up as a design review that ends without a decision. Fix: no review starts until each quality attribute has a target with a percentile or window and a reason.
+
+**Averages as targets.** The team commits to "50 ms average". The average stays at 30 ms while 1% of checkouts take two seconds. Fix: state latency as p99 (or p99.9) at a named load, and measure it the same way.
+
+**One consistency level for everything.** Either every read goes to the primary, which then saturates on cart traffic, or redemption goes through a cache and codes get used twice. Fix: list each operation with the guarantee it actually needs.
+
+**Silent scope.** Multi-region, stacking or real-time reporting appear in week three because nobody wrote them down as non-goals. Fix: a non-goals list signed off by the product owner, with the reason for each.
+
+**Optimising the wrong constraint.** The team adds caching and instances to a system whose limit is one locked row. Latency does not move. Fix: compute the per-key write rate, not just the total, before choosing a scaling technique.
+
+**Forgetting the unhappy path.** Payments fail, users double-click and clients retry. A design that only handles success burns codes and creates tickets. Fix: walk every functional need through a failure and give each one a mechanism, such as a reservation with expiry or an idempotency key.
+
+## Checklist
+
+- [ ] Functional needs are listed as verbs, including what happens when each step fails.
+- [ ] Every quality attribute has a number, a percentile or window, and a reason.
+- [ ] Latency targets name the load they hold at.
+- [ ] The availability target has been converted into minutes for the period that matters.
+- [ ] Each operation has its own consistency requirement written down.
+- [ ] Non-goals are written down and agreed by the product owner.
+- [ ] The dominant constraint is named, with the arithmetic that shows it.
+- [ ] The per-key write rate has been checked for hot keys, not just the total rate.
+- [ ] The first-cut diagram shows the happy path and at least one failure path.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A product manager asks for search results to be fast. Which requirement can you actually design and test against?",
+      options: [
+        "Search should feel instant to users",
+        "Average search latency under 100 ms",
+        "p99 search latency under 300 ms at 1,500 queries a second",
+        "Search should be as fast as the competitor's",
+      ],
+      answer: 2,
+      why: "Only the percentile-at-load target is checkable, and it covers the slow requests users notice. An average can sit at 100 ms while one request in a hundred takes seconds.",
+    },
+    {
+      q: "Cart validation of discount codes is served from a read replica that lags by up to two seconds. A customer applies a code that was redeemed one second ago. What happens with the design in this lesson?",
+      options: [
+        "The cart shows the code as valid, and the conditional update at checkout rejects it",
+        "The code is redeemed twice, because the replica said it was available",
+        "The replica blocks until it catches up with the primary",
+        "The order fails and the customer is charged without a discount",
+      ],
+      answer: 0,
+      why: "Validation is allowed to be stale because redemption re-checks on the primary in one atomic statement. The invariant is guarded by the write, not by the read.",
+    },
+    {
+      q: "Checkout traffic is 2,000 orders a second. Half use one public code stored as a single counter row, and each update holds the row lock for about 2 ms. What do you change first?",
+      options: [
+        "Add more promo service instances",
+        "Put a cache in front of the promo database",
+        "Split the counter into several rows and decrement a random one",
+        "Raise the database instance size",
+      ],
+      answer: 2,
+      why: "One row serialises at about 500 updates a second, below the 1,000 arriving. More instances or a cache do not add locks; splitting the row does. A bigger instance may shorten the commit a little but leaves one lock in the way.",
+    },
+    {
+      q: "A team targets 99.95% availability for a 72-hour campaign. A typical bad deploy on this path takes five minutes to detect and roll back by hand. What does the arithmetic tell you?",
+      options: [
+        "Nothing; 99.95% is a monthly figure and does not apply to three days",
+        "One bad deploy alone uses more than the whole failure allowance, so freeze or automate rollback",
+        "The target is easy, because five minutes is a small fraction of three days",
+      ],
+      answer: 1,
+      why: "0.05% of 4,320 minutes is about 2.2 minutes. One five-minute bad deploy exceeds it, so the target constrains how you deploy during the campaign.",
+    },
+    {
+      q: "Reviewers ask why the design does not support redemptions in a second region. What is the strongest answer?",
+      options: [
+        "Multi-region is too expensive to build",
+        "It is a non-goal agreed with product, because checkout runs in one region and fails with it anyway",
+        "Postgres cannot replicate across regions",
+        "We will add it later if users complain",
+      ],
+      answer: 1,
+      why: "A non-goal with a reason tied to the rest of the system closes the question. Cost alone invites a debate, and the Postgres claim is simply false.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Section 2 states requirements as percentiles at a peak load and explains why Amazon chose the 99.9th percentile.
+- [Service Level Objectives](https://sre.google/sre-book/service-level-objectives/), Google SRE book. How to choose indicators and targets that reflect what users experience.
+- [Implementing SLOs](https://sre.google/workbook/implementing-slos/), Google SRE workbook. A worked process for turning a product expectation into a measured target.
+- [Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html), PostgreSQL documentation. How concurrent updates wait and re-check their `WHERE` clause under read committed, which is what makes the conditional update safe.

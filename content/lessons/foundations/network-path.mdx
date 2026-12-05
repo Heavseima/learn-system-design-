@@ -1,0 +1,262 @@
+export const reviewed = "2026-12";
+
+Your API answers in 20 ms according to its own metrics, and the mobile team measures 300 ms for the first call after the app opens. Nobody is lying. The service spends 20 ms; the other 280 ms are spent before the request reaches it, looking up a name, opening a TCP connection and negotiating TLS, each costing at least one round trip to a server that may be on another continent.
+
+Every user-facing number you care about is shaped by that path, and most of the failures you will debug at the edge of a system happen on it: a DNS change that does not take effect, intermittent 502s from a load balancer, a timeout that fires during a handshake nobody configured.
+
+This lesson walks one cold request from a browser to your service, counts the round trips at each step, names what fails at each, and turns that into the settings you control: connection reuse, where TLS terminates, and a timeout for each phase.
+
+## One cold request, round trip by round trip
+
+A cold request is the first one from a client that has no cached DNS answer, no open connection and no TLS session to resume. Over HTTP/2 or HTTP/1.1 with TLS 1.3, it looks like this.
+
+<SequenceDiagram
+  title="A cold HTTPS request over TCP and TLS 1.3"
+  actors={["Browser", "DNS resolver", "Server"]}
+  messages={[
+    { from: "Browser", to: "DNS resolver", label: "A and AAAA for api.example.com" },
+    { from: "DNS resolver", to: "Browser", label: "203.0.113.10, TTL 60", kind: "reply" },
+    { note: "One round trip to the resolver; more if the resolver must ask the authoritative servers." },
+    { from: "Browser", to: "Server", label: "SYN" },
+    { from: "Server", to: "Browser", label: "SYN-ACK", kind: "reply" },
+    { from: "Browser", to: "Server", label: "ACK, then ClientHello + key share" },
+    { from: "Server", to: "Browser", label: "ServerHello, cert, Finished", kind: "reply" },
+    { from: "Browser", to: "Server", label: "Finished + GET /orders" },
+    { from: "Server", to: "Browser", label: "200 OK", kind: "reply" },
+    { note: "Three round trips to the server before the first byte of the response." },
+  ]}
+  caption="TCP costs one round trip, TLS 1.3 one more, and the request itself a third; DNS comes before all of them."
+/>
+
+Each step is defined in an RFC, and the round-trip counts come straight from them:
+
+- **TCP** (RFC 9293) opens with a three-way handshake. The client can send data with its final ACK, so the handshake costs one round trip.
+- **TLS 1.3** (RFC 8446) completes a full handshake in one round trip: the client sends its key share in the first message, and the server replies with its own, its certificate and its Finished. TLS 1.2 (RFC 5246) needed two.
+- **The HTTP request** then costs one more round trip, plus the server's own time.
+
+Put numbers on it. Assume a user whose round-trip time (RTT) to your origin is 80 ms, 10 ms to their DNS resolver and to the nearest CDN edge, a 75 ms round trip from that edge to the origin, and 20 ms of server time. These are assumptions for the example; measure your own users' RTTs.
+
+```text
+cold, TCP + TLS 1.3:  10 DNS + 80 TCP + 80 TLS + 80 HTTP + 20 server = 270 ms
+cold, TCP + TLS 1.2:  10 + 80 + 160 + 80 + 20                       = 350 ms
+cold, QUIC (HTTP/3):  10 + 80 handshake + 80 HTTP + 20              = 190 ms
+warm, reused:         80 HTTP + 20 server                            = 100 ms
+cold via CDN edge:    10 + 10 + 10 + 10 to edge + 75 warm origin + 20 = 135 ms
+```
+
+The reused connection is almost three times faster than the cold one, and the server did the same work in both. Most of what you can do about latency at this layer is avoiding handshakes, or moving them closer to the user.
+
+A cold connection is also slow for a second reason. TCP slow start limits how much a new connection may send before it hears acknowledgements. RFC 6928 allows an initial window of 10 segments, about 14.6 KB at 1,460 bytes each, and the window roughly doubles each round trip. In the ideal case with no loss, a 100 KB response needs three round trips (14.6, then 29.2, then 58.4 KB) on a new connection, where a connection that has already grown its window sends it in one.
+
+## DNS: caching, TTLs and why changes are slow
+
+Name resolution runs through layers of caches: the browser, the operating system, a recursive resolver (your ISP's, your cloud's, or a public one), and finally the authoritative servers for your zone. Each cache keeps an answer for the record's TTL, which you set.
+
+The TTL is a trade-off you choose per record.
+
+| TTL | Lookups that reach your authoritative servers | How fast a change propagates | Use it for |
+| --- | --- | --- | --- |
+| 30 to 60 s | Many | About a minute, for clients that honour it | Records you fail over by changing DNS |
+| 300 s to 1 h | Few | Minutes to an hour | Ordinary service records |
+| 1 day | Very few | Up to a day | Records that never move, such as MX |
+
+Two details catch teams during migrations.
+
+**Lower the TTL before the change, not with it.** Resolvers that cached the record under the old one-hour TTL keep the old address for up to an hour, whatever the new record says. Lower the TTL, wait for one old TTL to pass, then change the address.
+
+**Not every client honours the TTL.** Runtimes and libraries keep their own caches. The JVM caches lookups under the `networkaddress.cache.ttl` security property, and the AWS SDK for Java guide warns that some JVM configurations never refresh DNS entries until restart. Pooled connections are worse: a connection opened to the old address stays on it until it is closed, whatever DNS now says.
+
+Failures here look like timeouts, not errors. With glibc's default resolver settings, a query to an unresponsive nameserver waits 5 seconds before retrying (the `timeout` option in `resolv.conf`). Negative answers are cached too, as RFC 2308 specifies, so a name looked up just before it was created can keep failing for the negative TTL.
+
+Modern clients also look up both IPv4 and IPv6 addresses and race connections to them, the "Happy Eyeballs" behaviour in RFC 8305, so a broken IPv6 path costs a short delay instead of a failure.
+
+## TCP, TLS and where TLS terminates
+
+TLS does not have to run from the browser to your service, and in most production systems it does not. Where you terminate it decides how far each handshake travels.
+
+<ArchDiagram
+  title="Where connections and TLS end on a typical path"
+  nodes={[
+    { id: "browser", label: "Browser", kind: "client", col: 1, row: 2 },
+    { id: "dns", label: "DNS resolver", kind: "external", col: 1, row: 4, note: "TTL 60 s" },
+    { id: "edge", label: "CDN edge", kind: "balancer", col: 2, row: 2, note: "RTT 10 ms, TLS #1" },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 3, row: 2, note: "idle timeout 60 s" },
+    { id: "svc", label: "Orders service", kind: "service", col: 4, row: 2, note: "keep-alive 65 s" },
+  ]}
+  edges={[
+    { from: "browser", to: "dns", label: "A, AAAA", both: true },
+    { from: "browser", to: "edge", label: "TLS 1.3", both: true },
+    { from: "edge", to: "lb", label: "warm TLS", both: true },
+    { from: "lb", to: "svc", label: "HTTP/1.1", both: true },
+  ]}
+  groups={[{ label: "Your VPC", col: 3, row: 1, cols: 2, rows: 3 }]}
+  steps={[
+    { title: "Cached at the edge", text: "The browser resolves the name, then handshakes with an edge 10 ms away. A cacheable response is served there; the origin never sees the request.", path: ["browser", "dns", "browser", "edge"] },
+    { title: "Dynamic request", text: "The edge forwards over a connection to the origin it already holds open, so the long-haul leg costs one round trip with no handshake. The load balancer forwards to the service over a pooled connection inside the VPC.", path: ["browser", "edge", "lb", "svc"] },
+    { title: "Idle timeout race", text: "If the service closed idle connections before the load balancer did, the balancer could send a request on a connection the service had just closed and return 502. Setting the service's keep-alive above the balancer's idle timeout makes the balancer always close first.", path: ["edge", "lb", "svc"] },
+  ]}
+  caption="Each hop is its own connection with its own handshake, timeouts and failure modes; the user only pays for the first one on a cold start."
+/>
+
+| Termination point | Handshake distance for the user | What you give up |
+| --- | --- | --- |
+| CDN edge | Shortest: the nearest edge | The CDN sees plaintext; certificates live with a third party |
+| Load balancer | User to your region | Traffic inside the VPC is plaintext unless you re-encrypt |
+| Re-encrypt at balancer to backend | User to your region, plus a short internal handshake | Certificate management on every backend |
+| Passthrough (layer 4) to the service | User to your service | No layer 7 routing, header inspection or web firewall at the balancer |
+
+Terminating at the edge is what turns the 270 ms cold request into about 135 ms in the arithmetic above: the expensive handshakes happen over a 10 ms round trip, and the long leg reuses a connection the edge keeps open. The [CDN lesson](/learn/scaling/cdn-and-edge) covers what to cache there, and [load balancing](/learn/scaling/load-balancing) covers layer 4 against layer 7.
+
+TLS 1.3 also lets a returning client resume a session and send its request in the first flight ("0-RTT" early data). RFC 8446 warns that early data can be replayed by an attacker, so it must only carry requests that are safe to repeat. RFC 8470 gives servers the 425 (Too Early) status to refuse it. Allow 0-RTT for idempotent `GET` requests at most, never for a payment.
+
+<Callout kind="production">
+The idle timeout race in the diagram is a common cause of unexplained 502s. AWS's Application Load Balancer documentation sets the default idle timeout at 60 seconds and recommends configuring your application's idle timeout to be larger. Node.js 24 and 26 default `server.keepAliveTimeout` to 5 seconds; as of December 2026, the change to 65 seconds is only on the Node.js 27 development line. Check the defaults of whatever server you run.
+</Callout>
+
+In a Node.js service behind such a balancer, the fix is one line in `server.ts`:
+
+```ts
+import http from "node:http";
+import { app } from "./app";
+
+const server = http.createServer(app);
+// Longer than the load balancer's 60 s idle timeout, so the balancer always closes first.
+server.keepAliveTimeout = 65_000;
+server.listen(8080);
+```
+
+## HTTP/1.1, HTTP/2 and HTTP/3
+
+The three versions carry the same semantics (RFC 9110) and differ in how requests share connections. That decides where head-of-line blocking happens: one slow or lost thing holding up everything behind it.
+
+| | HTTP/1.1 (RFC 9112) | HTTP/2 (RFC 9113) | HTTP/3 (RFC 9114) |
+| --- | --- | --- | --- |
+| Transport | TCP + TLS | TCP + TLS | QUIC over UDP, TLS 1.3 built in |
+| Requests per connection at once | One | Many multiplexed streams | Many independent streams |
+| Head-of-line blocking | Each request waits for the one ahead | Gone at the HTTP layer; one lost TCP packet stalls every stream | Only the stream that lost the packet waits |
+| Cold setup before the request | TCP + TLS: 2 round trips | Same as HTTP/1.1 | 1 round trip; 0 on resumption |
+| How browsers parallelise | Several connections per host | One connection | One connection |
+| Typical failure | Connection limit queues requests | Packet loss on bad networks stalls the whole page | UDP blocked by a network; client falls back to TCP |
+
+Three points matter in practice.
+
+**HTTP/1.1 keeps connections open by default** (RFC 9112 makes persistence the default), but each connection carries one request at a time. *High Performance Browser Networking* notes that browsers settled on up to six connections per host to get parallelism, which means up to six handshakes.
+
+**HTTP/2 fixed the application layer, not the transport.** All streams share one TCP byte stream, and TCP delivers bytes in order. A single lost packet holds back every stream's data until it is retransmitted. On a clean network this rarely shows; on a lossy mobile link it can make HTTP/2 no better than several HTTP/1.1 connections.
+
+**HTTP/3 moves streams into the transport.** QUIC (RFC 9000) delivers each stream independently, so a loss only stalls the stream it belongs to, and it merges the transport and TLS handshakes (RFC 9001) into one round trip. A client usually learns a server speaks HTTP/3 from an `Alt-Svc` header (RFC 7838) on an earlier HTTP/2 response, or from an HTTPS record in DNS (RFC 9460). Without the DNS record, the first visit is typically HTTP/2 and later ones upgrade.
+
+## What you configure on Monday
+
+The path gives you three practical rules.
+
+**Reuse connections.** Every outbound client in your service should hold a pool of keep-alive connections to each dependency, sized from throughput times latency as in [latency and throughput](/learn/foundations/latency-and-throughput). A client that opens a connection per request pays TCP plus TLS on every call, and puts handshake CPU on the server too. After a deploy or a restart, every instance opens its pools at once, so expect a burst of handshakes and warm pools before taking full traffic where you can.
+
+**Give each phase its own timeout.** One overall timeout cannot tell you which phase failed, and the right value differs per phase.
+
+| Phase | What it covers | Typical failure | Timeout guidance |
+| --- | --- | --- | --- |
+| DNS | Resolver query | Slow or dead resolver; 5 s retry wait | Cache answers; a short lookup timeout |
+| Connect | TCP handshake | Host down, SYN dropped, firewall | Short: a few round trips, since a lost SYN waits about 1 s to retransmit (RFC 6298) |
+| TLS | Handshake | Expired certificate, wrong SNI, protocol mismatch | Short, like connect |
+| First byte | Request sent to response headers | Slow server, overload | From the latency budget for this call |
+| Idle | Time a pooled connection may sit unused | The peer closed it first | Shorter than the server's keep-alive |
+
+**Measure the phases separately.** curl reports each one, which makes it the fastest way to see where a slow request spends its time:
+
+```bash
+curl -s -o /dev/null https://api.example.com/health -w '
+dns      %{time_namelookup}
+connect  %{time_connect}
+tls      %{time_appconnect}
+ttfb     %{time_starttransfer}
+total    %{time_total}
+'
+```
+
+Each value is cumulative seconds since the start. If `connect` minus `dns` is about one RTT and `tls` minus `connect` is about one more, the path is healthy and any remaining time is the server's.
+
+## Failure modes
+
+**DNS change that does not take effect.** Traffic keeps arriving at the old address an hour after the switch. Cause: the old record had a long TTL, a runtime cached the answer, or pooled connections still point at the old host. Fix: lower TTLs ahead of planned changes, bound runtime DNS caching, and give pooled connections a maximum lifetime so they reconnect.
+
+**Intermittent 502s at the load balancer.** A small, steady rate of 502s with nothing in the application logs. Cause: the backend closes idle keep-alive connections before the balancer does. Fix: backend keep-alive longer than the balancer's idle timeout.
+
+**A connection per request.** p50 latency is dominated by handshakes and the server's CPU by TLS. Cause: a client created per request, or keep-alive disabled. Fix: one long-lived client with a connection pool per dependency.
+
+**A single timeout for everything.** A connect failure waits as long as a slow query would, holding a thread for the full 30 seconds. Fix: separate connect, TLS and response timeouts, the first two short.
+
+**Handshake storm after a restart.** Every instance and every client reconnects at once and the balancer or service spends its CPU on TLS. Fix: stagger restarts, pre-warm pools before taking traffic, and use session resumption where your stack supports it.
+
+**0-RTT replay.** A non-idempotent request sent as TLS early data is replayed and executes twice. Fix: accept early data only for safe methods, and answer anything else with 425 so the client retries after the handshake.
+
+## Checklist
+
+- [ ] You know your users' RTT to your origin and to your nearest edge.
+- [ ] TTLs on records you may fail over are short, and you lower others before planned changes.
+- [ ] Runtime DNS caching and pooled connection lifetime are bounded.
+- [ ] TLS terminates as close to the user as your data handling rules allow.
+- [ ] Backend keep-alive timeouts exceed the load balancer's idle timeout.
+- [ ] Every outbound client reuses pooled keep-alive connections.
+- [ ] Connect, TLS and response timeouts are configured separately.
+- [ ] 0-RTT early data, if enabled, is limited to idempotent requests.
+- [ ] You can break a slow request into DNS, connect, TLS and first-byte time.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A user has an 80 ms round trip to your origin and no cached DNS, connection or TLS session. Your server takes 20 ms. Ignoring DNS, what is the shortest time to the first response byte over HTTP/2 with TLS 1.3?",
+      options: ["About 100 ms", "About 180 ms", "About 260 ms", "About 340 ms"],
+      answer: 2,
+      why: "One round trip for TCP, one for TLS 1.3 and one for the request: 240 ms plus 20 ms of server time. 340 ms is the TLS 1.2 figure, and 100 ms is a reused connection.",
+    },
+    {
+      q: "Behind a load balancer with a 60 s idle timeout, a Node.js 24 service returns a small but steady rate of 502s, with no errors in its own logs. What do you change?",
+      options: [
+        "Raise the service's keepAliveTimeout above 60 seconds",
+        "Lower the load balancer's request timeout",
+        "Add instances, since 502 means overload",
+        "Turn off HTTP keep-alive on the load balancer",
+      ],
+      answer: 0,
+      why: "With the 5 s default, the service closes idle connections the balancer still thinks are open, and requests sent on them fail with 502. Disabling keep-alive would also stop the errors, at the cost of a handshake on every request.",
+    },
+    {
+      q: "You changed an A record from the old host to a new one 20 minutes ago. Most traffic has moved, but one Java service still calls the old host. The record's TTL was 300 s. What is the most likely cause?",
+      options: [
+        "The authoritative servers have not updated yet",
+        "The service holds pooled connections to the old address, or its runtime cached the old answer",
+        "The TTL of 300 s means the change takes 300 minutes",
+      ],
+      answer: 1,
+      why: "Five minutes have passed four times over, so honest caches have expired. Pooled connections never re-resolve, and JVM DNS caching can outlive the TTL; restart or bound connection lifetime and the runtime cache.",
+    },
+    {
+      q: "A mobile app on lossy networks loads a page with 40 small requests over one HTTP/2 connection. Occasional loss makes the whole page stall. What does HTTP/3 change?",
+      options: [
+        "Nothing; HTTP/2 already removed head-of-line blocking",
+        "A lost packet stalls only the stream it belongs to, not all 40",
+        "It removes packet loss by using UDP",
+        "It sends all 40 requests in one packet",
+      ],
+      answer: 1,
+      why: "HTTP/2 removed blocking at the HTTP layer, but all its streams share one ordered TCP byte stream. QUIC delivers streams independently. UDP itself does nothing about loss; QUIC still retransmits.",
+    },
+    {
+      q: "A team wants to enable TLS 1.3 0-RTT to speed up returning users. Which request should not be accepted as early data?",
+      options: ["GET /products/42", "POST /payments", "GET /health"],
+      answer: 1,
+      why: "Early data can be replayed, so a payment sent in it could execute twice. Safe, idempotent GETs are the only candidates; the server answers 425 Too Early for anything else.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3](https://www.rfc-editor.org/rfc/rfc8446). The one-round-trip handshake, session resumption, and section 8 on why 0-RTT data can be replayed.
+- [RFC 9000: QUIC, a UDP-Based Multiplexed and Secure Transport](https://www.rfc-editor.org/rfc/rfc9000). Independent streams, connection migration and how QUIC avoids head-of-line blocking.
+- [RFC 9114: HTTP/3](https://www.rfc-editor.org/rfc/rfc9114). How HTTP maps onto QUIC streams and which HTTP/2 features QUIC replaces.
+- [High Performance Browser Networking](https://hpbn.co/) (Ilya Grigorik). Free online book covering TCP slow start, TLS and each HTTP version from the browser's side.
+- [Edit attributes for your Application Load Balancer](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html), AWS documentation. The idle timeout default and the reason your backend's keep-alive must be longer.

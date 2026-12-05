@@ -40,7 +40,7 @@ So every piece answers three questions: **what breaks without this**, **how does
 The path a track belongs to decides the shape (`paths` in `src/content/curriculum.ts`).
 
 - **Design lessons** (the System design path) reason about trade-offs. Exemplar: `content/lessons/scaling/caching-strategies.mdx`.
-- **Build lessons** (the Spring Boot and DevOps paths) are hands-on: the reader types code and commands and sees a result.
+- **Build lessons** (the Spring Boot and DevOps paths) are hands-on: the reader types code and commands and sees a result. Exemplar: `content/lessons/spring-core/rest-controllers.mdx`.
 
 Both share the voice, the accuracy rules, the components and the last three sections.
 
@@ -76,6 +76,15 @@ Rules for code in build lessons:
 - Shell commands are one per line with no `$` prompt, so the copy button gives something runnable.
 - One running example per track where possible (an order service for Spring, the same service for DevOps), so lessons build on each other.
 - Build lessons need at least three code or command blocks.
+
+What the exemplar's author learned, which applies to every build lesson:
+
+- **Run the code. Reading it is not enough.** Pull the blocks out of your MDX into a scratch project and build and run them. Several confident assumptions turned out wrong until tested. The outputs you print must be outputs you saw.
+- **Each file appears once**, in the section that teaches it. Hands-on lists those files and adds the rest, so nothing is duplicated. Split a long file into blocks in the order they are pasted and say where each block goes.
+- **Each mistake carries its real symptom**: the log line, the status code, the error text. Quiz questions ask the reader to predict a symptom.
+- Word count runs over quickly. Trim prose, not code.
+
+The Spring path's running example is the **order service** from the exemplar (package `com.example.orders`; `Order`, `OrderService`, `OrderRepository`, `OrderController`, the request and response records; Spring Boot 4.2, Java 25, Maven wrapper). Every Spring lesson starts from that project and says so in one sentence with a link. A lesson may only assume code that the exemplar contains or that the lesson itself shows; when it needs something another lesson builds (a JPA entity, a security config), it shows the minimum itself and links to that lesson. The DevOps path ships that same service: it assumes a built Spring Boot jar or its source and never requires the reader to have finished the Spring path.
 
 Link to neighbouring lessons where a concept is covered properly elsewhere (`[replication lag](/learn/data/replication)`) instead of re-explaining it. Cross-path links are encouraged: a Spring lesson on resilience links to the design lesson on timeouts and retries; a Kubernetes lesson on probes links to the Spring lesson on Actuator. Internal links are checked against the registry.
 

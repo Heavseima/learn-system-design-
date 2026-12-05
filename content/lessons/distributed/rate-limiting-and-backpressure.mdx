@@ -1,0 +1,269 @@
+export const reviewed = "2026-12";
+
+Your public orders API is sized for about 2,000 requests a second across all customers. At 09:00 one customer starts a backfill script that sends 4,000 a second. Nothing stops it. The database connection pool fills, every request waits for a connection, p99 latency for every customer climbs from 80 ms to several seconds, and their clients start timing out and retrying. One tenant's script has become everyone's outage.
+
+A per-tenant limit at the gateway would have answered most of that script's requests with a cheap `429 Too Many Requests` and left everyone else untouched. A concurrency limit on the service would have rejected excess work in microseconds instead of letting it queue. This lesson covers both: choosing and placing a rate limiter, running one across many nodes, answering limited callers well, and the related tools (load shedding, concurrency limits and bounded queues) that keep an overloaded service failing fast instead of failing slow.
+
+## What a limit is for, and where it goes
+
+Limits serve three different goals, and the goal decides the key you limit on.
+
+- **Protect the service.** Keep total load under what the system can handle. The key is global, or per endpoint.
+- **Fairness between tenants.** Stop one customer consuming everyone's capacity. The key is the tenant, API key or user.
+- **Cost control.** Cap spend on something you pay for per unit: SMS messages, a third-party API, model tokens. The key is whoever generates the cost, and the unit may not be requests.
+
+Each layer of the request path can enforce limits, and each sees a different amount of context.
+
+| Layer | Knows about the caller | Good for | Weak at |
+| --- | --- | --- | --- |
+| Edge or CDN | IP address, headers | Volumetric abuse, cheap rejection far from your servers | Tenant plans and per-operation cost |
+| API gateway | API key, tenant, plan, route | Per-tenant quotas, the 429 contract | What a request will cost downstream |
+| Service | Operation, real cost, own load | Concurrency limits, expensive operations, shedding | Rejecting early enough to save the work of getting there |
+| Client | Its own error rate | Backing off before the server has to refuse | Anything you do not control |
+
+Most production systems use several: a coarse per-IP limit at the edge, per-tenant quotas at the gateway, and a concurrency limit inside each service that does not care who is asking.
+
+## Choosing an algorithm
+
+Every limiter answers one question per request: has this key used up its allowance? They differ in how they measure the allowance over time.
+
+| Algorithm | How it counts | Bursts | Memory per key | Accuracy |
+| --- | --- | --- | --- | --- |
+| Token bucket | Bucket of `b` tokens refilled at `r` per second; each request takes one | Up to `b` at once, then `r` per second | Two numbers | Exact for its definition |
+| Leaky bucket (queue form) | Requests join a queue drained at a fixed rate | Smoothed: excess waits or is dropped | A queue | Exact, but adds waiting time |
+| Fixed window | Counter per key per clock window, reset at the boundary | Up to twice the limit across a boundary | One counter | Loose at boundaries |
+| Sliding window log | Timestamp of every request in the window | None beyond the limit | One entry per request | Exact |
+| Sliding window counter | Current and previous window counters, weighted by overlap | Small | Two counters | Approximate, usually close |
+
+The **fixed window boundary burst** is worth seeing once. With a limit of 100 per minute, a client sends 100 requests at 10:00:59 and 100 more at 10:01:00. Both windows are within limit, and the service took 200 requests in two seconds.
+
+The **sliding window counter** fixes that cheaply. Assume a limit of 100 per minute, 15 seconds into the current minute, with 80 requests last minute and 30 so far this minute:
+
+```text
+overlap of previous window = (60 - 15) / 60 = 0.75
+estimate = 80 * 0.75 + 30 = 90        -> under 100, allow
+```
+
+It assumes last minute's requests were spread evenly. Cloudflare's 2017 write-up measured this approximation on 400 million requests from 270,000 sources and reported 0.003% of requests wrongly allowed or limited.
+
+The memory column matters at scale. As illustrative arithmetic, take one million active keys with a limit of 100 requests a minute and 8-byte timestamps: a sliding log needs up to 100 times 8 bytes, 800 bytes per key, about 800 MB before any data-structure overhead. A token bucket needs two numbers, about 16 bytes per key, or 16 MB.
+
+<Callout kind="decision">
+Use a token bucket for API quotas: it allows the short bursts real clients produce and costs two numbers per key. Use a sliding window counter when the published limit reads "N per minute" and must not leak at boundaries. Use the queue form of the leaky bucket only where you want to smooth output, such as sending to a provider that enforces a strict rate, and accept the added wait.
+</Callout>
+
+<Lab id="rate-limiter">Fire the same burst at a token bucket, a leaky bucket, a fixed window and a sliding window, and find the moment the fixed window lets twice the limit through.</Lab>
+
+## Limiting across many gateway nodes
+
+With 20 gateway instances, a per-tenant limit of 1,000 a second cannot live in each instance's memory, or the tenant gets up to 20,000. The usual answer is a shared store, almost always Redis, updated atomically.
+
+`INCR` followed by `EXPIRE` is a fixed window, and a crash between the two leaves a counter that never resets. A token bucket needs a read, a calculation and a write that no other request may interleave with. In Redis that means a script, which runs atomically on the server:
+
+```lua
+-- KEYS[1] bucket; ARGV: capacity, refill per second, cost
+local cap, rate, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local t = redis.call('TIME')                  -- one clock for every gateway
+local now = tonumber(t[1]) + tonumber(t[2]) / 1e6
+
+local s = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(s[1]) or cap
+local ts = tonumber(s[2]) or now
+tokens = math.min(cap, tokens + (now - ts) * rate)
+
+local ok = tokens >= cost
+if ok then tokens = tokens - cost end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(cap / rate) * 2)
+
+local wait = ok and 0 or math.ceil((cost - tokens) / rate)
+return { ok and 1 or 0, wait }                -- wait feeds Retry-After
+```
+
+Using the server's `TIME` rather than a timestamp from each gateway keeps clock skew between gateways out of the arithmetic (see [time and ordering](/learn/distributed/time-and-ordering)).
+
+<ArchDiagram
+  title="A gateway limiter and a service concurrency limit"
+  nodes={[
+    { id: "client", label: "Tenant client", kind: "client", col: 1, row: 2 },
+    { id: "gw", label: "API gateway", kind: "gateway", col: 2, row: 2 },
+    { id: "redis", label: "Limit store", kind: "cache", col: 2, row: 4, note: "token buckets" },
+    { id: "svc", label: "Orders API", kind: "service", col: 4, row: 2, note: "max 100 in flight" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 4 },
+  ]}
+  edges={[
+    { from: "client", to: "gw", label: "request", both: true },
+    { from: "gw", to: "redis", label: "take token", both: true },
+    { from: "gw", to: "svc", label: "forward", both: true },
+    { from: "svc", to: "db", label: "query", both: true },
+  ]}
+  steps={[
+    { title: "Allowed", text: "The gateway runs the bucket script, gets a token, and forwards the request. The service has free concurrency, queries the database and answers. The limiter cost one Redis round trip.", path: ["client", "gw", "redis", "gw", "svc", "db", "svc", "gw", "client"] },
+    { title: "Rate limited", text: "The tenant's bucket is empty. The gateway answers 429 with Retry-After taken from the script's wait value. The service never sees the request, so other tenants are unaffected.", path: ["client", "gw", "redis", "gw", "client"] },
+    { title: "Shed under overload", text: "The tenant is within quota, but the database has slowed and the service already has 100 requests in flight. It rejects with 503 in microseconds instead of queueing a request that would time out anyway.", path: ["client", "gw", "svc", "gw", "client"] },
+  ]}
+  caption="The gateway decides whether this caller may ask; the service decides whether it can answer anyone right now."
+/>
+
+A shared store adds a round trip to every request and a dependency that can fail. The alternatives trade accuracy for latency:
+
+| Approach | Added latency | Accuracy | When the store fails |
+| --- | --- | --- | --- |
+| Shared store on every request | One store round trip | Exact | You choose: fail open or fail closed |
+| Local bucket per node, limit divided by node count | None | Wrong when traffic is uneven across nodes | Unaffected |
+| Local buckets synced to the store every few hundred ms | None on the request path | Can overshoot by one sync interval of traffic | Keeps last known share |
+
+Decide the failure behaviour in advance. Failing open (allow everything when the store is down) keeps the API up and removes your protection exactly when something is already wrong. A common middle path is to fall back to local per-node limits.
+
+## Telling the caller what happened, and what retries do with it
+
+A limited request should be cheap for you and unambiguous for the caller.
+
+- **429 Too Many Requests**, defined in RFC 6585, means this caller exceeded its allowance. The RFC deliberately leaves how you identify callers and count requests up to you.
+- **503 Service Unavailable** means the server cannot handle anyone right now. Stripe's 2017 write-up on its rate limiters describes its fleet-wide load shedder answering 503. Keep 429 and 503 distinct, because callers should react differently: one should slow itself down, the other should back off and perhaps fail over.
+- **`Retry-After`**, defined in RFC 9110, carries either a number of seconds or an HTTP date. Send it on both.
+
+Many APIs also report quota state on every response, historically with non-standard `X-RateLimit-*` headers. The IETF HTTPAPI working group's draft `draft-ietf-httpapi-ratelimit-headers` standardises this. As of December 2026 it is at version 12, an active working-group Internet-Draft, not yet an RFC, so field names may still change. Version 12 defines `RateLimit-Policy` for the quota and `RateLimit` for current state. Two examples from that version:
+
+```text
+RateLimit-Policy: burst;q=100;w=60,"daily";q=1000;w=86400
+RateLimit: default;a=50;w=30
+```
+
+Here `q` is the quota, `w` the window in seconds and `a` the quota still available. Earlier drafts used different parameter names, so check which version a client library implements before relying on it.
+
+**The retry storm.** A limit that answers 429 only helps if callers wait. A client that retries immediately turns every refused request into several more. Retries also multiply through layers: if three services in a chain each make up to three attempts, one user request can become 3 times 3 times 3, or 27, attempts at the bottom. Google's SRE book describes capping this with up to three attempts per request plus a per-client retry budget, retrying only while retries stay under 10% of requests. Honour `Retry-After`, back off with jitter, and set budgets as covered in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+
+## Load shedding, concurrency limits and adaptive limits
+
+A rate limit asks whether this caller has used its share. **Load shedding** asks whether the server can do this work at all, whoever is asking. Both are needed: a service can be overloaded with every tenant within quota, because a dependency slowed down and the same request rate now needs more capacity.
+
+**Prioritised shedding.** Not all requests are equal. The Google SRE book's chapter on overload describes criticality levels (`CRITICAL_PLUS`, `CRITICAL`, `SHEDDABLE_PLUS`, `SHEDDABLE`) and shedding the lowest first. Amazon's Builders' Library article on load shedding puts load balancer health checks ahead of everything, because failing them shrinks the fleet and makes the overload worse. Stripe's write-up describes reserving capacity for critical requests and shedding test-mode traffic first.
+
+**Concurrency limits.** Limiting requests in flight adapts to cost automatically: if each request suddenly takes twice as long, the same limit admits half the rate. Little's law gives the starting point:
+
+```text
+in flight = throughput * latency
+2,000 requests/s * 0.050 s = 100 requests in flight at normal load
+```
+
+Set the limit near that and a slowdown makes the service reject quickly rather than pile up work.
+
+**Adaptive limits.** A fixed number is wrong as soon as the service or its dependencies change. Netflix's open-source `concurrency-limits` library adjusts the limit continuously by borrowing from TCP congestion control: latency rising above its observed minimum is treated as a queue forming, and the limit drops. Google's SRE book describes the client-side equivalent, adaptive throttling, where each client tracks how many of its requests the backend accepted and starts rejecting locally once requests exceed a multiple of accepts (it prefers a multiple of 2).
+
+<Callout kind="production">
+Rejection must be cheaper than service, or shedding does not free capacity. The SRE book notes that rejecting a request can cost nearly as much as serving one when the work is a simple memory lookup. Reject before parsing large bodies, before authentication calls where you can, and without logging each rejection at full detail.
+</Callout>
+
+## Backpressure and bounded queues
+
+Backpressure is the signal a slow consumer sends upstream: stop, or slow down. A bounded queue that refuses new work when full, a blocking write, TCP flow control and a consumer that pulls from a log are all forms of it. An unbounded queue removes the signal, and overload turns into latency instead of errors.
+
+The arithmetic is unforgiving. As an illustration, a worker pool processes 1,000 jobs a second and 1,100 arrive:
+
+```text
+queue growth       = 1,100 - 1,000 = 100 jobs/s
+after 60 s         = 6,000 jobs waiting
+wait for a new job = 6,000 / 1,000 = 6 s
+```
+
+If callers time out after 2 seconds, every job that waits more than that is finished for nobody, and the workers spend their whole capacity on abandoned work while the queue keeps growing. Nothing errors; everything is late.
+
+- **Bound every queue** in requests or bytes, and reject or shed when it is full.
+- **Bound the wait.** Drop work whose deadline has passed before starting it. Amazon's load-shedding article describes passing a deadline with each request for this purpose.
+- **Prefer newest-first under overload** for interactive work, so the requests still being waited on get served.
+- **Propagate the signal.** A full queue returns 503 or blocks the producer; it does not grow.
+
+<Lab id="queue">Push producers past consumer capacity with an unbounded queue and watch wait time climb, then cap the queue and compare how many requests finish in time.</Lab>
+
+## Failure modes
+
+**One tenant takes everyone down.** No per-tenant limit, or a limit set above what the shared resources can carry. It looks like all tenants' latency rising together while one key dominates the access log. Add per-tenant quotas sized from capacity, not from what the largest customer wants.
+
+**Fixed window boundary bursts.** Clients learn to fire at the start of each window and the service sees double the limit for a moment. It looks like regular spikes at minute boundaries. Move to a token bucket or sliding window counter.
+
+**Limiter store outage.** The shared store fails and every request either errors (fail closed) or goes unprotected (fail open). Decide which in advance and keep a local fallback limit.
+
+**Retry storm.** Clients retry on 429 or 503 immediately, so refusals multiply load. It looks like request rate rising after errors begin. Honour `Retry-After`, add jittered backoff and retry budgets, and make your own SDK do this by default.
+
+**Unbounded queue hiding overload.** Error rate stays at zero while latency climbs to seconds and timeouts surge downstream. Bound the queue, drop expired work and alert on queue age, not only length.
+
+**Limits that ignore cost.** A limit of 100 requests a second treats a cheap read and a 30-second export the same. Use cost-weighted tokens (the `cost` argument in the script above) or separate limits for expensive operations.
+
+## Checklist
+
+- [ ] Each limit states its goal (protection, fairness or cost) and the key it counts by.
+- [ ] Per-tenant limits exist at the gateway and are sized from measured capacity.
+- [ ] The algorithm choice is deliberate; no fixed window guards a limit that must not leak.
+- [ ] The shared limiter is atomic, and its fail-open or fail-closed behaviour is decided and tested.
+- [ ] Limited requests get 429 with `Retry-After`; overload gets 503 with `Retry-After`.
+- [ ] Each service has a concurrency limit, and rejection happens before expensive work.
+- [ ] Every queue is bounded, and work past its deadline is dropped, not processed.
+- [ ] Client SDKs back off with jitter, honour `Retry-After` and have a retry budget.
+- [ ] Rejections, queue age and in-flight counts are on a dashboard per tenant and per endpoint.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A public API advertises 600 requests per minute and implements it with a Redis counter per key that resets on the minute. A customer's integration occasionally sends about 1,200 requests within a few seconds without being limited. Why?",
+      options: [
+        "Redis INCR is not atomic under load",
+        "The fixed window resets at the boundary, so 600 at the end of one minute and 600 at the start of the next both pass",
+        "The customer is using several API keys",
+        "The counter's TTL is being reset on each request",
+      ],
+      answer: 1,
+      why: "A fixed window only counts within its own window, so a burst that straddles the boundary gets two full allowances. A sliding window counter or token bucket closes the gap; INCR itself is atomic.",
+    },
+    {
+      q: "Every tenant is within quota, but a database slowdown has doubled request latency and the Orders API is timing out. Which control addresses this?",
+      options: [
+        "Lower every tenant's rate limit by half",
+        "A concurrency limit on the service that rejects new requests quickly when too many are in flight",
+        "A larger request queue in front of the service",
+        "Switch the gateway from token bucket to sliding window",
+      ],
+      answer: 1,
+      why: "The overload comes from cost per request, not from any caller's rate. A concurrency limit adapts automatically: twice the latency admits half the rate. A bigger queue only converts the overload into more waiting.",
+    },
+    {
+      q: "Workers handle 500 jobs a second and 550 arrive for ten minutes, into an unbounded queue. Callers give up after 5 seconds. Roughly when does every newly queued job start finishing too late?",
+      options: [
+        "Immediately",
+        "After about 50 seconds",
+        "After about 10 minutes",
+        "Never, because the workers keep up on average",
+      ],
+      answer: 1,
+      why: "The queue grows by 50 jobs a second. A wait of 5 seconds means 2,500 jobs ahead, which takes 2,500 / 50 = 50 seconds to build up. After that, every job waits longer than its caller will.",
+    },
+    {
+      q: "Your gateway limiter stores token buckets in Redis. Redis becomes unreachable for five minutes. What should have been decided beforehand?",
+      options: [
+        "Nothing; the limiter should retry Redis until it answers",
+        "Whether to fail open, fail closed, or fall back to local per-node limits",
+        "Whether to switch to a sliding window log",
+        "Whether to return 500 to all requests",
+      ],
+      answer: 1,
+      why: "Retrying a dead dependency on every request adds latency and load. A deliberate fallback, often local limits at the per-node share, keeps some protection without making the limiter a single point of failure.",
+    },
+    {
+      q: "Three services call each other in a chain, and each retries a failed call up to 3 times in total. The bottom service starts failing every request. How many calls can one user request cause at the bottom?",
+      options: ["3", "9", "27", "Unbounded"],
+      answer: 2,
+      why: "Each layer multiplies attempts: 3 at the top, each causing 3 below, each causing 3 more, so 3 * 3 * 3 = 27. Retry only at one layer, or use retry budgets, so failures do not multiply load at the place already overloaded.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters) (Stripe, 2017). Four limiters and shedders in production, including concurrency limits and reserving capacity for critical traffic.
+- [How we built rate limiting capable of scaling to millions of domains](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/) (Cloudflare, 2017). The sliding window counter and its measured accuracy.
+- [Handling Overload](https://sre.google/sre-book/handling-overload/), Google SRE book. Per-customer limits, criticality, client-side adaptive throttling and retry budgets.
+- [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/), Amazon Builders' Library. Goodput, prioritisation, deadlines and the cost of rejection.
+- [RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/), IETF HTTPAPI working group draft. The current state of the standard `RateLimit` and `RateLimit-Policy` fields.
+- [Netflix concurrency-limits](https://github.com/Netflix/concurrency-limits). Adaptive concurrency limits based on TCP congestion control, with the algorithms explained.

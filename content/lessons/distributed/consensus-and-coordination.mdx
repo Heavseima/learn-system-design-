@@ -1,0 +1,243 @@
+export const reviewed = "2026-12";
+
+A billing job runs on three instances, and only one may charge customers for a given day. The team guards it with a Redis lock: `SET billing:2026-12-05 <id> NX PX 30000`, a 30-second lease. One night the lock holder stalls in a 40-second garbage collection pause partway through the run. At 30 seconds the lease expires, a second instance takes the lock and starts charging, and when the first one wakes up it carries on from where it stopped. Some customers are charged twice. Every step behaved exactly as designed.
+
+Coordination between machines is the part of distributed systems where "it works in testing" means least. This lesson covers what consensus actually gives you and what it costs, Raft at the depth an application engineer needs, where you already run it, how leader election and leases work, why a lock is not safe without a fencing token, and the common case where you do not need any of it because your database already decides for you.
+
+## What consensus gives you, and what it costs
+
+A consensus protocol lets a group of nodes agree on one value, or on one ordered log of values, so that every node that answers gives the same answer, even while some nodes crash and restart. Once a value is decided it is never undecided. That single guarantee is what you build leader election, locks, configuration and membership on.
+
+The price is a **majority quorum**. Every decision needs a majority of nodes to acknowledge it, and any two majorities overlap in at least one node, which is how a new leader always learns what the old one committed. To survive `f` failed nodes you need `2f + 1` nodes in total:
+
+| Nodes | Majority | Failures tolerated |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 2 | 2 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
+
+This is the table in etcd's FAQ. Two rows deserve attention. A two-node cluster tolerates nothing: lose either node and the other cannot form a majority. A four-node cluster tolerates the same single failure as three, while needing one more acknowledgement per write. Use three or five; etcd's documentation suggests going no higher than seven.
+
+Three costs follow from the quorum:
+
+- **Latency.** Every write waits for the leader to reach a majority and, in a careful implementation, for those nodes to write it to disk. Inside one region that is a round trip and an fsync. Spread the nodes across regions and every write pays the round trip to the nearest majority.
+- **Availability.** When a majority is unreachable, the cluster refuses writes rather than risk two answers. That is the consistency side of the trade covered in [consistency models](/learn/data/consistency-models).
+- **Throughput.** All writes go through one leader. Consensus stores hold small, important data (leaders, locks, configuration, metadata), not your order table.
+
+<Callout kind="rule">
+These protocols tolerate nodes that crash or go silent. They do not tolerate nodes that lie, and they do not protect you from a client that acts on an answer after it has stopped being true. The second problem is the one that bites application code.
+</Callout>
+
+## Raft at the level you need
+
+Raft, as described by Ongaro and Ousterhout (USENIX ATC 2014), was designed to be understandable, and its moving parts map directly onto what you see in operations.
+
+**Terms.** Time is divided into numbered terms. Each term has at most one leader. Every message carries the sender's term, and a node that sees a higher term immediately steps down to follower. Terms are how stale leaders are recognised and ignored.
+
+**Leader election.** A follower that hears nothing from a leader for its election timeout becomes a candidate, increments the term and asks the others for votes. Each node votes once per term, and only for a candidate whose log is at least as up to date as its own. A candidate with a majority becomes leader. The timeouts are randomised (the paper's example is 150 to 300 ms) so that two candidates rarely split the vote.
+
+**Log replication.** Clients send writes to the leader. The leader appends the entry to its log and sends it to followers. Followers that accept it reply.
+
+**Commit.** Once the entry is stored on a majority, the leader marks it committed, applies it to its state machine and answers the client. A committed entry survives any later election, because the voting rule means only a node holding it can win.
+
+<ArchDiagram
+  title="A write and a leader failure in a three-node Raft cluster"
+  nodes={[
+    { id: "client", label: "Scheduler service", kind: "client", col: 1, row: 2 },
+    { id: "n1", label: "Node 1", kind: "database", col: 2, row: 2, note: "leader, term 5" },
+    { id: "n2", label: "Node 2", kind: "database", col: 4, row: 1, note: "follower" },
+    { id: "n3", label: "Node 3", kind: "database", col: 4, row: 3, note: "follower" },
+  ]}
+  edges={[
+    { from: "client", to: "n1", label: "put", both: true },
+    { from: "n1", to: "n2", label: "AppendEntries", via: "v", both: true },
+    { from: "n1", to: "n3", label: "AppendEntries", via: "v", both: true },
+    { from: "n2", to: "n3", label: "RequestVote", both: true },
+  ]}
+  steps={[
+    { title: "Write commits", text: "The leader appends the entry and sends it to both followers. As soon as one follower acknowledges, two of three nodes hold it, so it is committed and the client gets its answer. The slower follower catches up later.", path: ["client", "n1", "n2", "n1", "n3", "n1", "client"] },
+    { title: "Leader fails", text: "Node 1 crashes. Node 2's election timeout fires first, so it moves to term 6 and asks node 3 for a vote. Node 3's log is no newer, so it grants it. Two of three is a majority and node 2 leads term 6.", path: ["n2", "n3", "n2"] },
+    { title: "Old leader isolated", text: "Node 1 was only cut off, not dead, and still believes it leads term 5. It accepts a write but can never reach a majority, so the write never commits and the client times out. Its outcome is unknown to the client until it retries against the new leader.", path: ["client", "n1"] },
+  ]}
+  caption="Two of three is enough to commit and enough to elect; a node alone can do neither, whatever it believes."
+/>
+
+Two consequences reach your code.
+
+**A timeout is not a failure.** If the leader crashes after replicating your write but before answering, the write may commit under the next leader. Retries of coordination writes need to be idempotent, or use a compare-and-set so the retry fails harmlessly. The patterns are in [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+**Reads have a consistency setting.** A node that answers reads from its local copy can return stale data if it has been deposed and does not know it yet. etcd serves linearizable reads by default, which confirm leadership with a quorum first, and offers a cheaper serializable read that may be stale. Use the default for anything that decides who acts.
+
+## Where you meet consensus in practice
+
+You should almost never implement a consensus protocol. You will run, or depend on, one of these.
+
+| System | Protocol | What it holds | Where you meet it |
+| --- | --- | --- | --- |
+| etcd | Raft | Keys with revisions, leases, watches | Kubernetes stores all cluster state in it |
+| ZooKeeper | Zab (ZooKeeper Atomic Broadcast) | A tree of znodes, ephemeral nodes, watches | Older Kafka, HBase and many Java systems |
+| Consul | Raft among server agents | Service catalogue, KV, sessions | Service discovery and config; docs recommend 3 or 5 servers |
+| Kafka (KRaft mode) | A Raft dialect, per KIP-595 | Cluster metadata in a controller quorum | Every Kafka cluster from 4.0 on |
+
+Kafka 4.0, released in March 2025, removed ZooKeeper mode entirely; clusters must migrate to KRaft on 3.9 before upgrading. KIP-595 describes KRaft's protocol as a Raft variant that is pull-based rather than push-based. ZooKeeper's documentation describes every change carrying a zxid, a cluster-wide transaction id that only increases. etcd's equivalent is the revision, a counter bumped on every modification. Keep both in mind for the fencing section.
+
+## Leader election and leases
+
+The usual pattern for "exactly one instance runs the scheduler" is a lease in a consensus store:
+
+1. Each candidate tries to create a key, say `/leaders/scheduler`, attached to a lease with a time to live, using a transaction that succeeds only if the key does not exist.
+2. The winner keeps the lease alive with periodic renewals and does the work.
+3. The others watch the key. When the leader stops renewing, the lease expires, the key disappears and one of them wins the next attempt.
+
+Kubernetes control-plane components do this with `Lease` objects: its documentation describes `kube-controller-manager` and `kube-scheduler` running several instances with only one active. Libraries such as etcd's `concurrency` package and Kubernetes' `leaderelection` client wrap the whole loop.
+
+A lease is a promise bounded by time, and both ends must respect the bound. The holder should stop working some margin before expiry, timed with its monotonic clock (see [time and ordering](/learn/distributed/time-and-ordering)). But the holder cannot guarantee it notices. A process paused for longer than the lease has no chance to check anything, and after it resumes, its next instruction may be the write. That is the billing incident in the opening.
+
+## Why a lock needs a fencing token
+
+Martin Kleppmann's 2016 analysis, "How to do distributed locking", sets out the paused-client problem and its fix. The lock service hands out a number that increases with every grant: a **fencing token**. The client sends it with every write, and the resource remembers the highest token it has accepted and rejects anything lower.
+
+<SequenceDiagram
+  title="A paused lock holder, stopped by a fencing token"
+  actors={["Client 1", "Lock service", "Client 2", "Storage"]}
+  messages={[
+    { from: "Client 1", to: "Lock service", label: "acquire lock" },
+    { from: "Lock service", to: "Client 1", label: "granted, token 33", kind: "reply" },
+    { from: "Client 1", to: "Client 1", label: "GC pause, 40 s" },
+    { note: "The 30 s lease expires while Client 1 is paused." },
+    { from: "Client 2", to: "Lock service", label: "acquire lock" },
+    { from: "Lock service", to: "Client 2", label: "granted, token 34", kind: "reply" },
+    { from: "Client 2", to: "Storage", label: "write, token 34" },
+    { from: "Storage", to: "Client 2", label: "ok", kind: "reply" },
+    { from: "Client 1", to: "Storage", label: "write, token 33", kind: "fail" },
+    { note: "Storage has accepted 34, so it rejects 33. Without the check, both writes land." },
+  ]}
+  caption="The lock cannot stop a paused client. Only the resource, checking a number that only goes up, can."
+/>
+
+The check belongs in the resource, as a conditional write:
+
+```sql
+UPDATE billing_runs
+SET    status = 'charging', fence = :token
+WHERE  run_date = '2026-12-05'
+  AND  fence < :token;   -- 0 rows: a newer holder exists, stop now
+```
+
+An etcd revision or a ZooKeeper zxid from the moment you acquired the lock makes a suitable token, because the cluster only ever increases them. The hard part is the other end: the storage must check it. A payment provider's API or a third-party email service will not, which is why an external side effect also needs an idempotency key that the other side does honour.
+
+### The Redlock debate
+
+Redis's documentation describes Redlock, which acquires the same key on a majority of independent Redis nodes. Kleppmann's analysis argues it is unsafe for correctness: it produces no fencing token, and its safety depends on bounded process pauses, network delays and clock drift. Salvatore Sanfilippo (antirez), Redis's author, replied in "Is Redlock safe?" that a random unique token with check-and-set can play the fencing role and that the timing assumptions are reasonable in practice. The disagreement has not been resolved. The Redis page itself, as of late 2026, links both pieces, tells readers concerned with correctness to implement fencing tokens, and notes that Redis does not use a monotonic clock for key expiry.
+
+<Callout kind="decision">
+Ask what a double holder costs. If it only wastes work (two instances rebuild the same cache), a single Redis `SET NX PX` is fine. If it corrupts data or moves money, the resource must reject stale holders, whatever lock service you use. A consensus store gives you a usable token; it does not remove the need to check it.
+</Callout>
+
+## When you do not need consensus
+
+Most "only one may do this" problems are about one row in one database, and that database already agrees with itself. Its unique constraints and conditional writes are a decision made in one place, with no lease to expire.
+
+| You need | Simplest correct tool |
+| --- | --- |
+| A job runs once per day | Insert into `job_runs (job, run_date)` with a unique constraint; the loser gets a constraint violation |
+| One worker per task | `UPDATE tasks SET owner = :me WHERE id = :id AND owner IS NULL`, or `SELECT ... FOR UPDATE SKIP LOCKED` |
+| No lost update on a record | A version column and a compare-and-set |
+| One instance runs a long background loop | A lease in etcd, Kubernetes or Consul, plus fencing on every write it makes |
+| Agreement on membership or config across services | A consensus store |
+
+The first three rows cover most of what teams reach for a distributed lock to do. They hold up under a pause because the guard is evaluated at the moment of the write, by the database, not before it by the client. Reach for a consensus store when the thing being coordinated is not one database row: which instance owns a partition, which node is primary, what the cluster configuration is.
+
+## Failure modes
+
+**Two leaders acting at once.** A paused or partitioned holder acts after its lease expired. It looks like duplicate charges, duplicate emails or interleaved writes, always around a GC pause, deploy or network blip. Add fencing tokens checked by the resource, and make external calls idempotent.
+
+**Even or two-node clusters.** A two-node cluster loses writes when either node fails, and four nodes tolerate no more than three. It looks like a full outage from one node failing. Run three or five.
+
+**Quorum across distant regions.** Every write waits for the round trip to a majority, so lease renewals and leader elections slow down with distance. It looks like coordination latency tracking cross-region round trips. Keep the quorum inside one region unless you need it to survive the loss of a region, and price the latency if you do.
+
+**Lost quorum.** Lose a majority and the store refuses writes; leaders cannot renew and everything that depends on them stops. Alert on member health well before a majority is at risk, and rehearse restoring from a snapshot.
+
+**Elections from slow disks.** Followers that miss heartbeats because the leader's disk or CPU is saturated start elections, and the cluster flaps between leaders. etcd's tuning documentation ties heartbeat and election settings to disk and network latency. Give consensus nodes dedicated, fast disks and watch leader-change counts.
+
+**Ambiguous writes retried blindly.** A timed-out write is retried and applied twice. Make coordination writes compare-and-set so the retry fails harmlessly.
+
+## Checklist
+
+- [ ] Every "only one may do this" requirement is written down with what a double holder would cost.
+- [ ] Where a database constraint or conditional write can enforce it, that is what enforces it.
+- [ ] Consensus clusters have three or five members, in failure domains that fail independently.
+- [ ] Every lock or lease used for correctness yields a fencing token, and every resource it guards checks it.
+- [ ] Lease holders stop work before expiry, timed with a monotonic clock.
+- [ ] Reads that decide who acts are linearizable, not served from a possibly stale follower.
+- [ ] Writes to the coordination store are idempotent or compare-and-set, so retries after a timeout are safe.
+- [ ] Leader changes, member health and coordination latency are on a dashboard with alerts.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A team runs etcd on four nodes for extra safety. How many node failures can it survive while still accepting writes?",
+      options: ["Two, half the cluster", "One, the same as three nodes", "Three, as long as one node is up", "None, because four is even"],
+      answer: 1,
+      why: "Four nodes need a majority of three, so only one may fail, exactly as with three nodes. The fourth node adds a write acknowledgement and no extra tolerance.",
+    },
+    {
+      q: "A worker takes a lease-based lock from ZooKeeper, then pauses for longer than the lease. Another worker takes the lock. What stops the first worker's late write from corrupting the data?",
+      options: [
+        "ZooKeeper's consensus protocol",
+        "Checking that it still holds the lock just before writing",
+        "The storage rejecting a write whose fencing token is lower than one it has already seen",
+        "A shorter lease time",
+      ],
+      answer: 2,
+      why: "Consensus makes the lock service consistent, but the paused client does not know its lease ended. A check before the write can be followed by another pause. Only a guard evaluated at the resource at write time is safe.",
+    },
+    {
+      q: "A nightly report must be generated once per day across five instances. Which design is simplest and safe?",
+      options: [
+        "A Redlock lock over five Redis nodes",
+        "An etcd lease and leader election",
+        "Insert a row keyed by report date under a unique constraint before starting; the instance whose insert succeeds runs it",
+        "Have each instance sleep a random time and check whether the report exists",
+      ],
+      answer: 2,
+      why: "The database decides the winner atomically and the decision never expires. A lease-based lock adds expiry and pause problems for a job that only needs a single agreed row.",
+    },
+    {
+      q: "A Raft leader in a three-node cluster is cut off from both followers but keeps receiving client writes. What happens to them?",
+      options: [
+        "They commit locally and sync when the partition heals",
+        "They never commit; the client times out, and the other two nodes elect a new leader",
+        "The followers accept them once the partition heals because they came from the leader",
+        "The cluster splits into two leaders that both commit writes",
+      ],
+      answer: 1,
+      why: "Commit needs a majority, and one node alone is not one. Its uncommitted entries are overwritten when it rejoins and sees the higher term. The client's timeout means unknown, not failed, so the retry must be safe.",
+    },
+    {
+      q: "Two instances must not send the same marketing email twice, so a team adds a lock in a consensus store with fencing tokens. The email provider's API ignores the token. What is still needed?",
+      options: [
+        "Nothing; the fencing token makes it safe",
+        "A longer lease so the holder never pauses past it",
+        "An idempotency key the email provider honours, or a record in your own database checked with the token",
+        "Running the consensus store on five nodes",
+      ],
+      answer: 2,
+      why: "A fencing token only protects a resource that checks it. For a side effect at a third party, use its idempotency key, or gate the send on a conditional write in a store you control.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [In Search of an Understandable Consensus Algorithm](https://www.usenix.org/conference/atc14/technical-sessions/presentation/ongaro) (Ongaro and Ousterhout, USENIX ATC 2014). The Raft paper: terms, elections, replication and the safety argument.
+- [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) (Martin Kleppmann, 2016). The paused-client scenario, fencing tokens and the case against Redlock for correctness.
+- [Is Redlock safe?](http://antirez.com/news/101) (Salvatore Sanfilippo, 2016). The reply from Redis's author, worth reading alongside Kleppmann.
+- [Distributed Locks with Redis](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/), Redis documentation. Single-instance locks, Redlock, and the page's own notes on fencing and clocks.
+- [etcd FAQ](https://etcd.io/docs/v3.5/faq/). Cluster sizing, fault tolerance and why odd member counts.
+- [KIP-595: A Raft Protocol for the Metadata Quorum](https://cwiki.apache.org/confluence/display/KAFKA/KIP-595%3A+A+Raft+Protocol+for+the+Metadata+Quorum). How Kafka's KRaft controllers reach agreement without ZooKeeper.

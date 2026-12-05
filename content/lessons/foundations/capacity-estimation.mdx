@@ -1,0 +1,292 @@
+export const reviewed = "2026-12";
+
+The launch review for a new comments feature reaches the infrastructure slide, and the director asks two questions: how many instances, and how much storage in a year. The team's answer is "it autoscales". The review is rescheduled.
+
+Autoscaling changes how quickly capacity follows load. It does not tell you whether the database can hold three years of comments, whether the bandwidth bill is a rounding error or the largest line item, or whether the design needs a cache at all. Five minutes of arithmetic does, if the assumptions are written down where a reviewer can attack them.
+
+This lesson gives you the method in the order to run it, the conversions that make it fast, two complete estimates with every step shown, and the checks that tell you which assumption to go and measure.
+
+## The method, in order
+
+Every estimate runs the same chain. Each step feeds the next, so write each result down before moving on.
+
+| Step | Formula | What it decides |
+| --- | --- | --- |
+| 1. Requests per second | users * actions per user per day / 86,400 | Everything downstream |
+| 2. Peak | average * peak factor | Instance count, database limits |
+| 3. Read and write split | reads per second, writes per second, their ratio | Read-heavy or write-heavy design |
+| 4. Storage | writes per day * bytes per write * retention * replication | Database choice, partitioning |
+| 5. Bandwidth | requests per second * bytes per response | Network limits, egress cost, CDN |
+| 6. Machines | peak / (per-machine throughput * target utilisation) | Fleet size and cost |
+| 7. Cache | hot share of data * bytes, with overhead | Whether a cache fits in memory |
+
+Two rules keep it honest. **State every assumption as a labelled number** ("assume 50 reads per user per day") so a reviewer can replace it with a better one. **Round aggressively**: an estimate within a factor of two is doing its job, and three significant figures are false precision.
+
+The per-machine throughput in step 6 is the one number you should not guess. It comes from a load test of your own service at its latency target, because requests differ in cost. The Google SRE book's chapter on handling overload makes the same point: modelling capacity as queries per second alone misled Google's own teams, because requests vary in the resources they consume.
+
+## Conversions worth memorising
+
+These make the arithmetic fast enough to do in a meeting.
+
+| Quantity | Exact | Use in your head |
+| --- | --- | --- |
+| Seconds in a day | 86,400 | 10^5 (rates come out about 14% low) |
+| 1 million per day | 11.6 per second | About 12 per second |
+| 1 billion per month (30 days) | 386 per second | About 400 per second |
+| Seconds in a year | 31,536,000 | About 3 * 10^7 |
+| 2^10, 2^20, 2^30, 2^40 bytes | 1,024 to 1.1 * 10^12 | KB, MB, GB, TB as 10^3, 10^6, 10^9, 10^12 |
+| 1 Gbit/s | 125 MB/s | Divide bits by 8 for bytes |
+| Fixed-size fields | int64 and timestamp 8 B, UUID 16 B (36 B as text) | Row size from the schema |
+
+The 10^5 shortcut divides by a number 16% too large, so a rate computed with it is 86,400 / 100,000 = 0.864 of the true value. That is well inside the error of any assumption you feed it, but say which you used. The powers of two drift by 2.4% per step, so treating 2^40 as 10^12 is about 10% low, which again does not matter at estimate precision.
+
+## Worked estimate: a comments service
+
+A read-heavy product feature. Every number below is an assumption for this example; on a real project, the user and action counts come from product analytics and the per-instance throughput from a load test.
+
+```text
+Assumptions
+  daily active users          20 million
+  comment page views per user 50 per day   (one read request each)
+  comments posted per user    2 per day
+  peak factor                 3 * daily average
+  stored size per comment     1 KB including indexes
+  response size               20 comments * 1 KB = 20 KB
+  retention                   3 years, replication factor 3
+  one instance serves         2,000 requests per second at p99 target
+```
+
+Requests per second, average then peak:
+
+```text
+reads:  20 * 10^6 * 50 = 10^9 per day   / 86,400 = 11,600 per second
+writes: 20 * 10^6 * 2  = 4 * 10^7 per day / 86,400 = 460 per second
+peak reads  = 11,600 * 3 = about 35,000 per second
+peak writes = 460 * 3    = about 1,400 per second
+read to write ratio = 10^9 / (4 * 10^7) = 25 to 1
+```
+
+Storage, then bandwidth:
+
+```text
+per day:      4 * 10^7 comments * 1 KB = 40 GB
+3 years:      40 GB * 365 * 3 = about 44 TB
+replicated:   44 TB * 3 = about 130 TB
+peak egress:  35,000 * 20 KB = 700 MB/s = 5.6 Gbit/s
+peak ingress: 1,400 * 1 KB = 1.4 MB/s
+```
+
+Machines. Assume three availability zones, and require that losing one zone leaves enough capacity. The remaining two zones must carry everything, so each instance may run at no more than two thirds of its capacity at peak. Leave a little more room for bursts and target 60%:
+
+```text
+peak total = 35,000 + 1,400 = 36,400 requests per second
+instances  = 36,400 / (2,000 * 0.6) = 30.3, so 33 (11 per zone)
+check: lose a zone, 22 left: 36,400 / 22 = 1,650 per instance, under 2,000
+```
+
+Cache. Assume most reads go to posts from the last day, so the hot set is one day of comments, plus 50% for keys and data-structure overhead (an assumption; measure it in your cache):
+
+```text
+hot set = 40 GB * 1.5 = 60 GB
+at a hit ratio of 0.9, database reads = 35,000 * 0.1 = 3,500 per second
+```
+
+| Result | Value | What it tells you |
+| --- | --- | --- |
+| Peak reads | About 35,000 per second | Read-heavy: cache and replicas first |
+| Peak writes | About 1,400 per second | Comfortable for one primary; load test to confirm |
+| Storage, 3 years, replicated | About 130 TB | Plan partitioning or archiving before year two |
+| Peak egress | About 5.6 Gbit/s | A real line on the bill; compress responses |
+| App instances | 33 across 3 zones | Survives a zone loss at peak |
+| Cache | About 60 GB | Several cache nodes, not one |
+
+The surprise is usually storage. Requests per second look modest, but three years of comments, replicated, is past what most teams want on a single database server, so the partitioning plan belongs in this design, not the next one. The [partitioning lesson](/learn/data/partitioning-and-sharding) picks it up from there.
+
+## Worked estimate: device telemetry ingest
+
+A write-heavy system, where the shape of the estimate changes.
+
+```text
+Assumptions
+  devices                     2 million
+  one reading every           10 seconds per device
+  wire size per reading       200 B (JSON over HTTPS)
+  stored size per reading     50 B after time-series compression
+  raw retention               30 days, replication factor 3
+  hourly rollups kept         2 years
+  one ingest instance accepts 20,000 readings per second
+```
+
+Steady state:
+
+```text
+writes:      2 * 10^6 / 10 s = 200,000 per second
+ingress:     200,000 * 200 B = 40 MB/s = 320 Mbit/s
+per day:     200,000 * 86,400 = about 1.7 * 10^10 readings
+raw storage: 1.7 * 10^10 * 50 B = 864 GB per day
+30 days:     864 GB * 30 * 3 replicas = about 78 TB
+rollups:     2 * 10^6 * 24 per day * 50 B = 2.4 GB per day
+2 years:     2.4 GB * 730 * 3 replicas = about 5.3 TB
+```
+
+The peak factor here does not come from the daily cycle; devices report at a fixed rate. It comes from recovery. Assume a 10-minute network outage, after which every device uploads its buffered readings within 5 minutes:
+
+```text
+buffered per device = 10 min * 6 per minute = 60 readings
+backlog             = 2 * 10^6 * 60 = 1.2 * 10^8 readings
+over 5 minutes      = 1.2 * 10^8 / 300 s = 400,000 per second extra
+peak                = 200,000 + 400,000 = 600,000 per second
+```
+
+Sizing ingest instances for 600,000 a second means paying for three times the steady fleet to cover a few minutes after rare outages. The alternative is to accept writes into a durable queue and let consumers drain it:
+
+```text
+ingest instances (accept and enqueue): 600,000 / 20,000 = 30 at full load
+consumers sized for 300,000 per second, steady load 200,000
+spare = 100,000 per second
+drain = 1.2 * 10^8 / 10^5 = 1,200 s = 20 minutes of lag after an outage
+```
+
+The ingest tier, which only validates and enqueues, still needs to absorb the burst, but writing to a queue is far cheaper per reading than writing to the time-series store. Twenty minutes of lag after an outage is a product decision; write it down and get it agreed. The [queues and streams lesson](/learn/distributed/queues-and-streams) covers sizing consumers so lag does not grow.
+
+| Result | Value | What it tells you |
+| --- | --- | --- |
+| Steady writes | 200,000 per second | Write-heavy: batch, append, partition by device |
+| Recovery peak | 600,000 per second | Buffer in a queue instead of sizing the store for it |
+| Ingress | 320 Mbit/s steady | Modest; cost is in storage, not network |
+| Raw storage, 30 days, replicated | About 78 TB | Retention is the main cost lever |
+| Rollups, 2 years, replicated | About 5.3 TB | Cheap only because they are hourly |
+| Catch-up lag after outage | About 20 minutes | A product decision, not an accident |
+
+No cache appears in this estimate. Nothing is read back at anywhere near the write rate, so a cache would add cost and a failure mode for no benefit.
+
+<ArchDiagram
+  title="Comments service sized from the estimate"
+  nodes={[
+    { id: "client", label: "App", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "36,400 req/s peak" },
+    { id: "api", label: "Comments API", kind: "service", col: 3, row: 2, note: "33 instances, 60%" },
+    { id: "cache", label: "Redis cluster", kind: "cache", col: 4, row: 1, note: "60 GB hot set" },
+    { id: "db", label: "Comments DB", kind: "database", col: 4, row: 3, note: "130 TB in 3 years" },
+  ]}
+  edges={[
+    { from: "client", to: "lb", label: "5.6 Gb/s", both: true },
+    { from: "lb", to: "api", label: "HTTP", both: true },
+    { from: "api", to: "cache", label: "35,000 get/s", via: "v", both: true },
+    { from: "api", to: "db", label: "3,500 read/s", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Read, cache hit", text: "Nine reads in ten stop at Redis. The cache size came from one day of comments, the assumed hot set.", path: ["client", "lb", "api", "cache"] },
+    { title: "Read, cache miss", text: "The other tenth reaches the database: about 3,500 reads a second at peak. If the hit ratio falls to 0.5, that becomes 17,500, so the hit ratio assumption is one to measure early.", path: ["client", "lb", "api", "cache", "api", "db"] },
+    { title: "Write", text: "About 1,400 writes a second at peak. Small in rate, but each one adds to the 130 TB that drives the partitioning plan.", path: ["client", "lb", "api", "db"] },
+    { title: "A zone fails", text: "A third of the instances disappear. The other 22 carry about 1,650 requests a second each, under the measured 2,000, because the fleet was sized at 60% utilisation.", path: ["client", "lb", "api"] },
+  ]}
+  caption="Every note on the drawing is a line of arithmetic from the estimate; change an assumption and the notes change with it."
+/>
+
+## Sanity checks and the assumptions that dominate
+
+An estimate is only as good as its largest assumption. Three checks catch most mistakes.
+
+**Compare with something you know.** If the existing site serves 5,000 requests a second at peak and your new feature claims 35,000, either it is seven times more popular than everything else or an assumption is wrong. Per-user numbers are the usual culprit: 50 comment page views a day is plausible for a heavy user and high for an average one.
+
+**Find what multiplies what.** Each result is a product of a few assumptions, and some appear in only one result. That tells you where to spend measurement effort.
+
+| Assumption | Moves | Comments service | Telemetry ingest |
+| --- | --- | --- | --- |
+| Users or devices | Everything, linearly | Measure from analytics | Known from the fleet |
+| Peak factor | Instances, not storage | Read from today's traffic graph | Set by outage recovery, not the daily cycle |
+| Retention and replication | Storage only, multiplied | 3 years * 3 replicas = 9 times a year of data | Rollup granularity can swing it 60 times |
+| Response size | Bandwidth and egress cost | Page size and compression | Small; not the driver |
+| Per-instance throughput | Instances, inversely | Load test it | Load test it |
+
+The telemetry row for rollups is worth seeing once. Keeping 1-minute rollups instead of hourly ones for two years multiplies rollup storage by 60, from about 5.3 TB to about 320 TB, which is four times the raw data. One line in a product requirement moved the largest number in the design.
+
+**Check the units.** Bits against bytes (network is quoted in bits, storage in bytes) and per-second against per-day are the two most common slips. Write the unit on every line, as the worked examples do.
+
+<Lab id="capacity">Enter the comments service assumptions, then double the peak factor, the retention and the response size one at a time, and note which result each one moves.</Lab>
+
+Once the numbers exist, the estimate does its real job: it tells you which part of the design matters. Read-heavy at 25 to 1 says cache. 130 TB says partition. A 600,000-a-second recovery burst says queue. The [availability lesson](/learn/foundations/availability-math) uses the same zone arithmetic to decide how much redundancy to buy, and the [URL shortener case study](/case-studies/url-shortener) runs a full estimate end to end.
+
+## Failure modes
+
+**Sizing for the average.** The fleet handles the daily mean and falls over every evening. Fix: always multiply by a peak factor read from real traffic, and say what it is.
+
+**Forgetting the multipliers on storage.** The estimate counts one copy of the row and no indexes. The real footprint is several times larger: three replicas alone triple it. Fix: include replication, indexes and retention explicitly, as separate lines.
+
+**Recovery bursts left out.** A fleet sized for steady state collapses when every client reconnects and retries after an outage, which keeps the outage going. Fix: estimate the backlog after a plausible outage and either size for it or buffer it in a queue.
+
+**Guessed per-instance throughput.** The machine count rests on "one instance does about 5,000 a second" from a blog post. Fix: load test your own service at its latency target, and treat the number as provisional until you have.
+
+**No headroom for a zone.** The fleet runs at 90% at peak and loses a third of its capacity with one zone. Fix: target utilisation below (zones - 1) / zones at peak, minus room for bursts.
+
+**False precision.** The estimate says 31,284 requests a second and the team argues about the last digits. Fix: one or two significant figures, and argue about the assumptions instead.
+
+## Checklist
+
+- [ ] Every assumption is a labelled number a reviewer can replace.
+- [ ] Peak, not average, drives the instance count, and the peak factor's source is named.
+- [ ] Reads and writes are estimated separately, with their ratio.
+- [ ] Storage includes retention, replication and index overhead as separate lines.
+- [ ] Bandwidth is stated in both bits and bytes per second.
+- [ ] Per-instance throughput comes from a load test of this service.
+- [ ] The fleet survives the loss of one zone at peak.
+- [ ] Recovery after an outage (reconnects, retries, backlog) is estimated.
+- [ ] The two or three assumptions that dominate are named, with a plan to measure them.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A feature expects 30 million actions a day. Roughly what average rate is that?",
+      options: ["About 35 per second", "About 350 per second", "About 3,500 per second", "About 30,000 per second"],
+      answer: 1,
+      why: "30 * 10^6 / 10^5 = 300, and the exact 86,400 gives about 347. Getting 3,500 means dividing by 8,640, a misplaced zero that the 10^5 shortcut makes easy to spot.",
+    },
+    {
+      q: "Peak load is 24,000 requests a second, one instance handles 2,000 at its latency target, and the service runs in three zones. How many instances do you provision?",
+      options: [
+        "12, the peak divided by per-instance throughput",
+        "18, so that two zones can carry the full peak",
+        "36, double for safety",
+      ],
+      answer: 1,
+      why: "Losing one zone must leave enough capacity: 24,000 / 2,000 = 12 needed after the loss, so 6 per zone across three zones is 18, before any burst headroom. Twelve leaves no room for a zone loss, and blanket doubling has no reasoning behind it.",
+    },
+    {
+      q: "A reviewer asks for one-minute rollups to be kept for two years instead of hourly ones. In the telemetry estimate, what happens?",
+      options: [
+        "Rollup storage rises about 60 times and becomes larger than the raw data",
+        "Nothing significant, because rollups are small",
+        "Write throughput rises 60 times",
+        "Ingress bandwidth rises 60 times",
+      ],
+      answer: 0,
+      why: "There are 60 one-minute rollups per hourly one, so 5.3 TB becomes about 320 TB, four times the 78 TB of raw data. Writes and ingress come from the devices and are unchanged.",
+    },
+    {
+      q: "2 million devices buffer 60 readings each during an outage and reconnect over 5 minutes. Consumers process 300,000 readings a second against a steady load of 200,000. About how long until they catch up?",
+      options: ["About 5 minutes", "About 20 minutes", "About 2 hours", "They never catch up"],
+      answer: 1,
+      why: "The backlog is 1.2 * 10^8 readings and the spare capacity is 100,000 a second, so 1,200 seconds. Five minutes is how long the devices take to send it, not how long consumers take to process it.",
+    },
+    {
+      q: "An estimate gives 900 MB/s of peak egress. The network team says the link is 10 Gbit/s and asks whether it fits. What do you say?",
+      options: [
+        "It fits easily: 900 is far below 10,000",
+        "It fits but with little room: 900 MB/s is 7.2 Gbit/s, about 72% of the link",
+        "It does not fit: 900 MB/s is 90 Gbit/s",
+      ],
+      answer: 1,
+      why: "Multiply bytes by 8 to get bits: 7.2 Gbit/s. Comparing 900 MB with 10,000 Mbit mixes units; the 90 Gbit/s answer multiplies by 100 instead of 8.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Designs, Lessons and Advice from Building Large Distributed Systems](https://www.cs.cornell.edu/projects/ladis2009/talks/dean-keynote-ladis2009.pdf) (Jeff Dean, LADIS 2009 keynote). The latency table and worked back-of-envelope calculations that made the technique standard.
+- [Handling Overload](https://sre.google/sre-book/handling-overload/), Google SRE book. Why requests per second is an imperfect capacity model and how Google accounts for per-request cost.
+- [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/), Google SRE book. Pairs capacity planning with load testing to find where a service fails, and covers the overload that follows a loss of capacity.
+- [The USE Method](https://www.brendangregg.com/usemethod.html), Brendan Gregg. Utilisation, saturation and errors per resource: how to check the per-machine figure your estimate rests on.

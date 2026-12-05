@@ -1,0 +1,258 @@
+export const reviewed = "2026-12";
+
+Your team is building a device telemetry service. Each of 200,000 devices reports every 4 seconds, so the database must absorb 50,000 small inserts a second, around the clock. Reads are rare by comparison: a dashboard asks for one device's last hour. Half the team wants Postgres because everyone knows it. The other half wants Cassandra because "it is built for writes".
+
+Both camps are arguing about the same thing without naming it. Underneath the query language, every database has a storage engine that decides how a row becomes bytes on disk, and almost every engine in production is one of two designs: a B-tree that updates pages in place, or a log-structured merge tree (LSM) that only ever appends. Each design makes some workloads cheap and quietly punishes others.
+
+This lesson gives you a working model of both, the three costs they trade against each other, and the durability settings that decide what a crash takes with it. By the end you should be able to predict which engine a workload will hurt before you load-test it.
+
+## Every engine starts with a log
+
+A database promises that once it says "committed", the change survives a crash. Writing the changed data pages to their final place on disk before answering would make that promise expensive: a single-row update touches a table page and one page per index, scattered across the disk, and each write must be forced to stable storage with `fsync`.
+
+So every serious engine writes a **write-ahead log** first. The rule, as the PostgreSQL documentation states it, is that changes to data files may be written only after the log records describing them have been flushed to permanent storage. The commit then costs one sequential append and one flush of the log. The data pages are changed in memory and written back later, in bulk. After a crash, the engine replays the log from the last checkpoint and redoes whatever had not reached the data files.
+
+Three consequences matter in practice:
+
+- **Commits batch.** One flush of the log can cover many transactions that committed at the same moment (group commit), which is why commit throughput rises with concurrency even on one disk.
+- **Checkpoints bound recovery.** A checkpoint writes all dirty pages back so the log before it can be discarded. Infrequent checkpoints mean less background writing but a longer replay after a crash.
+- **The log is also the replication stream.** Replicas in Postgres and MySQL are fed from it, which is why [replication](/learn/data/replication) and durability settings are configured side by side.
+
+Whether "committed" really means "on disk" is a setting, and the defaults differ by system. Checked against current documentation as of late 2026:
+
+| System | Setting and default | What a power failure can take |
+| --- | --- | --- |
+| Postgres | `synchronous_commit = on` | Nothing acknowledged |
+| Postgres | `synchronous_commit = off` | Recent commits, at most three times `wal_writer_delay` (600 ms at the 200 ms default); the database stays consistent |
+| Postgres | `fsync = off` | Possibly the whole cluster: the docs warn of unrecoverable corruption |
+| MySQL InnoDB | `innodb_flush_log_at_trx_commit = 1` | Nothing acknowledged |
+| MySQL InnoDB | `innodb_flush_log_at_trx_commit = 2` | About one second of commits on an OS crash or power loss |
+| Cassandra | `commitlog_sync: periodic`, 10,000 ms | Writes acknowledged since the last sync on that node |
+| RocksDB | `WriteOptions.sync = false` | The last few writes on a machine crash; none on a process crash |
+
+<Callout kind="production">
+Cassandra's default acknowledges a write before the commit log is synced, and relies on the same write landing on several replicas to survive one node losing power. That is a reasonable trade for a replicated cluster and a bad one for a single node. Know which assumption your system's default makes before you copy a config from another team.
+</Callout>
+
+## B-trees: pages updated in place
+
+A B-tree stores sorted keys in fixed-size pages: 8 KB in Postgres, 16 KB by default in InnoDB. Internal pages hold keys and pointers to child pages; leaf pages hold the keys and either the row or a pointer to it. A lookup reads one page per level from the root down.
+
+The fan-out is what makes this cheap. A worked example, with the entry size as an assumption:
+
+```text
+assume 8 KB pages and about 40 bytes per index entry
+entries per page  ~ 8,192 / 40  ~ 200
+
+levels   leaf entries reachable
+3        200^3 = 8 million
+4        200^4 = 1.6 billion
+
+internal pages for 4 levels = 1 + 200 + 40,000 ~ 40,200 pages ~ 330 MB
+```
+
+Those internal pages are read on every lookup, so they stay in the buffer cache. A point lookup in a 1.6-billion-row index costs about one disk read: the leaf.
+
+**Updates happen in place.** Changing a row means loading its page into memory, modifying it, writing a log record and marking the page dirty. A checkpoint writes the page back later. InnoDB keeps rows inside the primary-key B-tree (the clustered index) and updates them there, keeping the old version in an undo log for concurrent readers. Postgres is different: the table itself (the heap) is not a B-tree, and an update writes a new row version and leaves the old one for `VACUUM` to remove. When no indexed column changes and the page has room, Postgres makes it a heap-only tuple (HOT) update and adds no new index entries; otherwise every index on the table gets a new entry.
+
+**Pages split when they fill.** Inserting into a full leaf splits it into two half-full pages and adds a pointer to the parent, which can itself split. Where inserts land decides how often that happens. The InnoDB documentation puts numbers on it: inserted in sequential order, index pages end up about 15/16 full; inserted in random order, they range from 1/2 to 15/16 full. Random keys mean more pages for the same data, a working set spread across the whole index, and more dirty pages to write back. This is why primary key choice matters, which [schema design and indexes](/learn/data/schema-and-indexes) covers in detail.
+
+The write cost of a B-tree depends on locality. Change one 100-byte row on a page nobody else touches before the next checkpoint, and the engine writes the 8 KB page back for it. Postgres also logs a full image of each page on its first change after a checkpoint (`full_page_writes = on`, the default) to survive torn writes. That one change can cost 16 KB of physical writes, about 160 times the logical change. A hundred updates to rows on the same page share that cost.
+
+## LSM trees: append, flush, compact
+
+An LSM tree never modifies data on disk. The design comes from O'Neil and colleagues' 1996 paper and is what Bigtable, LevelDB, RocksDB and Cassandra build on; the Cassandra documentation describes its storage engine as based on LSM trees.
+
+<ArchDiagram
+  title="LSM write and read paths"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "engine", label: "Storage engine", kind: "service", col: 2, row: 2 },
+    { id: "wal", label: "Write-ahead log", kind: "storage", col: 2, row: 1, note: "sequential append" },
+    { id: "mem", label: "Memtable", kind: "cache", col: 3, row: 2, note: "sorted, in memory" },
+    { id: "l0", label: "L0 SSTables", kind: "storage", col: 4, row: 2, note: "bloom filter per file" },
+    { id: "ln", label: "L1 to Ln SSTables", kind: "storage", col: 4, row: 4, note: "sorted runs" },
+    { id: "compact", label: "Compaction", kind: "worker", col: 5, row: 3, note: "merge, drop old" },
+  ]}
+  edges={[
+    { from: "client", to: "engine", label: "put, get", both: true },
+    { from: "engine", to: "wal", label: "append" },
+    { from: "engine", to: "mem", label: "insert", both: true },
+    { from: "mem", to: "l0", label: "flush" },
+    { from: "l0", to: "ln", label: "older data" },
+    { from: "l0", to: "compact", label: "read runs" },
+    { from: "compact", to: "ln", label: "write merged", via: "v" },
+  ]}
+  steps={[
+    { title: "Write", text: "The engine appends the change to the log, inserts it into the sorted memtable and acknowledges. No data page is read or rewritten, which is why writes stay cheap even with random keys.", path: ["client", "engine", "wal", "engine", "mem"] },
+    { title: "Read a recent key", text: "The memtable holds the newest version of every recently written key, so a read of fresh data never touches disk.", path: ["client", "engine", "mem"] },
+    { title: "Read an old key", text: "A memtable miss falls through to the SSTables, newest first. Each file's bloom filter is checked in memory and most files are skipped; without filters, every level would cost a disk read.", path: ["client", "engine", "mem", "l0", "ln"] },
+    { title: "Flush and compact", text: "A full memtable is written out as an immutable SSTable. Compaction later merges SSTables, keeps the newest version of each key and drops overwritten values and expired tombstones.", path: ["mem", "l0", "compact", "ln"] },
+  ]}
+  caption="Writes only append. Reads pay for that by looking in several places, and compaction runs in the background to keep the number of places small."
+/>
+
+The pieces:
+
+- **Memtable.** An in-memory sorted structure (a skip list by default in RocksDB). When it reaches its size limit it becomes immutable, a new one takes writes, and the old one is flushed.
+- **SSTable.** A sorted string table: an immutable file of key-sorted entries with a block index. Level 0 files come straight from flushes, so their key ranges overlap.
+- **Deletes** are written as tombstones, markers that shadow older values until compaction drops both.
+- **Bloom filters** answer "is this key possibly in this file?" in memory. The RocksDB wiki gives about 10 bits per key for roughly a 1% false-positive rate. They are opt-in in RocksDB (set a filter policy); Cassandra builds them by default with a false-positive chance of 0.01, or 0.1 for levelled tables.
+
+### Levelled versus size-tiered compaction
+
+Compaction strategy is the biggest tuning decision in an LSM store, because it sets where the costs land.
+
+| Strategy | How it merges | Wins | Pays |
+| --- | --- | --- | --- |
+| Levelled (RocksDB default, Cassandra LCS) | Each level is one sorted run about 10 times larger than the last; data moves down one level at a time | Few files per read, low space overhead | Rewrites each byte many times |
+| Size-tiered (RocksDB universal, Cassandra STCS) | Several runs of similar size per tier merge into one larger run | Each byte rewritten once per tier | More runs to check per read, up to double the disk during a large merge |
+
+As of Cassandra 5.0, STCS is still the default and the documentation recommends the Unified Compaction Strategy for new workloads; check the docs for your version before choosing.
+
+## Read, write and space amplification
+
+Three ratios describe what an engine costs you, and no design minimises all three.
+
+- **Write amplification**: bytes written to disk per byte of logical change. It eats disk bandwidth and wears SSDs.
+- **Read amplification**: disk reads per logical read. It sets point-lookup and scan latency.
+- **Space amplification**: bytes on disk per byte of live data. It sets your storage bill and how full a disk can safely get.
+
+The RocksDB wiki states the trade directly: levelled compaction minimises space amplification at the cost of read and write amplification, and tiered (universal) compaction minimises write amplification at the cost of read and space amplification. The arithmetic behind that, as an illustrative model with a size ratio of 10 and four levels below L0:
+
+```text
+levelled, worst case: per-level rewrite up to the fan-out (10)
+  write amp ~ 1 (log) + 1 (flush) + 4 levels x 10 = 42
+  space amp ~ 1 + 0.1 + 0.01 + 0.001 ~ 1.11   (last level holds ~90%)
+
+tiered: each byte rewritten about once per tier
+  write amp ~ 1 + 1 + 4 = 6
+  space amp up to ~2 while a merge of all data writes its new copy
+
+point lookup for a key that does not exist, bloom filters at 1%:
+  expected wasted reads ~ files checked x 0.01
+```
+
+Real figures are usually below the worst case. The point is the shape: you choose which of the three to spend.
+
+| | B-tree | LSM, levelled | LSM, size-tiered |
+| --- | --- | --- | --- |
+| Write amplification | Page-sized writes for small changes; low when updates cluster | High | Lowest |
+| Read amplification | About one leaf read per lookup | Low with bloom filters | Higher, more runs per read |
+| Space amplification | Free space in split pages, dead versions until vacuum | Lowest | Highest, transiently |
+| Range scans | Contiguous leaf pages | Merge across levels | Merge across many runs |
+
+<Callout kind="decision">
+Ask what dominates: random-key writes, or reads and range scans. A sustained stream of inserts with keys you do not control favours an LSM. Mixed transactional work with range queries, secondary indexes and updates to existing rows favours a B-tree. Most services are the second kind, which is why a relational B-tree store is the right default and an LSM store is a choice you should be able to justify with a write rate.
+</Callout>
+
+## Which workloads each engine punishes
+
+Postgres and MySQL InnoDB are B-tree engines. RocksDB, LevelDB and Cassandra are LSM engines, and RocksDB is embedded as the storage layer of other databases. Knowing which is underneath tells you where to look when a workload goes bad.
+
+| Workload | B-tree (Postgres, InnoDB) | LSM (RocksDB, Cassandra) |
+| --- | --- | --- |
+| High insert rate, random keys | Random leaf pages dirtied across the index; cache misses once it outgrows memory | Absorbed by the memtable and sequential flushes |
+| Frequent updates to the same rows | Cheap in InnoDB; in Postgres, dead versions until vacuum | Every update is a new version until compaction |
+| Insert then delete, queue-style | Space reused after vacuum | Tombstones pile up and slow scans until compacted |
+| Lookups of keys that do not exist | One descent | Cheap only with bloom filters |
+| Short range scans | Excellent | Acceptable, worse with many runs |
+| Steady latency under constant writes | Checkpoint write bursts | Compaction competing for disk, write stalls |
+
+Back to the telemetry service. 50,000 inserts a second keyed by device and time, read back as one device's recent range, is close to the LSM sweet spot. It is also within reach of Postgres if the key puts new rows at the right edge of the index (time first within a partition) instead of scattering them. The engine choice and the key design are one decision. The [metrics platform case study](/case-studies/metrics-platform) works through the same trade at larger scale.
+
+## Failure modes
+
+**Compaction debt and write stalls.** Writes arrive faster than compaction can merge. Level 0 files accumulate, reads slow down because there are more files to check, and RocksDB eventually throttles or stops writes; its log says so plainly, for example "Stopping writes because we have 20 level-0 files". Fix it by giving compaction more threads and I/O, smoothing bulk loads, or switching to a strategy with lower write amplification.
+
+**Tombstone pile-up.** A table used as a queue inserts and deletes the same keys constantly. Each read scans through thousands of tombstones that compaction has not yet dropped, and latency climbs while the data size looks small. Fix the data model so deletes are rare, or partition by time so whole files expire together.
+
+**Disk full during compaction.** A size-tiered merge needs room for its output before it deletes its inputs. A node at 60% disk can fail a large compaction and then degrade further. Alert on free space with headroom for your strategy, not on a fixed 90%.
+
+**Random-key B-tree slowdown.** A Postgres or InnoDB table with random UUID primary keys inserts quickly until the index outgrows memory, then every insert reads and dirties a random leaf page. Throughput drops with no change in traffic. Use time-ordered keys, covered in [schema design and indexes](/learn/data/schema-and-indexes).
+
+**Durability turned off by accident.** Someone sets `fsync = off` to speed up a migration and the setting survives into production, or a RocksDB caller sets `disableWAL`. Nothing goes wrong until a power failure. Treat durability settings as reviewed configuration, and check them in every environment.
+
+<Callout kind="failure">
+Some disks and virtual volumes acknowledge a flush before the data is on stable media, using a volatile write cache. Every setting in the durability table assumes the flush is honest. If you run your own hardware, confirm the write cache is battery- or capacitor-backed or disabled.
+</Callout>
+
+## Checklist
+
+- [ ] You can name the storage engine under every datastore in the design, and whether it is a B-tree or an LSM.
+- [ ] The durability setting for each store is written down, and someone has decided what a power failure may lose.
+- [ ] `fsync` and full-page writes are on in every Postgres environment that holds data you cannot rebuild.
+- [ ] Write-heavy tables use keys that insert near the right edge of the index, or the store is an LSM.
+- [ ] For LSM stores, the compaction strategy was chosen against the read, write and space trade, not left at the default without thought.
+- [ ] Bloom filters are enabled for LSM tables that serve point lookups, including lookups of missing keys.
+- [ ] Disk alerts leave headroom for the largest compaction or vacuum you expect.
+- [ ] Pending compaction, level 0 file count or dead tuple counts are on a dashboard.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "To speed up a bulk import into Postgres, an engineer sets synchronous_commit = off for that session. The server loses power halfway. What is the worst outcome?",
+      options: [
+        "The database may be corrupted and need restoring from backup",
+        "The last fraction of a second of acknowledged commits is lost, but the database is consistent",
+        "Nothing is lost, because the WAL is still written",
+        "The replicas diverge from the primary permanently",
+      ],
+      answer: 1,
+      why: "With synchronous_commit off, commits return before the WAL flush, so up to three times wal_writer_delay of recent commits can vanish, as if they had aborted cleanly. Corruption is the risk of fsync = off, which skips the flush entirely.",
+    },
+    {
+      q: "A RocksDB-backed service shows write latency jumping to seconds during a nightly bulk load. The log says writes are stopping because of too many level-0 files. What is happening?",
+      options: [
+        "The memtable is too large and flushes take too long",
+        "Bloom filters are missing, so writes read every file",
+        "Compaction cannot keep up with the ingest rate, so RocksDB throttles writes until it catches up",
+        "The WAL disk is full",
+      ],
+      answer: 2,
+      why: "Level 0 files come from flushes and are merged by compaction. When they pile up past the stop trigger, RocksDB halts writes to let compaction catch up. More compaction resources or a smoother load fixes it; bloom filters affect reads, not writes.",
+    },
+    {
+      q: "A Postgres table with a random UUIDv4 primary key handled 8,000 inserts a second for months. As it grew past the memory size, inserts slowed to a third of that with no traffic change. What is the most likely cause?",
+      options: [
+        "Each insert now lands on a random index leaf that is probably not cached, so it reads and dirties a page from disk",
+        "The WAL has grown too large to append quickly",
+        "Postgres switched the index to a hash index automatically",
+        "Autovacuum is blocking inserts with table locks",
+      ],
+      answer: 0,
+      why: "Random keys spread inserts across every leaf page. While the index fits in memory that is cheap; once it does not, most inserts need a disk read and leave a dirty page to write back. Time-ordered keys keep inserts on the right edge, which stays cached.",
+    },
+    {
+      q: "A Cassandra table stores jobs: insert when created, delete when done. After a month, reads of pending jobs take hundreds of milliseconds though only a few thousand rows are live. Why?",
+      options: [
+        "Bloom filters have saturated and return true for every file",
+        "Reads must skip over large numbers of tombstones that compaction has not yet removed",
+        "The commit log is replaying on every read",
+        "Size-tiered compaction keeps the data in a single file",
+      ],
+      answer: 1,
+      why: "Deletes in an LSM are tombstones that live until compaction drops them. A queue pattern creates them constantly, and range reads walk through them. Model the queue so deletes are rare, or use a store built for queues.",
+    },
+    {
+      q: "You must pick a compaction strategy for an LSM table whose disks are expensive and nearly full, read-heavy with occasional updates. Which fits?",
+      options: [
+        "Size-tiered, because it writes each byte the fewest times",
+        "Levelled, because it keeps space amplification and files per read lowest",
+        "Either, because compaction strategy only affects write throughput",
+      ],
+      answer: 1,
+      why: "Levelled compaction keeps one sorted run per level, so space overhead is around 10% and reads check few files. Size-tiered saves write bandwidth but can need close to double the space during a large merge, which a nearly full disk cannot give.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [The Log-Structured Merge-Tree](https://www.cs.umb.edu/~poneil/lsmtree.pdf) (O'Neil, Cheng, Gawlick and O'Neil, Acta Informatica, 1996). The original LSM design and its cost argument against B-trees.
+- [Write-Ahead Logging](https://www.postgresql.org/docs/current/wal-intro.html), PostgreSQL documentation. The WAL rule, group commit and why data pages need not be flushed at commit.
+- [Compaction](https://github.com/facebook/rocksdb/wiki/Compaction), RocksDB wiki. Levelled, universal and FIFO compaction and the amplification each one trades.
+- [Storage engine](https://cassandra.apache.org/doc/latest/cassandra/architecture/storage-engine.html), Apache Cassandra documentation. Commit log, memtables and SSTables as Cassandra implements them.
+- [The physical structure of an InnoDB index](https://dev.mysql.com/doc/refman/8.4/en/innodb-physical-structure.html), MySQL documentation. Page size, fill and how insert order changes page fullness.

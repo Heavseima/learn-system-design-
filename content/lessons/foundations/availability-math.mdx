@@ -1,0 +1,254 @@
+export const reviewed = "2026-12";
+
+Sales wants to promise 99.9% availability for checkout in the enterprise contract. Checkout runs behind a load balancer and synchronously calls an auth service, Postgres, an inventory service and a payment provider. Every one of those components is healthy most of the time, and every team that owns one reports three nines or better.
+
+Multiply them together and checkout can promise about 99.69%: more than two hours of failed requests a month, against a contract allowance of 43 minutes. Nobody did anything wrong. The arithmetic of dependencies is simply harsher than intuition, and it is better to discover that in a design review than in a breach of contract.
+
+This lesson gives you that arithmetic: what availability measures, how dependencies combine, where redundancy helps and where it quietly does not, and which levers actually move the number.
+
+## What the nines mean in minutes
+
+Availability is the fraction of time, or of requests, in which the service did its job. Google's SRE book describes both forms: **time-based** (uptime divided by total time) and **request-based** (successful requests divided by all requests over a window). Request-based is usually the better fit for a busy API, because a 1% error rate for an hour is a partial outage that a binary up or down measure misses.
+
+Either way, the useful conversion is from nines to allowed downtime:
+
+```text
+allowed downtime = (1 - availability) * period
+
+99.9%  over 30 days: 0.001  * 43,200 min = 43.2 min
+99.99% over a year:  0.0001 * 525,600 min = 52.6 min
+```
+
+| Availability | Per year | Per 30 days | Per week |
+| --- | --- | --- | --- |
+| 99% | 87.6 h | 7.2 h | 1.7 h |
+| 99.5% | 43.8 h | 3.6 h | 50.4 min |
+| 99.9% | 8.8 h | 43.2 min | 10.1 min |
+| 99.95% | 4.4 h | 21.6 min | 5.0 min |
+| 99.99% | 52.6 min | 4.3 min | 1.0 min |
+| 99.999% | 5.3 min | 26 s | 6 s |
+
+Read the last two rows against your incident process. At 99.99%, one incident that takes 15 minutes to page someone, five to diagnose and ten to roll back spends seven months of budget. Four nines is an engineering programme with automated detection and rollback, not a target you write into a contract to sound serious.
+
+## Serial dependencies multiply
+
+If a request needs every component on its path to work, and failures are independent, the request succeeds only when all of them do. Availabilities multiply:
+
+```text
+A_path = A_1 * A_2 * ... * A_n
+
+Five components at 99.9% each:  0.999^5 = 0.99501, about 99.5%
+```
+
+For small unavailabilities there is a shortcut: **add the downtime**. Five components that each fail 0.1% of the time fail the path about 0.5% of the time. Each hard dependency spends a slice of your budget, and the path can never be better than its worst member.
+
+This is why the Google paper "The Calculus of Service Availability" (Treynor, Dahlin, Rau and Beyer, ACM Queue, 2017) states a rule of thumb used inside Google: critical dependencies should offer **one more nine** than the service that depends on them. A 99.9% service wants 99.99% dependencies, because it has several of them and its own bugs as well.
+
+## Parallel redundancy, and the assumption that breaks it
+
+If any one of `n` replicas can serve the request, the request fails only when all of them fail at once:
+
+```text
+A_parallel = 1 - (1 - A)^n
+
+Two replicas at 99% each:   1 - 0.01^2  = 0.9999, four nines
+Two replicas at 99.9% each: 1 - 0.001^2 = 0.999999, six nines
+```
+
+That jump is why redundancy is the standard answer. It is also the most over-trusted formula in system design, because it assumes the replicas fail **independently**. Real replicas share things: a zone, a power feed, a network path, a deploy pipeline, a configuration push, a certificate that expires on both at the same minute, and a bug that crashes both on the same input.
+
+Model the shared part as a serial component. Two replicas at 99.9% that both sit in one zone you assume to be 99.95% available give `0.9995 * 0.999999`, which is about 99.95%. The pair is capped by what it shares. The same paper makes the point with three copies at 99.9%: theoretically nine nines, but since correlation is never zero, in practice "nowhere close".
+
+<Callout kind="rule">
+Before you count a redundant pair as two nines better, list what the two copies share: zone, region, deploy, config, dependency, code. Each shared item is a serial component in front of the pair. Rolling deploys and staged config pushes exist to stop your own changes being the correlated failure.
+</Callout>
+
+## Keep the SLI, SLO and SLA apart
+
+These three words get used interchangeably. They are different things owned by different people.
+
+An **SLI** (service level indicator) is the measurement: for example, the proportion of checkout requests that returned a non-5xx response in under 2 seconds, measured at the load balancer.
+
+An **SLO** (service level objective) is your internal target for that SLI over a window: 99.9% over 28 days. Engineering owns it, and the gap between 100% and the SLO is the error budget that decides whether you ship features or fix reliability.
+
+An **SLA** (service level agreement) is the contract: what you promise a customer and what you pay, usually as service credits, when you miss. Sales and legal own it, and it should be looser than the SLO so that you find out you are in trouble before the customer can claim money.
+
+The mechanics of choosing SLIs and running on error budgets are in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets). For this lesson, the point is that an SLA is only honest if the dependency arithmetic supports the SLO beneath it.
+
+## A worked example: what checkout can promise
+
+Here is the opening checkout path with assumed figures for each component. Treat them as illustrative: in a real review, take each from that component's measured SLI, not from its owner's memory.
+
+| Component | Assumed availability | Unavailability |
+| --- | --- | --- |
+| Load balancer | 99.99% | 0.01% |
+| Checkout service itself | 99.95% | 0.05% |
+| Auth service | 99.95% | 0.05% |
+| Postgres | 99.95% | 0.05% |
+| Inventory service | 99.95% | 0.05% |
+| Payment provider | 99.9% | 0.10% |
+| **Path, all hard** | **99.69%** | **0.31%, about 134 min per 30 days** |
+
+```text
+0.9999 * 0.9995^4 * 0.999 = 0.99690
+(1 - 0.99690) * 43,200 min = 134 min per 30 days
+```
+
+The payment provider is the worst link, so add a second provider behind a small payment router. Assume the router is 99.99% and the two providers fail independently.
+
+<ArchDiagram
+  title="Checkout with a redundant payment pair"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 3 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 3, note: "99.99%" },
+    { id: "checkout", label: "Checkout", kind: "service", col: 3, row: 3, note: "99.95%" },
+    { id: "auth", label: "Auth", kind: "service", col: 3, row: 1, note: "99.95%" },
+    { id: "db", label: "Postgres", kind: "database", col: 3, row: 5, note: "99.95%" },
+    { id: "router", label: "Payment router", kind: "service", col: 4, row: 3, note: "99.99%" },
+    { id: "pa", label: "Provider A", kind: "external", col: 5, row: 2, note: "99.9%" },
+    { id: "pb", label: "Provider B", kind: "external", col: 5, row: 4, note: "99.9%" },
+  ]}
+  edges={[
+    { from: "client", to: "lb", both: true },
+    { from: "lb", to: "checkout", both: true },
+    { from: "checkout", to: "auth", label: "verify token", both: true },
+    { from: "checkout", to: "db", label: "write order", both: true },
+    { from: "checkout", to: "router", label: "charge", both: true },
+    { from: "router", to: "pa", label: "primary", via: "v", both: true },
+    { from: "router", to: "pb", label: "failover", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Every hop is serial", text: "A charge succeeds only if the balancer, checkout, auth, Postgres and the router all work. Each one spends part of the budget, and none of them is redundant here.", path: ["client", "lb", "checkout", "auth", "checkout", "db", "checkout", "router", "pa"] },
+    { title: "Provider A fails", text: "The router sees errors from A and sends charges to B. If failures are independent, both fail together about 0.0001% of the time instead of 0.1%.", path: ["checkout", "router", "pb"] },
+    { title: "Shared failure", text: "A bad router deploy breaks both routes at once. The pair is only as good as the single component in front of it.", path: ["lb", "checkout", "router"] },
+  ]}
+  caption="Redundancy fixes the link it covers; everything still in series keeps spending the budget. Inventory is in the table but not drawn."
+/>
+
+```text
+payment pair  = 0.9999 * (1 - 0.001^2)     = 0.999899
+whole path    = 0.9999 * 0.9995^4 * 0.999899 = 0.99780, about 95 min per 30 days
+```
+
+The redundant pair took the path from 99.69% to 99.78%: real, but still short of 99.9%. The remaining 0.22% is four components at 99.95% plus the load balancer and router. No single fix reaches 99.9% from here. The options are to raise those components towards the extra nine, or to remove some of them from the critical path.
+
+<Lab id="availability">Build this checkout path in series, then add the second payment provider in parallel and watch how little the total moves until you also change the 99.95% components.</Lab>
+
+## Make dependencies soft and degrade gracefully
+
+A **hard** dependency is one whose failure fails your request. A **soft** dependency is one you can do without: the request still succeeds, with less. Soft dependencies do not appear in the product at all, which makes converting hard to soft the cheapest nines you will find.
+
+Inventory is a candidate. If the inventory service is down, checkout can accept the order against a cached stock level and reconcile afterwards, cancelling the rare oversold item with an apology. Taking inventory off the hard path:
+
+```text
+0.9999 * 0.9995^3 * 0.999899 = 0.99830, about 73 min per 30 days
+```
+
+Other common moves: serve recommendations from a precomputed default list, show a cached price with a short TTL, accept a write into a queue and process it later, or fail open on a non-security check. Each is a product decision, so agree it with the product owner before the incident, not during it.
+
+<Callout kind="failure">
+A soft dependency without a timeout is a hard dependency. If the recommendations call hangs for 30 seconds, checkout hangs with it, holding threads and connections until it falls over too. Give every soft call a tight deadline and a circuit breaker, as covered in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+</Callout>
+
+## Recovery time is usually the cheaper lever
+
+Availability depends on how often you fail and how long each failure lasts. The paper above defines it as MTTF divided by MTTF plus MTTR (mean time to failure and mean time to repair, repair measured from the start of the malfunction until users see normal behaviour). MTBF, mean time between failures, is used the same way in most engineering conversations.
+
+```text
+A = MTBF / (MTBF + MTTR)
+
+One incident every 30 days (720 h), 4 h to recover:  720 / 724   = 99.45%
+Halve the recovery time to 2 h:                      720 / 722   = 99.72%
+Or halve the incident rate (one every 60 days):     1440 / 1444  = 99.72%
+```
+
+The two levers are worth the same on paper. In practice, halving how often you fail means finding and preventing failures you have not seen yet. Halving how long they last means faster detection, a one-command rollback, feature flags you can turn off and runbooks for the known failure classes, all of which you can build this quarter. The paper gives the limit plainly: three 20-minute outages a year already exceed the 53 minutes that 99.99% allows, however good the rest of the year is.
+
+| Lever | Cuts | Typical investments | Cost |
+| --- | --- | --- | --- |
+| Fewer failures | Frequency | Testing, staged rollouts, capacity headroom, removing dependencies | Slow; each fix covers one failure class |
+| Faster detection | Duration | SLO burn-rate alerts, synthetic checks | Cheap; works for every failure |
+| Faster mitigation | Duration | Automated rollback, flags, failover drills | Moderate; works for most failures |
+| Smaller blast radius | Share of requests affected | Cells, shards, per-tenant isolation | Expensive; cuts request-based impact |
+
+## Failure modes
+
+**Promising the product of hopes.** An SLA is signed from component owners' estimates. Multiply measured SLIs along the real request path before you sign, and keep the SLA looser than the SLO.
+
+**Counting correlated replicas as independent.** Two copies in one zone, behind one config push, are one failure domain. List what replicas share and model it as a serial component.
+
+**Failover that is never exercised.** The second provider or region is there on paper, but its credentials expired months ago. Route a small share of real traffic through it continuously, or drill failover on a schedule.
+
+**Soft dependency that hangs.** A "non-critical" call without a timeout takes the whole request path down. Deadlines and circuit breakers on every soft call.
+
+**Measuring at the wrong place.** Each service's own dashboard looks green while users fail at the edge. Measure the SLI where the user's request enters, usually the load balancer or the client.
+
+**Slow detection eating the budget.** It takes 20 minutes to notice an outage that a rollback fixes in two. Alert on error-budget burn rate, not only on dashboards someone has to be looking at.
+
+## Checklist
+
+- [ ] The request path is written out, and each component is marked hard or soft.
+- [ ] Each hard dependency's availability comes from a measured SLI, not an estimate.
+- [ ] The product of the hard path supports the SLO, with the arithmetic shown in the design doc.
+- [ ] Every redundant pair lists what its members share, and the shared parts are counted as serial.
+- [ ] Every soft dependency has a timeout, a fallback and an agreed degraded behaviour.
+- [ ] Failover paths carry real traffic or are drilled on a schedule.
+- [ ] Detection time and rollback time are measured, with a target for each.
+- [ ] The SLA is looser than the SLO, and the SLO is measured where users connect.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service calls four hard dependencies, each measured at 99.95%, and its own code is 99.95%. What is the best availability it can promise, assuming independent failures?",
+      options: [
+        "99.95%, the availability of the weakest component",
+        "About 99.75%",
+        "About 99.99%, because the components back each other up",
+        "99.9%, since 0.05% downtime each is small",
+      ],
+      answer: 1,
+      why: "Serial availabilities multiply: 0.9995^5 is about 0.9975, roughly the five unavailabilities of 0.05% added together. The weakest link is an upper bound, not the answer, and nothing here is redundant.",
+    },
+    {
+      q: "Your team runs two replicas of a service, each 99.9% available, in the same zone. A colleague reports the pair as six nines. What do you say?",
+      options: [
+        "Correct: 1 - 0.001^2 is 0.999999",
+        "It is three nines, because redundancy does not help",
+        "The pair is capped by what the replicas share, so the zone and the deploy pipeline set the real figure",
+      ],
+      answer: 2,
+      why: "Six nines assumes independent failures. A zone outage, a bad deploy or a config push takes both replicas down together, so the shared components are effectively serial and bound the pair.",
+    },
+    {
+      q: "A service has one incident a month and takes three hours on average to recover, most of it spent noticing and diagnosing. Leadership wants a better availability figure next quarter. Where do you invest first?",
+      options: [
+        "Burn-rate alerts and a one-command rollback to cut recovery time",
+        "A rewrite of the most incident-prone component",
+        "A second region",
+        "More unit tests",
+      ],
+      answer: 0,
+      why: "Availability is MTBF over MTBF plus MTTR, so halving recovery time is worth as much as halving incidents, and faster detection and rollback help with every failure, including unseen ones. A second region adds failover you still have to detect and trigger.",
+    },
+    {
+      q: "Checkout calls a recommendations service to show related items. Recommendations has an incident and checkout's error rate spikes, although the code treats recommendations as optional. What is the most likely cause?",
+      options: [
+        "Recommendations is a hard dependency by design",
+        "The call has no tight timeout, so checkout threads wait on it until checkout itself fails",
+        "The load balancer marked checkout unhealthy",
+        "Serial availability multiplied the failure",
+      ],
+      answer: 1,
+      why: "A soft dependency only stays soft if a slow failure is cut off quickly. Without a deadline, hung calls hold threads and connections until checkout runs out of them, turning an optional feature into an outage.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [The Calculus of Service Availability](https://queue.acm.org/detail.cfm?id=3096459) (Treynor, Dahlin, Rau and Beyer, ACM Queue, 2017). Critical dependencies, the rule of the extra nine, MTTF and MTTR, and why correlated failures defeat redundancy.
+- [Embracing Risk](https://sre.google/sre-book/embracing-risk/), Site Reliability Engineering, chapter 3. Time-based and request-based availability, and choosing a target that is not 100%.
+- [Availability Table](https://sre.google/sre-book/availability-table/), Site Reliability Engineering, appendix A. Allowed downtime for each level of availability.
+- [Service Level Objectives](https://sre.google/sre-book/service-level-objectives/), Site Reliability Engineering, chapter 4. The definitions of SLI, SLO and SLA and how they relate.

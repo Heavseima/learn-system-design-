@@ -1,0 +1,247 @@
+export const reviewed = "2026-12";
+
+A user changes their shipping address, clicks save, and the page reloads with the old address. They save again. Same result. Support tickets arrive in the afternoon, when the reporting jobs run against the read replicas and replication lag climbs from 50 ms to 8 seconds. The write went to the primary; the reload read from a replica that had not caught up.
+
+That is the gentle version of replication going wrong. The harsh version is the night the primary's host dies, the replica is promoted, and the 4,000 orders committed in the last two seconds are gone, because they had been acknowledged to customers but never shipped to the replica. Or the old primary comes back and keeps accepting writes, and you have two databases that both believe they are in charge.
+
+This lesson covers single-leader replication and its three commit modes, the anomalies lag causes and how to hide them from users, failover done safely, and the multi-leader and leaderless designs, including the quorum arithmetic behind them.
+
+## Single leader: one writer, many copies
+
+In single-leader replication, every write goes to one node, the primary (leader). It records the change in its log and ships that log to replicas (followers), which apply it in the same order. Reads can go to any node. Postgres streaming replication and MySQL replication both work this way, and it is what you get from almost every managed relational database.
+
+The question that defines the design is when the primary tells the client "committed".
+
+| Mode | Primary waits for | Commit latency adds | Lost if the primary dies | If the replica is down |
+| --- | --- | --- | --- | --- |
+| Asynchronous | Nothing beyond its own disk | Nothing | Everything not yet shipped | Writes continue |
+| Semi-synchronous (MySQL) | One replica to write the change to its relay log and flush it | One round trip | Nothing acknowledged while semi-sync is active | After a timeout, falls back to async |
+| Synchronous (Postgres `synchronous_standby_names`) | A named standby to flush it (`on`) or replay it (`remote_apply`) | One round trip, plus replay for `remote_apply` | Nothing acknowledged | Commits wait until a synchronous standby returns |
+
+The MySQL manual states that semi-synchronous replication requires the replica to acknowledge receipt, not that it has applied the change, and that on timeout the source reverts to asynchronous replication until a replica catches up. The Postgres runtime configuration documentation defines each `synchronous_commit` level: `remote_write` waits for the standby's operating system to have the data, `on` for it to be flushed to durable storage, and `remote_apply` for it to be visible to queries on the standby.
+
+The cost of asynchronous replication is arithmetic you should do for your own system:
+
+```text
+data at risk on failover = write rate x replication lag
+
+assume 2,000 commits/s and a typical lag of 2 s
+at risk = 2,000 x 2 = 4,000 acknowledged commits
+```
+
+The cost of synchronous replication is latency and availability. Every commit waits a round trip to the standby: assume about 1 ms between zones in one region, and tens of milliseconds between regions. And if the only synchronous standby is down, writes stop. Postgres lets you name several candidates (`synchronous_standby_names = 'ANY 1 (replica_a, replica_b)'`) so that losing one standby does not stop the primary.
+
+<Callout kind="decision">
+Use synchronous or semi-synchronous replication to one replica in another zone of the same region for data where losing an acknowledged write is unacceptable (orders, payments, accounts). Keep further replicas, and anything cross-region, asynchronous. Writes that can be lost, such as analytics events, can opt out per transaction in Postgres with `SET LOCAL synchronous_commit = off`.
+</Callout>
+
+## What lag does to users, and how to hide it
+
+Asynchronous replicas are always somewhat behind. Normally that is milliseconds; under a large write, a long query on the replica or a network blip, it can be seconds or minutes. Measure it: in Postgres, `pg_stat_replication` on the primary shows `replay_lag` per replica.
+
+Lag produces specific anomalies, each with a standard fix.
+
+**Read-your-writes.** A user writes, then reads from a replica that has not received the write, and their change seems to vanish. This is the address bug. Fixes, from simplest:
+
+- Read anything the user can edit from the primary for a short window after they write, for example 10 seconds, tracked in their session.
+- Track a log position. After the commit, record `pg_current_wal_lsn()` from the primary in the session. Before reading from a replica, compare with `pg_last_wal_replay_lsn()` there, and fall back to the primary if the replica is behind.
+- Use `synchronous_commit = remote_apply` for that write, which waits until the synchronous standby can show it.
+
+**Monotonic reads.** A user refreshes a comment thread twice. The first request hits a replica 100 ms behind and shows a new comment; the second hits a replica 5 seconds behind, and the comment disappears. Time appears to go backwards. Fix it by pinning each user to one replica, for example by hashing the user id, so their reads only move forward.
+
+**Consistent prefix.** With partitioned data, a reader can see an answer before the question it replies to, because the two live on partitions with different lag. This is mostly a concern for sharded and leaderless systems; [consistency models](/learn/data/consistency-models) covers it with the formal guarantees.
+
+<Callout kind="rule">
+Replicas are for reads that tolerate staleness: lists, search, dashboards, reports. Any read that decides a write (checking stock, checking a balance, checking permissions just granted) goes to the primary.
+</Callout>
+
+## Failover without losing data or gaining a second primary
+
+When the primary fails, a replica must be promoted, the others repointed to it, and clients sent to the new primary. Doing it is easy; doing it safely is the hard part.
+
+<ArchDiagram
+  title="Writes, a stale read and a failover"
+  nodes={[
+    { id: "app", label: "App", kind: "client", col: 1, row: 3 },
+    { id: "router", label: "Connection router", kind: "balancer", col: 2, row: 3 },
+    { id: "primary", label: "Primary", kind: "database", col: 3, row: 2, note: "accepts writes" },
+    { id: "ra", label: "Replica A", kind: "database", col: 4, row: 2, note: "sync, lag ~1 ms" },
+    { id: "rb", label: "Replica B", kind: "database", col: 3, row: 4, note: "async, lag 8 s" },
+    { id: "mgr", label: "Failover manager", kind: "worker", col: 5, row: 1, note: "holds leader lease" },
+  ]}
+  edges={[
+    { from: "app", to: "router", label: "query", both: true },
+    { from: "router", to: "primary", label: "writes" },
+    { from: "router", to: "rb", label: "reads", via: "v" },
+    { from: "router", to: "ra", label: "after promotion" },
+    { from: "primary", to: "ra", label: "WAL" },
+    { from: "primary", to: "rb", label: "WAL", style: "async" },
+    { from: "mgr", to: "primary", label: "health check" },
+    { from: "mgr", to: "ra", label: "promote" },
+  ]}
+  steps={[
+    { title: "Normal write", text: "The write commits on the primary, which waits for Replica A to flush it before acknowledging. Replica B receives it asynchronously, some time later.", path: ["app", "router", "primary", "ra"] },
+    { title: "Stale read", text: "The router sends a read to Replica B, which is 8 seconds behind. A user who just saved a change does not see it.", path: ["app", "router", "rb"] },
+    { title: "Primary fails", text: "Health checks fail past the threshold. The manager fences the old primary, then promotes Replica A because it is synchronous and so has every acknowledged commit.", path: ["mgr", "primary", "mgr", "ra"] },
+    { title: "Traffic moves", text: "The router learns the new primary and sends writes to Replica A. Replica B is repointed to follow it.", path: ["app", "router", "ra"] },
+  ]}
+  caption="Promote the replica that has every acknowledged write, and fence the old primary before any client can reach the new one."
+/>
+
+The decisions inside that drawing:
+
+**Detecting failure.** There is no way to tell a dead primary from a slow or unreachable one. A short timeout fails over on a long garbage-collection pause or a network blip; a long one leaves you down for longer. Pick a timeout from how long your primary realistically stalls, and require several failed checks from more than one vantage point.
+
+**Choosing the replica.** Promote the most up-to-date replica, ideally a synchronous one. Promoting an asynchronous replica loses whatever it had not received, and the rest of the system (caches, search indexes, other services that saw those ids) may already reference the lost writes.
+
+**Split brain.** The old primary was only partitioned, not dead. It comes back still believing it is primary, and clients that can reach it keep writing. Now two nodes accept writes and the histories diverge; merging them is manual and often impossible.
+
+**Fencing** is the fix: make it impossible for the old primary to accept writes before the new one does. Options, used together in practice:
+
+- Shoot the other node: power it off or detach its storage through the cloud or hardware API.
+- Hold leadership as a lease in a consensus store such as etcd. A primary that cannot renew its lease demotes itself before the lease expires, so by the time another node can acquire it, the old one has stopped. Patroni, a widely used Postgres high-availability tool, works this way.
+- Number each leadership term, and have downstream systems reject writes carrying an older term. Martin Kleppmann's essay on distributed locking calls these fencing tokens; [consensus and coordination](/learn/distributed/consensus-and-coordination) covers them.
+
+<Callout kind="failure">
+A failover that has never been tested will not work when you need it. Run a planned switchover regularly, measure how long writes were unavailable and whether any acknowledged commit was lost, and make sure every client reconnects to the new primary instead of retrying the old address forever.
+</Callout>
+
+## Multi-leader and leaderless
+
+Single-leader replication has one bottleneck and one point of truth. Two other designs remove the single writer, and both pay for it with conflicts.
+
+**Multi-leader.** Several nodes accept writes, typically one per region, and replicate to each other asynchronously. Writes are local and fast, and a region can keep writing when cut off. But two regions can change the same row concurrently, and something must decide the result:
+
+- **Last write wins.** Keep the version with the highest timestamp. Simple, and it silently discards the other write. With clock skew between regions, the "last" one is not even reliably the later one.
+- **Merge.** Use data types whose concurrent updates combine deterministically (counters, sets, CRDTs).
+- **Application resolution.** Keep both versions and let code or a user decide, as a shopping cart merge might.
+
+Avoid conflicts where you can: route each user's or tenant's writes to one home region, so concurrent edits to the same record are rare.
+
+**Leaderless.** Every replica accepts reads and writes, and the client (or a coordinator node) sends each operation to several replicas. The Dynamo paper from Amazon (2007) described this design, and Cassandra follows it. Replicas that miss a write catch up through read repair (a read notices a stale replica and fixes it), hinted handoff (another node holds the write until the replica returns) and background anti-entropy that compares replicas using Merkle trees.
+
+### Quorums: N, R and W
+
+With N replicas of each key, a write waits for W acknowledgements and a read queries R replicas and takes the newest version. If R + W is greater than N, every read set overlaps every write set in at least one replica:
+
+```text
+N = 3, W = 2, R = 2     R + W = 4 > 3   reads overlap the latest write
+  tolerates 1 replica down for both reads and writes
+
+N = 3, W = 1, R = 1     R + W = 2       fast, but a read can miss a write
+N = 3, W = 3, R = 1     reads fast, but one replica down blocks all writes
+```
+
+The overlap is weaker than it looks. Two concurrent writes still need conflict resolution. A write that reached fewer than W replicas fails for the client but may remain on the replicas it did reach. And the Dynamo paper's sloppy quorum lets a write count acknowledgements from substitute nodes when home replicas are unreachable, which keeps writes available and gives up the overlap guarantee while it is in effect.
+
+<Lab id="quorum">Set N, R and W, partition the replicas, and watch which reads return stale data and which writes fail.</Lab>
+
+## Logical versus physical replication
+
+Postgres offers two mechanisms, and choosing the wrong one makes upgrades and migrations painful.
+
+| | Physical (streaming) | Logical (publications and subscriptions) |
+| --- | --- | --- |
+| Ships | WAL: block-level changes, byte for byte | Row changes by replica identity, usually the primary key |
+| Replica is | An exact read-only copy of the whole cluster | A normal writable database with chosen tables |
+| Versions | Same major version | Can cross major versions and platforms |
+| Schema and DDL | Replicated automatically | Not replicated: apply schema changes on both sides |
+| Typical use | High availability, read replicas | Major-version upgrades, moving a subset of tables, feeding other systems |
+
+The Postgres documentation lists these restrictions for logical replication: schema and DDL are not replicated, incremental sequence changes are not replicated (Postgres 19 added a way to resynchronise them before a switchover), and large objects are not replicated. A logical upgrade therefore needs a checklist, not one command. MySQL replicates from its binary log, which records row changes by default; it is closer to logical replication in that respect.
+
+Logical decoding is also the basis of change data capture, which feeds search and analytics without dual writes: see [search, analytics and CDC](/learn/data/search-analytics-cdc).
+
+## Failure modes
+
+**Lost acknowledged writes after failover.** An asynchronous replica was promoted, and every commit it had not received is gone, including orders whose confirmation emails were sent. Promote only synchronous replicas automatically, and alert on lag exceeding what you are willing to lose.
+
+**Split brain.** The old primary keeps accepting writes after a partition. Two diverging histories, found hours later. Fence before promoting, and hold leadership as a lease that expires on its own.
+
+**Replica lag spiral.** A long analytics query on a replica conflicts with incoming changes; Postgres either cancels the query or, with `hot_standby_feedback` on, keeps rows the primary wants to vacuum, causing bloat on the primary. Run heavy analytics on a dedicated replica or a separate store.
+
+**Synchronous standby outage stops writes.** The only synchronous standby goes down and every commit hangs. Name at least two candidates with `ANY 1 (...)`, and alert when the number of connected synchronous standbys drops.
+
+**Retained WAL fills the disk.** A replication slot whose consumer has disconnected keeps WAL on the primary indefinitely, until the disk fills and the primary stops. Set `max_slot_wal_keep_size` and alert on slot lag.
+
+## Checklist
+
+- [ ] For each database, the replication mode is written down along with what a failover can lose.
+- [ ] Replication lag is on a dashboard with an alert tied to that loss budget.
+- [ ] Reads that decide writes go to the primary; only staleness-tolerant reads use replicas.
+- [ ] Read-your-writes is handled for anything a user edits and then views.
+- [ ] Automatic failover promotes only a replica that has every acknowledged commit.
+- [ ] The old primary is fenced before the new one accepts writes.
+- [ ] A planned switchover has been run in the last quarter, with measured write downtime.
+- [ ] Clients reconnect to the new primary without a deploy or a DNS wait longer than your recovery target.
+- [ ] Replication slots have a WAL retention limit and a lag alert.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A Postgres primary with one asynchronous replica takes 1,500 commits a second; lag is usually around 3 seconds. The primary's disk fails and the replica is promoted. What should you expect?",
+      options: [
+        "No data loss, because the WAL is written before commit",
+        "Roughly 4,500 acknowledged commits missing on the new primary",
+        "The replica refuses promotion until the primary returns",
+        "A few commits lost, at most those in flight at the moment of failure",
+      ],
+      answer: 1,
+      why: "With asynchronous replication, commits are acknowledged before they reach the replica. Write rate times lag, 1,500 times 3, is about 4,500 commits that exist only on the dead primary's disk. The WAL protects against a crash of the primary, not its loss.",
+    },
+    {
+      q: "Users report that a comment they just posted disappears on refresh, then reappears a few seconds later. Reads use a pool of three replicas behind a round-robin balancer. Which fix addresses the cause?",
+      options: [
+        "Increase the replicas' memory",
+        "Switch the balancer to least connections",
+        "Route a user's reads to the primary briefly after they write, or pin each user to one replica that has caught up",
+        "Make replication synchronous to all three replicas",
+      ],
+      answer: 2,
+      why: "This is read-your-writes and monotonic reads failing under lag. Sending the writer's reads to the primary for a short window, or comparing log positions, fixes it without slowing every commit. Fully synchronous replication to three replicas would also work, at a large cost to write latency and availability.",
+    },
+    {
+      q: "A leaderless store has N = 3. The team sets W = 1 and R = 1 for speed. What do they give up?",
+      options: [
+        "Durability: writes are not persisted to disk",
+        "The guarantee that a read overlaps the latest successful write, so reads can return stale data",
+        "Availability: a single replica failure stops writes",
+      ],
+      answer: 1,
+      why: "R + W = 2 is not greater than N = 3, so a read can query a replica the write never reached. Availability actually improves at W = 1, since any one replica can accept a write.",
+    },
+    {
+      q: "After a network partition, the old primary is reachable by some application servers and keeps accepting writes while a replica has been promoted. What should have prevented this?",
+      options: [
+        "A longer health-check timeout",
+        "Fencing: a leader lease the old primary must renew, or cutting it off before promotion",
+        "Synchronous replication",
+        "Logical replication instead of physical",
+      ],
+      answer: 1,
+      why: "Split brain happens when nothing stops the old leader from acting as one. A lease it cannot renew makes it demote itself; shooting the node or revoking its storage stops it outright. Synchronous replication protects acknowledged writes, not leadership.",
+    },
+    {
+      q: "You need to upgrade Postgres from 17 to 19 with minutes of downtime, not hours. Which replication approach fits?",
+      options: [
+        "Physical streaming replication to a version 19 replica, then promote",
+        "Logical replication to a new version 19 cluster, with schema and sequences handled separately, then switch over",
+        "Semi-synchronous replication",
+        "A leaderless quorum across both versions",
+      ],
+      answer: 1,
+      why: "Physical replication requires the same major version, because it ships block-level changes. Logical replication works across major versions, but does not carry DDL or incremental sequence values, so those must be handled before the switchover.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [High availability, load balancing and replication](https://www.postgresql.org/docs/current/high-availability.html), PostgreSQL documentation. Streaming replication, synchronous standbys and failover as Postgres implements them.
+- [Logical replication](https://www.postgresql.org/docs/current/logical-replication.html), PostgreSQL documentation. Publications, subscriptions and the restrictions to plan an upgrade around.
+- [Semisynchronous replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html), MySQL reference manual. What the source waits for and what happens on timeout.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Quorums, sloppy quorums, hinted handoff and anti-entropy in production.
+- [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html), Martin Kleppmann. Why leases need fencing tokens, with the failure timeline.
+- [DCS failsafe mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html), Patroni documentation. How the leader lock in a consensus store decides who may be primary, and why the old primary demotes before the lock expires.

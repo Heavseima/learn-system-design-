@@ -1,0 +1,263 @@
+export const reviewed = "2026-12";
+
+A customer taps "Pay" on a flaky train connection. The request reaches your API, the API charges the card through the payment provider, and the response dies in a tunnel. The app shows a spinner for 10 seconds, gives up and retries. Your API sees a fresh request for an unpaid order and charges the card again.
+
+Nothing in that story is a bug in the usual sense. Every component did what it was written to do. The failure is that a write was not safe to repeat, in a system where repeats are guaranteed.
+
+This lesson shows you where duplicates come from, why no broker or protocol can remove them for you, and the handful of patterns that make a repeated message or request do nothing the second time.
+
+## What each delivery guarantee really means
+
+A sender that gets no acknowledgement cannot tell "the receiver never got it" from "the receiver did the work and the acknowledgement was lost". It has two choices, and they define the guarantees.
+
+| Guarantee | How it is built | What can go wrong | Use it for |
+| --- | --- | --- | --- |
+| At most once | Acknowledge or commit before processing; never retry | A crash after the ack loses the message | Metrics samples, presence pings, anything cheaper to drop than to repeat |
+| At least once | Process, then acknowledge; retry until acknowledged | A crash or lost ack after processing repeats it | The default for anything that matters |
+| Exactly-once effect | At-least-once delivery plus an idempotent receiver | Only as good as the deduplication | Payments, inventory, balances, emails |
+
+Exactly-once *delivery*, where the message crosses the network precisely once with no coordination at the receiver, is not on the menu. The sender's dilemma above has no solution from the sender's side: either it resends and risks a duplicate, or it does not and risks a loss.
+
+What you can build is an exactly-once *effect*: the message may arrive three times, and the receiver makes the second and third arrivals do nothing. When a product claims exactly-once, read the fine print for where the deduplication happens and what it covers. For Kafka, that answer is specific, and it comes later in this lesson.
+
+<Callout kind="rule">
+Assume every message and every write request will arrive at least twice, and design the receiver so that is harmless. Then the delivery guarantee of the broker stops mattering to correctness.
+</Callout>
+
+## Where duplicates come from
+
+There are three common sources, and a typical system has all of them.
+
+1. **Producer retries.** A producer sends to the broker, the broker stores the message, and the acknowledgement is lost or times out. The producer's client library retries by default and the broker stores it again. The same happens one level up: a client calling your HTTP API retries a timed-out `POST`.
+2. **Redelivery after a missed acknowledgement.** A consumer processes a message and crashes, or is slow, before acknowledging. SQS makes the message visible again after the visibility timeout; RabbitMQ requeues unacknowledged deliveries when the channel closes. The work has already been done once.
+3. **Consumer rebalances.** A Kafka consumer processes records 100 to 150 and commits its offset every five seconds. Before the next commit, the group rebalances because a deploy restarted a member. The partition's new owner starts from the last committed offset, 100, and processes 100 to 150 again.
+
+Notice that the second and third sources sit entirely on the consumer side. No producer setting can remove them.
+
+## The duplicate charge, and the fix
+
+The opening story is worth drawing, because the obvious defence, "check whether the order is already paid", does not work.
+
+<SequenceDiagram
+  title="A retry during a slow charge pays twice"
+  actors={["Mobile app", "Orders API", "Database", "Payment provider"]}
+  messages={[
+    { from: "Mobile app", to: "Orders API", label: "POST /orders/812/pay" },
+    { from: "Orders API", to: "Database", label: "select status" },
+    { from: "Database", to: "Orders API", label: "pending", kind: "reply" },
+    { from: "Orders API", to: "Payment provider", label: "charge 40.00" },
+    { note: "The provider is slow. The app gives up after 10 s and retries." },
+    { from: "Mobile app", to: "Orders API", label: "POST /orders/812/pay (retry)" },
+    { from: "Orders API", to: "Database", label: "select status" },
+    { from: "Database", to: "Orders API", label: "pending", kind: "reply" },
+    { from: "Orders API", to: "Payment provider", label: "charge 40.00" },
+    { from: "Payment provider", to: "Orders API", label: "ch_1 succeeded", kind: "reply" },
+    { from: "Payment provider", to: "Orders API", label: "ch_2 succeeded", kind: "reply" },
+    { note: "Both requests saw pending, because neither charge had finished. Two charges." },
+  ]}
+  caption="A status check cannot stop a duplicate that arrives while the first attempt is still in flight."
+/>
+
+The fix is an **idempotency key**: the client generates a unique id for the operation (not for the HTTP request) and sends it with every attempt. The server records the key before doing the work and, once done, stores the response against it. Stripe popularised this for HTTP APIs. Its API documentation describes the contract: keys up to 255 characters, the status code and body of the first request saved once execution begins and replayed for retries (500 errors included), an error if a retry's parameters differ from the original, and keys pruned after they are at least 24 hours old.
+
+<SequenceDiagram
+  title="The same flow with an idempotency key"
+  actors={["Mobile app", "Orders API", "Database", "Payment provider"]}
+  messages={[
+    { from: "Mobile app", to: "Orders API", label: "POST /pay, key k-77" },
+    { from: "Orders API", to: "Database", label: "insert key k-77, started" },
+    { from: "Orders API", to: "Payment provider", label: "charge 40.00, key k-77" },
+    { note: "The provider is slow. The app retries with the same key." },
+    { from: "Mobile app", to: "Orders API", label: "POST /pay, key k-77" },
+    { from: "Orders API", to: "Database", label: "insert key k-77" },
+    { from: "Database", to: "Orders API", label: "conflict: started", kind: "reply" },
+    { from: "Orders API", to: "Mobile app", label: "409 in progress", kind: "reply" },
+    { from: "Payment provider", to: "Orders API", label: "ch_1 succeeded", kind: "reply" },
+    { from: "Orders API", to: "Database", label: "store 200 and body for k-77" },
+    { from: "Mobile app", to: "Orders API", label: "POST /pay, key k-77" },
+    { from: "Orders API", to: "Database", label: "insert key k-77" },
+    { from: "Database", to: "Orders API", label: "conflict: completed, 200, body", kind: "reply" },
+    { from: "Orders API", to: "Mobile app", label: "200, the stored body", kind: "reply" },
+  ]}
+  caption="The unique key turns the race into a conflict, and the stored response makes every later retry return the first answer."
+/>
+
+Two details make this correct rather than nearly correct.
+
+**The key goes downstream too.** If the API crashes after the provider charged but before it stored the response, the next retry finds a `started` row and must try again. Passing the same key to the provider (Stripe accepts one on every `POST`) makes that second charge attempt return the first charge instead of creating another. Brandur Leach's write-up of implementing this in Postgres calls these steps recovery points and walks every crash window.
+
+**Compare the request, not just the key.** Store a hash of the request body. A retry with the same key and a different amount is a client bug, and returning the stored response would hide it. Return an error, as Stripe does.
+
+## Making consumers idempotent
+
+The same idea applies to every message consumer. Pick the cheapest technique that is correct for the effect.
+
+| Technique | Example | Works when | Cost |
+| --- | --- | --- | --- |
+| Natural idempotency | `set status = 'shipped'` | The effect sets a state rather than changing it by a delta | Free, but only for some operations |
+| Conditional write | `update ... where status = 'pending'` | There is a state machine to check against | One predicate; zero rows updated means already done |
+| Upsert with a version | `on conflict ... do update ... where version is older` | Messages carry a monotonically increasing version | Producer must supply the version |
+| Dedup table in the same transaction | Insert the message id, then apply the effect | The effect lives in the same database | One row per message for the dedup window |
+| Idempotency key with stored response | HTTP `POST` with a key header | The caller needs the original result back | A row and a response body per key |
+
+The dedup table is the general-purpose tool. The essential property is that the "seen it" record and the effect commit together, in one transaction, so there is no moment where one exists without the other.
+
+```sql
+CREATE TABLE processed_messages (
+  consumer     text        NOT NULL,
+  message_id   text        NOT NULL,
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (consumer, message_id)
+);
+
+-- Per message, in one transaction:
+BEGIN;
+INSERT INTO processed_messages (consumer, message_id)
+VALUES ('loyalty-points', 'evt_01J9Z4')
+ON CONFLICT DO NOTHING;
+-- The application checks the row count here.
+-- 0 rows: a duplicate. ROLLBACK, then acknowledge the message.
+-- 1 row: first time. Apply the effect.
+UPDATE loyalty_accounts
+SET points = points + 50
+WHERE customer_id = 812;
+COMMIT;
+-- Acknowledge only after COMMIT succeeds.
+```
+
+If two consumers get the same message at once, Postgres makes the second `INSERT` wait on the first transaction's uncommitted key; when the first commits, the second inserts nothing and the consumer skips the effect. If the consumer crashes between `COMMIT` and the acknowledgement, the message comes back, the insert finds the row, and nothing happens twice.
+
+The pattern breaks the moment the effect is not in that database. Sending an email or calling a partner API cannot join your transaction. For those, pass the message id downstream as that system's idempotency key if it accepts one, or accept a small duplicate window and record the send immediately after it succeeds.
+
+<Callout kind="failure">
+Checking for the message id in one transaction and applying the effect in another is the most common broken version of this pattern. A crash or a concurrent duplicate between the two transactions applies the effect twice. If the check and the write are not in one transaction, you do not have deduplication.
+</Callout>
+
+## The dedup window and what it costs
+
+A dedup table cannot grow forever. You delete rows older than some window, and a duplicate that arrives after its row is gone is processed again. So the window must be longer than the longest time a duplicate can arrive after the original.
+
+That bound comes from your infrastructure: the broker's maximum retention (a Kafka topic someone might replay from its start, 7 days at the default `retention.ms`; an SQS queue, 4 days by default and up to 14), plus however long a client might keep retrying an HTTP request.
+
+The storage is easy to estimate. Assume 2,000 messages a second and about 100 bytes per row including the index:
+
+```text
+Rows per day   2,000 × 86,400       = 172.8 million
+24-hour window 172.8 M × 100 bytes  ≈ 17 GB
+7-day window   17 GB × 7            ≈ 121 GB
+```
+
+Seven days of keys in your primary database is a real cost, and the deletes to keep it trimmed are real load. Ways to bring it down:
+
+- Use natural idempotency or a version check where the effect allows it, and skip the table for those consumers.
+- Partition the dedup table by day and drop whole partitions instead of deleting rows.
+- Keep the window to what your replay procedures actually need, and make replaying older data a deliberate operation that runs through idempotent upserts.
+
+## What Kafka's exactly-once does and does not cover
+
+Kafka has two features that are often summarised as "exactly once". Both are real, and both are narrower than the phrase.
+
+**The idempotent producer.** The broker assigns each producer an id and deduplicates retried batches using a sequence number per partition. As of the Kafka 4.4 documentation, `enable.idempotence` defaults to `true` when no conflicting settings are made, and it keeps ordering with up to 5 requests in flight. KIP-98, the design proposal, is explicit about the limit: idempotence holds within a single producer session. A producer that restarts gets a new id, and a message it resends after the restart is a new message to the broker.
+
+**Transactions.** A producer with a stable `transactional.id` can write to several partitions and commit consumer offsets atomically, and the broker fences off an older instance with the same id. Consumers set to `isolation.level=read_committed` see only committed data. This gives exactly-once for a read-process-write loop that starts and ends in Kafka, which is what Kafka Streams builds on.
+
+| Scenario | Covered by Kafka transactions? |
+| --- | --- |
+| Producer retry after a lost broker ack | Yes, by the idempotent producer |
+| Consume from topic A, write to topic B, commit offset | Yes, atomically |
+| Consume, then update a Postgres row | No. The row update and the offset commit are separate |
+| Consume, then call a payment API or send an email | No |
+
+The Kafka design documentation says it plainly: exactly-once delivery to other destination systems generally requires cooperation from those systems. For a consumer that writes to your database, that cooperation is the dedup table above, or storing the consumed offset in the same transaction as the effect.
+
+## Ordering and retries together
+
+Retries can reorder. A consumer gets `price = 10` (version 4), fails, and puts it on a retry queue. It then processes `price = 12` (version 5). The retry of version 4 succeeds a minute later and the price goes back to 10.
+
+Deduplication does not catch this: version 4 was never applied, so it is not a duplicate. Two defences:
+
+- **Reject stale versions.** Every update carries a version from the source, and the write is conditional on it being newer: `UPDATE products SET price = $1, version = $2 WHERE id = $3 AND version < $2`. A late retry updates zero rows.
+- **Retry in place for ordered streams.** If order within a key matters, block that key or partition while retrying, rather than moving the message to a side queue that lets later messages overtake it. Bound the wait and send the message to a dead-letter topic when it runs out.
+
+On the producer side, the Kafka producer documentation warns that retries with more than one request in flight can reorder messages unless idempotence is enabled, which is one more reason to leave the default on.
+
+## Failure modes
+
+**Key per request instead of per operation.** The client generates a new idempotency key on each retry, so every retry looks new. Generate the key when the user starts the operation, store it with the pending action, and reuse it until it succeeds or is abandoned.
+
+**Dedup outside the transaction.** Covered above: a check-then-act across two transactions or two stores, such as a Redis `SETNX` followed by a Postgres write, duplicates on any crash between them. Put the marker and the effect in one commit, or make the effect itself conditional.
+
+**Window shorter than replay.** An operator replays a topic from seven days ago to fix a bug; the dedup table keeps 24 hours. Six days of events are applied twice. Tie the window to retention, or route replays through version-checked upserts.
+
+**Caching a transient failure.** The stored response for a key is a 503 from a dependency that has since recovered. Every retry gets the 503 forever. Decide which outcomes are final; Stripe, for example, documents that it does not save a result when validation fails or a concurrent request conflicts, so those can be retried.
+
+**Non-deterministic effects inside the idempotent block.** A consumer generates a random coupon code and writes it. A retry after a crash generates a different code, and the customer's email shows the first while the database holds the second. Derive generated values from the message id, or store them before any external side effect.
+
+## Checklist
+
+- [ ] Every consumer is idempotent, by natural idempotency, a conditional write, a version check or a dedup table.
+- [ ] Dedup markers commit in the same transaction as the effect they guard, and the ack happens after that commit.
+- [ ] Every non-idempotent HTTP write accepts an idempotency key, scoped to the caller, with a stored response and a request hash.
+- [ ] Clients generate the key once per operation and reuse it across retries.
+- [ ] Keys are passed downstream to payment and email providers that accept them.
+- [ ] The dedup window is at least the longest replay or redelivery span, and its storage is estimated.
+- [ ] Updates that can arrive out of order carry a version and are applied only if newer.
+- [ ] Nobody on the team believes Kafka transactions cover the database write in a consumer.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A consumer checks Redis for the message id with SETNX, and if it is new, inserts a ledger row in Postgres. In production a handful of ledger rows are duplicated each week. What is the cause?",
+      options: [
+        "Redis is evicting keys under memory pressure",
+        "The marker and the effect are in different stores, so a crash between them leaves one without the other",
+        "SETNX is not atomic across Redis replicas",
+        "Postgres is committing the insert twice",
+      ],
+      answer: 1,
+      why: "If the consumer sets the Redis key and crashes before the insert, the message is lost; if it inserts and crashes before setting the key, the message is applied twice on redelivery. Eviction can also cause duplicates, but the structural fault is the split across two stores. Put the dedup row in Postgres, in the ledger transaction.",
+    },
+    {
+      q: "A team enables Kafka transactions and read_committed so their payment consumer will be exactly-once. The consumer reads payment events and updates a Postgres balance. Are duplicate balance updates still possible?",
+      options: [
+        "No, transactions make the whole consume-process loop atomic",
+        "Only if the producer's idempotence is disabled",
+        "Yes, because the Postgres update and the Kafka offset commit are not one transaction",
+        "Only during a broker failover",
+      ],
+      answer: 2,
+      why: "Kafka transactions cover writes to Kafka partitions and offset commits. A crash after the Postgres commit and before the offset commit redelivers the event. The consumer still needs a dedup row, or must store the offset in the same Postgres transaction.",
+    },
+    {
+      q: "Your API's idempotency layer stores whatever response the handler returns. During an incident the fraud service times out and the handler returns 503 for several hundred requests. After recovery, what do clients that retry with their original keys get?",
+      options: [
+        "The stored 503, forever, until their key expires",
+        "A fresh attempt, because 503 means the request was not processed",
+        "A 409 conflict",
+        "The successful result, because the fraud service has recovered",
+      ],
+      answer: 0,
+      why: "A layer that stores every response replays the 503 to every retry. Stripe replays even 500s by design, so check what your layer stores. Decide which outcomes are final and do not record a response for transient dependency failures that never reached the point of no return.",
+    },
+    {
+      q: "Order events are at 500 a second, consumed into Postgres with a dedup table. The topic has 7-day retention and the team occasionally replays it from the start. The dedup table is pruned after 24 hours. What happens on a full replay?",
+      options: [
+        "Nothing; the dedup table catches every duplicate",
+        "Events from the last 24 hours are skipped and six days of events are applied a second time",
+        "The replay fails because offsets older than 24 hours are rejected",
+      ],
+      answer: 1,
+      why: "Only the last day's ids are still in the table. Everything older is unknown, so it is applied again. Either keep the window as long as the retention you replay from, or make the effects version-checked upserts that are safe to reapply.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Idempotent requests](https://docs.stripe.com/api/idempotent_requests), Stripe API reference. The contract of a production idempotency key: lifetime, stored responses, parameter checks and what is not saved.
+- [Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency) (Brandur Leach, Stripe blog, 2017). Why keys, backoff and jitter belong together on the client side.
+- [Implementing Stripe-like idempotency keys in Postgres](https://brandur.org/idempotency-keys) (Brandur Leach, 2017). Recovery points and atomic phases, with every crash window between local and foreign state.
+- [KIP-98: Exactly once delivery and transactional messaging](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging), Apache Kafka. The design of the idempotent producer and transactions, including the single-session limit.
+- [Kafka design: message delivery semantics](https://kafka.apache.org/44/design/design/), Apache Kafka 4.4 documentation. At-most-once, at-least-once and where exactly-once stops.

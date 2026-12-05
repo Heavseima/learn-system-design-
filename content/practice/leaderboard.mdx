@@ -1,0 +1,158 @@
+## The brief
+
+You are on the backend team of a competitive mobile game. The leaderboard today is a SQL query, `ORDER BY score DESC LIMIT 100`, plus a `COUNT(*)` of players with a higher score to show each player their rank. It took 40 ms at launch. With 20 million players it takes seconds, and the database falls over every Saturday evening. The product manager's ticket:
+
+> **A leaderboard that keeps up.**
+>
+> - 20 million players have a score. 4 million play on a typical day.
+> - Two boards: all-time, and weekly, which starts empty every Monday at 00:00 UTC.
+> - A board shows the top 100, then the player's own rank with the five players above and below. A friends board ranks a player among their friends (at most 500).
+> - A player's board score is their best score. Scores are whole numbers from 0 to 5,000,000. On equal scores, whoever reached it first ranks higher.
+> - Peak load during weekend events: 3,000 finished matches a second, and 15,000 leaderboard views a second.
+> - A new score must show in the player's rank within 2 seconds. A view must answer in under 100 ms at p99.
+> - Scores are reported by our match servers. Players have already tried sending fake scores from modified clients.
+
+A finished answer contains: the load and memory estimate with arithmetic, the interface, the data structure and why it answers rank quickly, how best score and ties are kept correct under concurrent updates, how the weekly reset works, where the durable copy lives and how the ranking is rebuilt, and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "estimate", text: "Turns matches and views into store operations per second for both boards, with arithmetic" },
+    { id: "why-not-sql", text: "Explains why COUNT of higher scores or OFFSET in SQL gets slower as the board grows, in terms of rows touched" },
+    { id: "structure", text: "Uses an ordered structure with logarithmic rank lookup (a sorted set, a skip list, an order-statistic tree) and names the commands or operations used" },
+    { id: "memory", text: "Sizes the structure for 20 million members with a stated per-entry assumption" },
+    { id: "best-score-atomic", text: "Keeps only the best score with an atomic conditional update (ZADD GT or an equivalent), not a read followed by a write" },
+    { id: "ties", text: "Encodes the tie-break in the sort key and checks that the encoding fits without losing precision" },
+    { id: "weekly-reset", text: "Starts the weekly board without a mass delete at reset time, for example a key per week with an expiry" },
+    { id: "near-me-friends", text: "Answers my-rank-and-neighbours and the friends board with specific operations and states their cost" },
+    { id: "durable-copy", text: "Keeps a durable source of truth and says how the ranking store is rebuilt from it and roughly how long that takes" },
+    { id: "trust", text: "Accepts scores only from the match servers, never directly from the game client" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+Two boards, each a ranking of up to 20 million players by best score, ties to the earliest. Freshness 2 s, view latency under 100 ms at p99. Writes come only from match servers.
+
+### Why the current query cannot keep up
+
+`ORDER BY score DESC LIMIT 100` is cheap with an index on `score`: it reads 100 index entries. The rank is the problem. `SELECT COUNT(*) WHERE score > mine` reads every index entry above the player, so a player ranked 10 millionth costs 10 million entries, and `OFFSET` for "five above me" has the same cost. The work grows with the rank, and there are 15,000 views a second.
+
+### Estimate
+
+```text
+writes: 3,000 matches/s * 2 boards              = 6,000 conditional updates/s
+views:  15,000/s * (1 rank lookup + 1 range read) = 30,000 reads/s
+        top 100 is cached in process for 1 s, so it costs about nothing
+memory: assume ~100 bytes per member (id, score, set overhead)
+        20,000,000 * 100 B = 2 GB for the all-time board
+        the weekly board holds only that week's players, so it is smaller
+```
+
+Two gigabytes fits in one Redis instance. The operation rate is moderate, but reads go to replicas so the primary only takes writes. Check the 100-byte assumption with `MEMORY USAGE` on a sample before you buy memory.
+
+### Interface
+
+| Call | Who | Returns |
+| --- | --- | --- |
+| `POST /internal/scores` | match servers only (mutual TLS) | 202; body has player id, match id, score, finished at |
+| `GET /boards/{board}/top` | game client | top 100 with names and scores |
+| `GET /boards/{board}/me` | game client | own rank, score, five above and five below |
+| `GET /boards/{board}/friends` | game client | friends ranked, own position marked |
+
+`board` is `all-time` or `weekly`. The match id makes a retried submission harmless.
+
+### Data structure: a sorted set
+
+A Redis sorted set keeps members ordered by score in a skip list, so finding a member's rank or reading a range by rank is O(log N): about 25 steps for 20 million members instead of 10 million rows.
+
+| Need | Command | Cost |
+| --- | --- | --- |
+| Record a score, keep the best | `ZADD board GT score player` | O(log N) |
+| Top 100 | `ZRANGE board 0 99 REV WITHSCORES` | O(log N + 100) |
+| My rank | `ZREVRANK board player` | O(log N) |
+| Five above and below | `ZRANGE board r-5 r+5 REV WITHSCORES` | O(log N + 11) |
+| Friends | `ZMSCORE board f1 f2 ... f500`, sorted in the API | O(500) lookups |
+
+Clamp `r-5` at 0 for players near the top: a negative index in `ZRANGE` counts from the other end.
+
+`ZADD ... GT` only updates a member when the new score is greater. That makes "keep the best" a single atomic command: two concurrent submissions for one player cannot overwrite a high score with a lower one, which a read, compare and write from the API would allow. It is also idempotent, so a retry is harmless. `GT`, `REV` on `ZRANGE` and `ZMSCORE` need Redis 6.2 or later.
+
+### Ties in the score
+
+Sorted-set scores are 64-bit floats, which hold integers exactly up to 2^53. Put the tie-break below the score:
+
+```text
+t         = seconds since 2026-01-01 when the score was reached (fits in 30 bits for 34 years)
+sort key  = score * 2^30 + (2^30 - 1 - t)
+largest   = 5,000,000 * 2^30 + 2^30  ~ 5.4e15, below 2^53 ~ 9.0e15
+```
+
+A higher score always wins; on an equal score, the earlier time gives the larger key. `ZADD GT` compares the whole key, so a later equal score does not replace an earlier one. Divide by 2^30 and floor to display the score.
+
+### Weekly reset
+
+Each week is its own key, `lb:weekly:2026-W49`, chosen from the match's finish time. On Monday at 00:00 UTC writes start landing in a new, empty key. Nothing is deleted at the reset; each weekly key gets an expiry of 21 days on first write so the last few weeks stay viewable.
+
+### Architecture
+
+<ArchDiagram
+  title="Leaderboard write, read and rebuild paths"
+  nodes={[
+    { id: "match", label: "Match servers", kind: "service", col: 2, row: 1 },
+    { id: "client", label: "Game client", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Leaderboard API", kind: "service", col: 2, row: 2, note: "top 100 cached 1 s" },
+    { id: "redis", label: "Redis sorted sets", kind: "cache", col: 3, row: 2, note: "primary + replicas" },
+    { id: "pg", label: "Postgres", kind: "database", col: 2, row: 3, note: "best_scores" },
+    { id: "rebuild", label: "Rebuild job", kind: "worker", col: 3, row: 3 },
+  ]}
+  edges={[
+    { from: "match", to: "api", label: "submit score" },
+    { from: "client", to: "api", label: "views", both: true },
+    { from: "api", to: "redis", label: "zset", both: true },
+    { from: "api", to: "pg", label: "upsert best" },
+    { from: "pg", to: "rebuild", label: "scan" },
+    { from: "rebuild", to: "redis", label: "ZADD batches" },
+  ]}
+  steps={[
+    { title: "Score write", text: "The API upserts the best score in Postgres, then sends ZADD GT to both boards on the Redis primary. The new rank is visible on replicas within milliseconds, inside the 2 s target.", path: ["match", "api", "pg", "api", "redis"] },
+    { title: "View", text: "The top 100 comes from a one-second in-process cache; rank and neighbours are two commands against a replica.", path: ["client", "api", "redis"] },
+    { title: "Rebuild", text: "After losing Redis, a job scans best_scores by board and loads it in pipelined batches. Views show a maintenance notice until it finishes.", path: ["pg", "rebuild", "redis"] },
+  ]}
+  caption="Redis holds the ranking; Postgres holds the truth it is rebuilt from."
+/>
+
+### The durable copy
+
+Postgres holds `best_scores (board, player_id, score, achieved_at)` with the primary key `(board, player_id)`, updated with `INSERT ... ON CONFLICT (board, player_id) DO UPDATE ... WHERE excluded.score > best_scores.score`. The same conditional logic as Redis, so the two agree. If the Redis write fails after the Postgres commit, the API retries it; because `ZADD GT` is idempotent the retry cannot do harm, and a nightly job compares counts per board to catch anything missed.
+
+Rebuild time, assuming (measure it) 200,000 pipelined `ZADD`s a second: 20 million members take about 100 s. That is the outage a lost Redis costs, which is why it also runs with a replica and persistence on.
+
+### Trust
+
+Only match servers can call the write endpoint, over mutual TLS on an internal network. The client never reports a score; it reports moves to the match server, which computes the result. Anything else turns the leaderboard into a contest of modified clients.
+
+### What to measure
+
+Write-to-visible lag (time from match end to the rank changing on a replica), view latency at p99, replica lag, Redis memory against the instance size, and submissions rejected for unknown match ids.
+
+### Where reasonable engineers differ
+
+- **Approximate ranks for the long tail.** Past the top 10,000, many games show "top 12%" from a score histogram instead of an exact rank, which drops the need for one huge sorted set.
+- **Sharding by score range** keeps each set smaller at 10 times the players, at the cost of summing counts across shards to compute a rank.
+- **A queue between the API and Redis** smooths event spikes but adds lag to the 2 s budget and another component to run.
+
+Related: [partitioning and sharding](/learn/data/partitioning-and-sharding) for what changes when one set no longer fits one machine.
+
+</ModelAnswer>

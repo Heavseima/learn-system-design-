@@ -1,0 +1,297 @@
+export const reviewed = "2026-12";
+
+Picture a checkout service on 24 instances, each near the autoscaler's 70% CPU target. A marketing email lands at 10:00 and traffic doubles in under two minutes. The autoscaler notices about a minute later and asks for 24 more instances, which take three more minutes to boot, pull the image, warm the JVM and pass health checks. For those four minutes the original 24 carry double the load, p99 climbs past two seconds, and the load balancer returns 503s. Then the new instances arrive, each opens a pool of 20 connections, and 48 instances ask a database capped at 500 connections for 960.
+
+The autoscaler did exactly what it was configured to do. The configuration ignored three questions: which signal moves first, how long new capacity takes to become useful, and what sits behind the tier being scaled. This lesson gives you the arithmetic for each, and for deciding when a function that scales to zero is cheaper than a service that never sleeps.
+
+## Three ways to decide how much capacity to run
+
+Autoscaling is a control loop: measure something, compare it to a target, change the instance count. The three families differ in what they measure and when they act.
+
+| Approach | Acts on | Good at | Fails when |
+| --- | --- | --- | --- |
+| Reactive (target tracking, step policies) | The current value of a metric | Unplanned growth, slow drifts | Load rises faster than capacity can boot |
+| Scheduled | The clock | Known events: 09:00 logins, a batch window, a launch | The event moves, or traffic arrives that nobody scheduled |
+| Predictive | A forecast from past daily and weekly patterns | Regular cycles with slow-starting instances | Traffic has no history or breaks its pattern |
+
+They stack: scheduled or predictive scaling sets a floor before the known peak, and reactive scaling handles the surprises. AWS recommends its predictive scaling for exactly the cyclical, slow-to-initialise case.
+
+<Callout kind="decision">
+If you can name the time of your peak, schedule for it. Reactive scaling is for the load you could not predict, and it can only help with load that grows more slowly than your instances start.
+</Callout>
+
+## Choose a signal that moves before the damage
+
+The signal decides how early the loop sees trouble. Think of each candidate as leading, coincident or lagging relative to the thing you care about, which is users waiting.
+
+| Signal | Timing | Works for | The trap |
+| --- | --- | --- | --- |
+| Arrival rate per instance (requests per second per target) | Leading: it is the load itself | Request-serving tiers where cost per request is stable | Needs a measured capacity per instance to set the target |
+| Queue depth, consumer lag | Leading: work waiting that has not been done | Workers and stream consumers | Depth alone ignores how fast each item is processed |
+| CPU utilisation | Coincident | CPU-bound services | I/O-bound services sit at 20% CPU while their threads all wait |
+| Latency | Lagging: users are already waiting | An alarm, not a scaling input | A slow database raises latency, and adding callers makes it slower |
+
+Arrival rate leads because it is the cause; CPU and latency are effects. AWS offers request count per target as a predefined target-tracking metric for load-balanced groups.
+
+For workers, turn queue depth into a target with the processing rate. If one worker handles 20 messages a second and you will tolerate 30 seconds of waiting, each worker may hold a backlog of 600 messages. A backlog of 18,000 then asks for 30 workers. Raw depth with no rate attached under-scales slow workers and over-scales fast ones. See [queues and streams](/learn/distributed/queues-and-streams) for consumer lag.
+
+### Target tracking, cooldowns and flapping
+
+Target tracking is proportional control. The Kubernetes Horizontal Pod Autoscaler documents its rule as:
+
+```text
+desired = ceil(current_replicas * current_metric / target_metric)
+
+current = 40 pods, CPU 91%, target 70%
+desired = ceil(40 * 91 / 70) = ceil(52.0) = 52
+```
+
+Left alone, that loop oscillates: it adds pods, utilisation falls, it removes pods, utilisation jumps, it adds them back. Every cycle of this flapping costs cold starts and errors on the instances being removed.
+
+Three controls damp it, and the HPA defaults (as documented for Kubernetes 1.37, late 2026) show the usual shape:
+
+- **A tolerance band.** No change while the ratio of metric to target is within 10% of 1.0.
+- **Asymmetric speed.** Scale-up has no stabilisation window and may add 100% of current pods or 4 pods every 15 seconds, whichever is more. Scale-down uses a 300-second stabilisation window: the autoscaler acts on the highest recommendation of the last five minutes.
+- **Warm-up exclusion.** New instances should not vote until they are serving normally. AWS calls this default instance warmup, recommends enabling it, and notes it is off unless you set it; their suggested starting point is 300 seconds.
+
+Scale in slowly and scale out fast. The cost of the asymmetry is a few minutes of idle instances; the cost of the opposite is an outage.
+
+**Scale-in protection** is the other half. An instance midway through a 10-minute job should not be the one removed: mark busy workers protected (EC2 Auto Scaling has a per-instance flag), and give every serving instance a shutdown path that stops taking work, drains in-flight requests and exits. See [stateless services](/learn/scaling/stateless-services) for why that needs an instance that holds nothing that matters.
+
+## Headroom: surviving the spike while capacity boots
+
+The question that sets your target utilisation is: between the moment load starts rising and the moment new capacity serves traffic, how much can load grow? The fleet you already have must absorb all of it.
+
+Call that interval the lead time:
+
+```text
+lead time = detection + provisioning + warm-up
+
+detection:    metric period and evaluation      60 s  (assumed)
+provisioning: VM or node launch, image pull    120 s  (assumed)
+warm-up:      app start, caches, health checks  60 s  (assumed)
+lead time                                       240 s
+```
+
+Measure each of these for your own service; the values here are assumptions for the example. Now assume a load test showed one instance serves 150 requests per second before latency bends upwards, and baseline traffic is 3,000 requests per second.
+
+```text
+If load can double within the lead time:
+  peak during lead time = 6,000 rps
+  instances needed now  = 6,000 / 150 = 40
+  utilisation at baseline = 3,000 / (40 * 150) = 50%
+
+General rule:
+  max target utilisation = 1 / (growth factor within the lead time)
+```
+
+The growth factor depends on how fast your traffic ramps, so the lead time is the lever. For a ramp that doubles traffic over four minutes (25% per minute):
+
+| Lead time | Growth within lead time | Highest safe target |
+| --- | --- | --- |
+| 1 minute | 1.25 times | 80% |
+| 2 minutes | 1.5 times | 67% |
+| 4 minutes | 2 times | 50% |
+| A step change to 2 times | 2 times, whatever the lead time | 50% |
+
+Cutting the lead time buys utilisation directly: a pod placed on a node that already exists skips the VM launch, which is why teams keep spare node capacity and pre-pull images. Against a true step, reactive scaling buys nothing during the step itself. Only headroom, a schedule, or [shedding load](/learn/distributed/rate-limiting-and-backpressure) protects you.
+
+<ArchDiagram
+  title="A traffic spike meets an autoscaled tier"
+  nodes={[
+    { id: "users", label: "Users", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2 },
+    { id: "fleet", label: "Running instances", kind: "service", col: 3, row: 1, note: "40 x 150 rps max" },
+    { id: "scaler", label: "Autoscaler", kind: "worker", col: 3, row: 2, note: "target 50%" },
+    { id: "new", label: "New instances", kind: "service", col: 3, row: 3, note: "useful after 240 s" },
+    { id: "db", label: "Postgres", kind: "database", col: 5, row: 2, note: "max_connections 500" },
+  ]}
+  edges={[
+    { from: "users", to: "lb", label: "requests", both: true },
+    { from: "lb", to: "fleet", label: "route", via: "v" },
+    { from: "lb", to: "new", label: "route", via: "v" },
+    { from: "fleet", to: "scaler", label: "metrics" },
+    { from: "scaler", to: "new", label: "launch" },
+    { from: "fleet", to: "db", label: "pool of 10 each" },
+    { from: "new", to: "db", label: "pool of 10 each" },
+  ]}
+  steps={[
+    { title: "Steady state", text: "3,000 requests per second spread over 40 instances is 75 each, half of the 150 an instance can serve. The database holds 400 connections.", path: ["users", "lb", "fleet", "db"] },
+    { title: "Spike detected", text: "Traffic doubles. After the metric period the autoscaler sees utilisation above target and launches 40 more instances, which will not serve for another three minutes.", path: ["fleet", "scaler", "new"] },
+    { title: "The gap", text: "For the whole lead time the original 40 carry 6,000 requests per second, 150 each, exactly at their limit. The headroom bought in advance is the only thing between users and errors.", path: ["users", "lb", "fleet", "db"] },
+    { title: "Connection wall", text: "The new instances start and each opens 10 connections. 80 instances want 800 connections from a database that allows 500, so the new instances fail their checks or their first queries, and the autoscaler sees even more load.", path: ["users", "lb", "new", "db"] },
+  ]}
+  caption="Headroom carries the spike while new capacity boots; the database limit decides whether that capacity helps at all."
+/>
+
+## Serverless and scale to zero
+
+Functions and request-driven containers move the control loop into the platform: it starts an instance when a request finds none free and removes it after idling. You get scaling with no lead time to configure and a bill of zero when nothing happens. You pay with the cold start, a concurrency model you must understand, and per-request pricing that loses badly at steady volume.
+
+### Concurrency models
+
+Platforms differ in how many requests one instance takes at a time, and that changes everything downstream.
+
+| Platform (as of late 2026) | Requests per instance at once | Scale to zero | Limit worth knowing |
+| --- | --- | --- | --- |
+| AWS Lambda functions | One per execution environment | Yes | 1,000 concurrent executions per Region by default; each function adds at most 1,000 environments every 10 seconds |
+| Google Cloud Run services | Configurable; 80 by default in the console, up to 1,000 | Yes, unless minimum instances are set | Instance count times concurrency is your real parallelism |
+| Kubernetes with HPA | Whatever your process handles | Only with object or external metrics (beta in 1.37) | Resource metrics such as CPU do not exist at zero pods |
+| Kubernetes with KEDA | Whatever your process handles | Yes, from event sources such as queue length | The first message after zero waits for a pod to start |
+
+Lambda's documentation gives the sizing rule: concurrency equals requests per second times average duration in seconds. At 500 requests per second and 200 ms, that is 100 concurrent executions: 100 separate processes, each with its own memory, caches and, unless you prevent it, database connections.
+
+### Cold starts
+
+A cold start is the time to create an instance and run your initialisation code before the first request is handled. It depends on the runtime, the package size and what your init does, so measure yours: Lambda reports it per cold start as `Init Duration` in the `REPORT` log line. The mitigations each cost something:
+
+- **Keep init small.** Lazy-load rarely used clients, trim dependencies, avoid network calls at start-up. Costs engineering time only.
+- **Keep instances warm.** Lambda provisioned concurrency and Cloud Run minimum instances hold initialised instances ready, billed whether or not they serve: the always-on cost you were trying to avoid.
+- **Snapshot the initialised state.** Lambda SnapStart restores supported runtimes from a snapshot. Anything unique created at init, such as random seeds or connections, needs care after restore.
+
+### When the pricing wins and when it loses
+
+Functions bill per request plus memory-time; always-on instances bill per hour, busy or idle. This worked example is illustrative; check current price pages before deciding.
+
+```text
+Assumptions (prices close to AWS's published x86 list price
+in US East as of late 2026; free tier ignored):
+  function: 512 MB, 100 ms billed per request
+  price:    $0.0000166667 per GB-second, $0.20 per million requests
+  always-on alternative: 2 small instances at an assumed $35/month each
+
+Function cost per million requests:
+  0.5 GB * 0.1 s * 1,000,000 * $0.0000166667 = $0.83
+  request charge                              = $0.20
+  total                                       = $1.03
+
+Break-even with $70/month always-on:
+  70 / 1.03 = about 68 million requests a month
+  68,000,000 / 2,592,000 seconds in 30 days = about 26 requests per second
+```
+
+Below about 26 requests per second on average, the function is cheaper. Above it the instances win by a lot: if the pair can serve 300 requests per second, that rate through functions costs about 300 × 2,592,000 × $1.03 per million, roughly $800 a month against $70. A gateway in front of the function adds its own per-request charge and lowers the break-even further.
+
+<Callout kind="rule">
+Scale to zero pays for spiky, sparse and unpredictable traffic: webhooks, internal tools, nightly jobs, a new product with ten users. Steady traffic above a few tens of requests per second is usually cheaper on instances that never sleep. Run the arithmetic with your own duration and memory, because both multiply the function bill directly.
+</Callout>
+
+## The downstream trap
+
+Autoscaling a stateless tier moves the bottleneck to the first thing behind it that does not scale, most often a relational database with a fixed connection limit. PostgreSQL's `max_connections` is typically 100 by default, and each connection is a server process with its own memory, so raising the limit is not free either.
+
+The constraint to write down:
+
+```text
+max_instances * pool_size_per_instance  <=  max_connections - reserved
+
+max_connections 500, reserve 50 for admin, migrations and replicas
+pool size 10 per instance
+max_instances = (500 - 50) / 10 = 45
+```
+
+With the earlier example, a fleet sized to 40 at baseline can grow by only five instances before it hits the wall. Functions make this worse: one request per environment means 1,000 concurrent executions can mean 1,000 connections.
+
+The fixes, roughly in order of preference:
+
+- **Cap the autoscaler at what the database can take.** Set `maxReplicas`, the group maximum, or Lambda reserved concurrency from the arithmetic above. A cap turns an outage into queueing, which you can shed or absorb.
+- **Put a pooler between them.** PgBouncer in transaction mode, or a managed proxy such as Amazon RDS Proxy, lets thousands of client connections share a few hundred server connections. See [scaling the database](/learn/scaling/scaling-the-database) and, for pool sizing in Java, [connection pools and database performance](/learn/spring-data/connection-pools-and-performance).
+- **Shrink per-instance pools.** A pool of 10 on an instance that serves 75 requests per second with 5 ms queries is mostly idle.
+- **Take the database off the scaled path.** Reads from a cache or replica, writes through a queue, so a burst becomes a backlog instead of a connection storm.
+
+<Callout kind="failure">
+An autoscaler that responds to database slowness by adding callers creates a feedback loop: the database slows down, latency and CPU wait rise on the callers, the autoscaler adds instances, they open more connections, the database slows down further. Never scale a tier on latency when its latency is set by something it shares.
+</Callout>
+
+## Failure modes
+
+**Scaling on the wrong signal.** An I/O-bound service saturates its threads at 25% CPU and the CPU-based autoscaler never fires. Scale on requests per instance or in-flight requests, with a target from a load test.
+
+**Lead time longer than the ramp.** The autoscaler reacts correctly and too late, every time. Measure detection, provisioning and warm-up separately, cut the largest, and set the target from growth within the lead time.
+
+**Flapping.** Instance counts saw-tooth every few minutes, with errors on each scale-in. Widen the tolerance, lengthen the scale-down window, and keep warming instances out of the metric.
+
+**Scale-in kills work.** Long jobs restart or WebSocket users drop whenever load falls. Protect busy workers, drain on shutdown, make jobs resumable.
+
+**The connection wall.** New instances fail their first queries at the moment you need them. Cap instance count from the connection budget and pool in front of the database.
+
+**Cold starts on the critical path.** The first request after a quiet period is slow. Shrink init, or pay for warm capacity on the paths users notice.
+
+**Runaway scale.** A retry storm or a bot looks like demand, and the platform scales to the account limit. Set a maximum on every autoscaler and alert when one reaches it.
+
+## Checklist
+
+- [ ] The scaling signal leads load (arrival rate, in-flight requests or backlog with processing rate), and its target comes from a measured per-instance capacity.
+- [ ] Detection, provisioning and warm-up times are measured, and the target utilisation is derived from growth within that lead time.
+- [ ] Known peaks have scheduled or predictive capacity set before they arrive.
+- [ ] Scale-down is slower than scale-up, and new instances are excluded from the metric until warm.
+- [ ] Every instance drains in-flight work on shutdown; long-running workers use scale-in protection.
+- [ ] Every autoscaler has a maximum, derived from the database connection budget or another downstream limit.
+- [ ] The database sits behind a pooler, and pool size times maximum instances fits under its connection limit.
+- [ ] For functions, cold-start duration is measured from logs and the break-even against always-on has been computed with real prices.
+- [ ] An alert fires when any autoscaler reaches its maximum.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A Java API waits on a payment provider for most of each request. It autoscales on CPU with a 70% target. During a sale, latency triples and requests time out, but the instance count does not change. What is the most likely cause?",
+      options: [
+        "The scale-up stabilisation window is too long",
+        "The service is I/O-bound, so CPU stays well below 70% while threads are exhausted",
+        "The autoscaler cannot scale during a deploy",
+        "The tolerance band is too narrow",
+      ],
+      answer: 1,
+      why: "Threads blocked on a slow provider use almost no CPU, so the signal never crosses the target. Scale on in-flight requests or requests per instance. A longer window would delay scaling, not prevent it entirely.",
+    },
+    {
+      q: "New instances take 4 minutes from launch decision to serving. Your traffic can double within 4 minutes during a flash sale. One instance serves 200 requests per second at its limit. Baseline is 4,000 requests per second. How many instances should be running at baseline?",
+      options: ["20", "27", "40", "80"],
+      answer: 2,
+      why: "The running fleet must carry the 8,000 requests per second peak alone for the whole lead time: 8,000 / 200 = 40, which is 50% utilisation at baseline. 20 is the baseline need with no headroom, and it fails for four minutes.",
+    },
+    {
+      q: "Your team moves an API to functions that handle one request per execution environment. At peak it runs 600 concurrent executions, each opening a database connection. Postgres allows 300. What is the best first change?",
+      options: [
+        "Raise max_connections to 1,000",
+        "Increase the function memory so each request finishes faster",
+        "Put a connection pooler or managed proxy between the functions and the database, and cap concurrency to what it can serve",
+        "Switch the scaling signal to latency",
+      ],
+      answer: 2,
+      why: "One connection per execution scales connections with traffic. A pooler multiplexes them onto a fixed set of server connections, and a concurrency cap turns overload into throttling you control. Raising max_connections costs memory per process and moves the wall rather than removing it.",
+    },
+    {
+      q: "A webhook receiver gets 3 million requests a month, in bursts after partner batch jobs. Each request takes 80 ms at 256 MB. Using the assumed prices in this lesson, is a function or a pair of $35-a-month instances cheaper?",
+      options: [
+        "The function, by a wide margin",
+        "The instances, because bursts force functions to cold start",
+        "About the same",
+      ],
+      answer: 0,
+      why: "0.25 GB times 0.08 s times 3 million is 60,000 GB-seconds, about $1.00, plus $0.60 in request charges: under $2 a month against $70. Cold starts affect latency, not the bill, and a webhook sender rarely notices them.",
+    },
+    {
+      q: "After a deploy, an HPA-managed service oscillates between 20 and 35 pods every few minutes, with 5xx errors on each scale-down. Which change addresses the cause?",
+      options: [
+        "Lower the CPU target from 70% to 50%",
+        "Add more pods per scale-up step",
+        "Remove the tolerance band so the autoscaler reacts sooner",
+        "Lengthen the scale-down stabilisation window and drain pods on shutdown",
+      ],
+      answer: 3,
+      why: "Flapping comes from removing capacity as soon as utilisation dips. A longer stabilisation window scales down only on the highest recommendation of the recent past, and draining stops the errors on removal. A lower target shifts the oscillation without damping it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/), Kubernetes documentation. The scaling formula, tolerance, default behaviour policies and the rules for scaling to zero.
+- [Understanding Lambda Event Function scaling](https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html), AWS Lambda documentation. Concurrency arithmetic, reserved and provisioned concurrency, and the scaling-rate limits.
+- [Predictive scaling for Amazon EC2 Auto Scaling](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-predictive-scaling.html), AWS documentation. When forecast-driven capacity beats reactive scaling.
+- [Set the default instance warmup](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-default-instance-warmup.html), AWS documentation. Why warming instances must be kept out of the metric, and how to choose the value.
+- [About instance concurrency](https://docs.cloud.google.com/run/docs/about-concurrency), Google Cloud Run documentation. How many requests one container instance takes at once, and how that interacts with scaling.
+- [Scaling Deployments](https://keda.sh/docs/latest/concepts/scaling-deployments/), KEDA documentation. Event-driven scaling of Kubernetes workloads to and from zero.

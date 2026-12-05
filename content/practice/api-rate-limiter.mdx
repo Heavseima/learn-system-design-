@@ -1,0 +1,159 @@
+## The brief
+
+You run the platform team for a public REST API. Today each of the 30 gateway nodes keeps its own in-memory counters, so a customer who is allowed 600 requests a minute actually gets up to 30 times that when the load balancer spreads them well, and close to zero headroom when one node is hot. Support has two open escalations about it. The product manager hands you this ticket:
+
+> **Make rate limits real.** Limits are set per plan and must hold across the whole fleet.
+>
+> - Plans: Free, 60 requests a minute; Pro, 1,200 a minute; Enterprise, negotiated, up to 30,000 a minute. A client may burst up to one minute's allowance at once, then is held to the steady rate.
+> - An account can have up to 20 API keys. The plan limit applies to the account across all its keys. Each key also has its own limit of half the account's, so one leaked key cannot spend everything.
+> - About 200,000 keys are active on a busy day, across 50,000 accounts. Peak traffic is 40,000 requests a second across 30 gateway nodes in one region.
+> - The limiter may add at most 5 ms at p99 to a request.
+> - Rejected requests get HTTP 429 and must tell the client when to retry. Every response tells the client how much allowance is left.
+> - When sales changes an account's limit, it takes effect within a minute.
+> - If whatever stores the counters fails, the API stays up.
+
+A finished answer contains: the requirements restated with numbers, an estimate of the limiter's own load, the algorithm and why, where the state lives and how it is updated atomically, what the client sees, what happens when the store fails, and what you would measure.
+
+## Your design
+
+Write your design below before you open the model answer. Bullet points are fine.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "numbers-restated", text: "Restates each plan as a steady rate and a burst size, and states the peak calls per second the limiter itself must serve" },
+    { id: "algorithm", text: "Names the algorithm (token bucket, GCRA, sliding window log or sliding window counter) and explains how it behaves at the boundary where a fixed window would allow double the limit" },
+    { id: "atomic-op", text: "Enforces limits with an atomic operation in the shared store and says which one (a Lua script, a single INCR with expiry, a transaction), not a read followed by a write" },
+    { id: "key-and-account", text: "Checks the per-key and the per-account limit together, so a request rejected by one does not spend allowance in the other" },
+    { id: "shared-state", text: "Explains why per-node counters cannot enforce a fleet-wide limit and where the shared counters live" },
+    { id: "client-contract", text: "Returns 429 with a Retry-After computed from the bucket state, and remaining-allowance headers on every response" },
+    { id: "latency-budget", text: "Shows the limiter fits the 5 ms p99 budget, counting the network round trip and a timeout on the store call" },
+    { id: "store-failure", text: "Decides fail open or fail closed when the store is unreachable, says what limits still apply meanwhile, and what a customer sees" },
+    { id: "limit-changes", text: "Describes how a plan change reaches every gateway within a minute" },
+    { id: "clock", text: "Handles clock differences between gateway nodes, for example by taking time from the store" },
+    { id: "measure", text: "Names what to measure: rejections per plan, limiter latency, store errors and time spent failing open" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+### Requirements, with the numbers
+
+Each plan is a token bucket: a refill rate and a capacity.
+
+| Scope | Refill rate | Capacity (burst) |
+| --- | --- | --- |
+| Free account | 1 per second (60 a minute) | 60 |
+| Pro account | 20 per second (1,200 a minute) | 1,200 |
+| Enterprise account | up to 500 per second (30,000 a minute) | up to 30,000 |
+| Any key | half its account's rate | half its account's capacity |
+
+The limiter is consulted once per request, so it serves the full 40,000 calls a second at peak. The added latency budget is 5 ms at p99. Limit changes propagate within 60 s. Availability of the API outranks precision of the limit.
+
+### The estimate that sizes it
+
+```text
+calls to the store       = 40,000 per second (one script per request)
+state per bucket          ~ 100 bytes (assumption: a small hash, two fields, key name)
+buckets                   = 200,000 keys + 50,000 accounts = 250,000
+memory                    = 250,000 * 100 B = 25 MB
+```
+
+Memory is trivial. Throughput is the number to plan for. Assume, until you have measured it with `redis-benchmark` on your own instances, that one Redis shard handles 20,000 of these short scripts a second with headroom. Then two shards carry the peak and three primaries, each with a replica, leave room for growth and a lost node.
+
+### Algorithm: token bucket
+
+A fixed window (count requests per calendar minute) lets a client send a full minute's allowance at 12:00:59 and another at 12:01:00: twice the limit in two seconds. A token bucket has no boundary: tokens refill continuously, a burst can only spend what has accumulated, and after the burst the client is held to the refill rate. It also maps directly onto what the product asked for, a burst plus a steady rate. GCRA gives the same behaviour with a single stored timestamp and would be an equally good answer.
+
+### Where the state lives and how it changes
+
+Counters live in a Redis Cluster shared by all 30 gateways. Per-node counters cannot work: a node sees only the share of traffic the load balancer sends it, and that share is neither even nor stable.
+
+Each request runs one Lua script that refills and checks both buckets, and spends from both only if both allow it. Redis runs a script to completion without interleaving other commands, which is what makes the check and the spend atomic. A plain `GET` then `SET` from the gateway would let two nodes read the same balance and both spend it.
+
+```lua
+-- KEYS[1] key bucket, KEYS[2] account bucket; ARGV: rate per ms and capacity for each
+local t = redis.call("TIME")
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local function refill(k, rate, cap)
+  local v = redis.call("HMGET", k, "tokens", "ts")
+  local tokens = tonumber(v[1]) or cap
+  local ts = tonumber(v[2]) or now
+  return math.min(cap, tokens + math.max(0, now - ts) * rate)
+end
+local kr, kc, ar, ac = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local key_tokens, acct_tokens = refill(KEYS[1], kr, kc), refill(KEYS[2], ar, ac)
+local allowed = key_tokens >= 1 and acct_tokens >= 1
+if allowed then key_tokens, acct_tokens = key_tokens - 1, acct_tokens - 1 end
+redis.call("HSET", KEYS[1], "tokens", key_tokens, "ts", now)
+redis.call("HSET", KEYS[2], "tokens", acct_tokens, "ts", now)
+redis.call("PEXPIRE", KEYS[1], math.ceil(kc / kr))
+redis.call("PEXPIRE", KEYS[2], math.ceil(ac / ar))
+return { allowed and 1 or 0, tostring(key_tokens), tostring(acct_tokens) }
+```
+
+Three choices in that script matter:
+
+- **Time comes from Redis** (`TIME`), not from the gateway. Thirty gateway clocks drift apart; one store clock does not disagree with itself.
+- **Both keys carry the account id as a hash tag**, for example `rl:{acct_42}:key:k_9` and `rl:{acct_42}:acct`. Redis Cluster puts keys with the same tag in the same slot, which a multi-key script requires.
+- **Buckets expire once they would be full again.** An idle key costs no memory, and a missing bucket is read as full, which is the right answer.
+
+### Architecture
+
+<ArchDiagram
+  title="A shared token bucket in front of the API"
+  nodes={[
+    { id: "client", label: "API client", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2 },
+    { id: "gw", label: "Gateway (30 nodes)", kind: "gateway", col: 3, row: 2 },
+    { id: "redis", label: "Redis Cluster", kind: "cache", col: 3, row: 1, note: "3 primaries" },
+    { id: "api", label: "API services", kind: "service", col: 4, row: 2 },
+    { id: "plans", label: "Plan config", kind: "database", col: 3, row: 3, note: "cached 30 s" },
+  ]}
+  edges={[
+    { from: "client", to: "lb", label: "HTTPS", both: true },
+    { from: "lb", to: "gw", label: "route", both: true },
+    { from: "gw", to: "redis", label: "EVALSHA", both: true },
+    { from: "gw", to: "api", label: "allowed" },
+    { from: "plans", to: "gw", label: "limits" },
+  ]}
+  steps={[
+    { title: "Allowed", text: "The gateway runs the script with the limits from its plan cache. Both buckets have a token, both are spent, and the request goes on with remaining-allowance headers.", path: ["client", "lb", "gw", "redis", "gw", "api"] },
+    { title: "Rejected", text: "One bucket is empty. Nothing is spent, and the gateway answers 429 with Retry-After computed from the emptier bucket. The API services never see the request.", path: ["client", "lb", "gw", "redis", "gw", "lb", "client"] },
+    { title: "Store unreachable", text: "The script call times out after 2 ms. The gateway falls back to a local bucket holding one thirtieth of the account rate and lets the request through if that allows it.", path: ["client", "lb", "gw", "api"] },
+  ]}
+  caption="The shared store is consulted on every request, so its latency and its failure behaviour are the design."
+/>
+
+### What the client sees
+
+Every response carries the remaining allowance of the tighter of the two buckets, using the `RateLimit` and `RateLimit-Policy` fields from the IETF httpapi working group draft (many APIs still send `X-RateLimit-*` names; pick one and document it). A rejection is `429 Too Many Requests` (RFC 6585) with `Retry-After` in seconds, computed as `ceil((1 - tokens) / rate)` for the empty bucket. Clients that honour it stop hammering a limit they cannot pass.
+
+### Latency and failure
+
+An in-zone round trip is about 0.5 ms (the commonly cited datacenter figure), and the script does a handful of hash operations. The gateway sets a 2 ms timeout on the call, so the limiter cannot add more than about 2 ms even when Redis is slow, inside the 5 ms budget.
+
+When the call fails or times out, the gateway **fails open, but not unlimited**: it switches to a local in-memory bucket per account with one thirtieth of the account's rate. That over-admits when the load balancer is uneven, but it keeps every customer within roughly their limit and keeps the API up, which the brief ranks first. A breaker stops calling Redis for a few seconds after repeated timeouts so a sick store is not hammered. Failing closed would turn a cache outage into a full API outage, which is only right for limits that protect money, such as a spend cap.
+
+### Limit changes
+
+Plan limits live in the account database. Gateways cache them in process for 30 s, so a change from sales is live everywhere within 30 s, well inside the minute. The bucket itself needs no migration: the next call passes the new rate and capacity, and `math.min` clamps a lowered capacity at once.
+
+### What to measure
+
+Rejections per plan and per account (a spike on one account is either abuse or a customer about to call support), script latency at p50 and p99, store errors and timeouts, seconds spent in fallback mode per gateway, and hot slots in the cluster.
+
+### Where reasonable engineers differ
+
+- **Local limiting with periodic sync** (each node enforces a share and reconciles every second) removes the store from the request path and suits very high rates where a few percent over is acceptable.
+- **A sliding window counter** (two fixed-window counts, weighted) is cheaper to explain to customers as "requests in the last minute" and is accurate to within a few percent.
+- **Fail closed per plan:** some teams fail open for paid plans and closed for Free, trading a worse experience for free users against protection from abuse during an outage.
+
+For the mechanics and the trade-offs between algorithms, see [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure), and fire bursts at each algorithm in the [rate limiter lab](/labs/rate-limiter).
+
+</ModelAnswer>

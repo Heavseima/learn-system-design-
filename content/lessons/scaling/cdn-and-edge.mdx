@@ -1,0 +1,225 @@
+export const reviewed = "2026-12";
+
+Your storefront runs in one region on the US east coast. A customer in Sydney opens the home page, and before the first byte of HTML arrives, their browser has crossed the Pacific three times. The page then pulls 40 images and two script bundles, each from the same origin. Meanwhile a marketing email goes out and the origin, which serves those images itself, takes ten times its normal request rate.
+
+A content delivery network (CDN) fixes both problems: it answers from a server near the user, and it absorbs repeated requests so your origin does not see them. It also introduces the most embarrassing bug in web caching, one user's private page served to strangers. This lesson covers what to put at the edge, the headers that control it, how to change cached content safely, and where edge compute helps and where it does not.
+
+## How a CDN shortens the path and offloads the origin
+
+Distance sets a floor on latency. Light in optical fibre covers about 200,000 km a second, roughly two thirds of its speed in a vacuum. Sydney to the US east coast is roughly 15,000 km, so:
+
+```text
+one way  = 15,000 km / 200,000 km/s = 75 ms
+round trip >= 150 ms (real routes are longer)
+
+new HTTPS request from Sydney straight to origin:
+  TCP handshake 1 RTT + TLS 1.3 handshake 1 RTT + request 1 RTT
+  = 3 x 150 ms = 450 ms before the first byte
+
+through an edge assumed 10 ms away:
+  3 x 10 ms = 30 ms to reach the edge
+  cache hit:  done, about 30 ms
+  cache miss: + 1 RTT on the edge's already-open connection to origin
+              = 30 + 150 = 180 ms
+```
+
+The edge wins twice. A hit never crosses the ocean. A miss crosses it once instead of three times, because the edge keeps warm connections to your origin. That is why routing even uncacheable API traffic through a CDN can cut latency for distant users.
+
+Offload is plain arithmetic too. If the edge serves 20,000 asset requests a second at a hit ratio of 0.95, the origin sees 5% of them, 1,000 a second. The hit ratio is the number to watch: at 0.80 the origin sees 4,000, four times as many.
+
+Not everything belongs at the edge. Decide per response, not per site.
+
+| Response | Cacheable at a shared edge? | Typical header |
+| --- | --- | --- |
+| Versioned static assets (`app.3f9a1c.js`) | Yes, for a year | `public, max-age=31536000, immutable` |
+| Images and media | Yes, often for days | `public, max-age=86400` |
+| HTML that is the same for every visitor | Yes, briefly, with revalidation | `public, max-age=0, s-maxage=60` |
+| Public API responses (catalogue, prices) | Yes, for seconds to minutes | `public, s-maxage=30, stale-while-revalidate=30` |
+| Pages containing a user's name, cart or account | No; the browser may keep it | `private, no-cache` |
+| Sensitive responses (payment details, tokens) | No cache anywhere | `no-store` |
+| Writes (`POST`, `PUT`, `DELETE`) | No; they pass through to origin | None needed |
+
+## Cache-Control directives that matter
+
+These are the directives that decide what happens, as defined in RFC 9111 and described on MDN.
+
+| Directive | What it means | Common mistake |
+| --- | --- | --- |
+| `max-age=N` | Fresh for N seconds in any cache | Setting it on HTML, so users keep old HTML that points at deleted assets |
+| `s-maxage=N` | Overrides `max-age` in shared caches only; once stale, the shared cache must revalidate | Forgetting that browsers ignore it |
+| `public` | May be stored by shared caches, even for requests that carried `Authorization` | Adding it to an authenticated API response, which opts it into shared caching |
+| `private` | Only the user's own browser may store it | Assuming it encrypts or protects anything beyond caching |
+| `no-cache` | May be stored, but must be revalidated with the origin before every reuse | Using it when you meant "never store" |
+| `no-store` | No cache may store any part of it | Using it on assets that could be revalidated cheaply |
+| `immutable` | Will not change while fresh; skip revalidation even on reload | Using it on a URL whose content can change |
+| `stale-while-revalidate=N` | For N seconds after expiry, serve stale and refresh in the background | Assuming every CDN honours it; check yours |
+| `stale-if-error=N` | For N seconds after expiry, serve stale if origin returns 500, 502, 503 or 504 | Not setting it, so an origin outage is a site outage |
+
+**Validators make expiry cheap.** When the origin sends an `ETag` (an opaque version, often a content hash) or `Last-Modified`, a cache holding a stale copy asks again with `If-None-Match: "etag"`. If nothing changed, the origin replies `304 Not Modified` with no body, and the cache keeps serving its copy. The round trip remains; the transfer and most of the origin's work do not, provided the origin can compute the ETag without rendering the whole response.
+
+**Missing headers are not "do not cache".** Under RFC 9111, a cache may assign a heuristic freshness lifetime to a response with no explicit expiry, for example a fraction of the time since `Last-Modified`; the RFC suggests 10% as a typical setting. Always send `Cache-Control` explicitly.
+
+<ArchDiagram
+  title="A hit, a miss and a revalidation through a CDN"
+  nodes={[
+    { id: "browser", label: "Browser", kind: "client", col: 1, row: 2 },
+    { id: "edge", label: "Edge PoP", kind: "balancer", col: 2, row: 2, note: "10 ms from user" },
+    { id: "shield", label: "Origin shield", kind: "cache", col: 3, row: 2 },
+    { id: "origin", label: "Origin", kind: "service", col: 4, row: 2, note: "150 ms from edge" },
+    { id: "s3", label: "Object storage", kind: "storage", col: 4, row: 3 },
+  ]}
+  edges={[
+    { from: "browser", to: "edge", label: "GET", both: true },
+    { from: "edge", to: "shield", label: "miss", both: true },
+    { from: "shield", to: "origin", label: "miss", both: true },
+    { from: "origin", to: "s3", label: "read", both: true },
+  ]}
+  steps={[
+    { title: "Hit", text: "The edge holds a fresh copy and answers in about one short round trip. Origin and shield see nothing.", path: ["browser", "edge"] },
+    { title: "Miss", text: "Neither the edge nor the shield has it. The shield fetches once from origin, stores it, and so does the edge. Other edges that miss now hit at the shield instead of at origin.", path: ["browser", "edge", "shield", "origin", "s3"] },
+    { title: "Revalidation", text: "The edge's copy is past s-maxage. It sends If-None-Match with the stored ETag; the origin answers 304 with no body, and the edge serves its copy, fresh again.", path: ["browser", "edge", "shield", "origin"] },
+    { title: "Origin down", text: "The origin returns 503. With stale-if-error set, the edge serves its stale copy instead of the error, for the window you allowed.", path: ["browser", "edge", "shield", "origin"] },
+  ]}
+  caption="The shield turns many edges into one client of your origin; validators turn a stale copy into a 304 instead of a full download."
+/>
+
+## Cache keys and Vary
+
+A CDN stores each response under a cache key, by default the host and the full URL. Two requests with the same key get the same bytes. Two failure modes follow directly.
+
+**Key too broad: the wrong variant.** Your origin returns English or German based on `Accept-Language`, but the key does not include it. The first visitor's language is served to everyone. Any request input that changes the response must be in the key, or the response must not be cached.
+
+**Key too narrow: no hits.** Marketing links add `?utm_source=...`, so every campaign is a distinct key, and each new key is a miss. Configure the CDN to drop query parameters the origin ignores and to sort the rest.
+
+`Vary` is how the origin tells caches that a response depends on a request header. `Vary: Accept-Encoding` is normal and cheap, since there are only a few encodings. `Vary: Cookie` or `Vary: User-Agent` multiplies the key by every distinct value, which in practice means every user gets their own entry and the hit ratio falls to near zero. When a header has many values but few meaningful ones, normalise it at the edge first, for example map thousands of `User-Agent` strings to `mobile` or `desktop`, put that in a custom header, and vary on the custom header.
+
+## Versioned URLs instead of purging
+
+There are two ways to change something that is cached: give the new version a new URL, or ask every edge to drop the old one.
+
+| | Versioned URLs | Purge |
+| --- | --- | --- |
+| How | Content hash in the file name; HTML references the new name | API call to remove a URL, a prefix or a tag |
+| Takes effect | Immediately for anyone who loads the new HTML | After the purge propagates to every edge; timing varies by provider |
+| Browser caches | New URL, so no stale copy anywhere | A purge cannot reach browsers; they keep their copy until it expires |
+| Rollback | Old files are still there under their old names | Purge again and hope the old version is still at origin |
+| Cost to origin | Only the changed files miss | A broad purge empties the cache and sends a miss storm to origin |
+
+Use versioned URLs for every build artefact: `max-age=31536000, immutable`, and keep old versions deployed for a while, since cached HTML will still ask for them. Serve the HTML itself with a short `s-maxage` or `no-cache` so it picks up new asset names. Keep purging for content that cannot be versioned, such as a news article that was corrected, and purge by tag where your CDN supports it (Fastly calls these surrogate keys), so one call removes every page that showed the corrected item.
+
+## Caching API responses and personalised pages safely
+
+The classic leak goes like this. A product page shows "Hello, Priya" in the header. Someone adds `Cache-Control: public, max-age=60` to the page to cut origin load, or enables a CDN rule that caches all HTML regardless of headers. For the next minute, every visitor to that page in that region sees Priya's name, and if the page includes her cart or her email address, so do they. The same happens with a `Set-Cookie` header cached along with the response, which can hand one user's session cookie to the next.
+
+RFC 9111 gives you one built-in guard, and it is narrower than people assume. A shared cache must not reuse a response to a request that carried an `Authorization` header unless the response says `public`, `s-maxage` or `must-revalidate`. So adding `s-maxage` to an authenticated API is an explicit opt-in to sharing it. Requests authenticated by cookie get no such guard at all.
+
+<Callout kind="failure">
+Every response that depends on who is asking must say `private` or `no-store` explicitly, set by the framework by default for authenticated routes, not remembered per handler. Then add a test that requests a personalised page as two users through the CDN and asserts they differ.
+</Callout>
+
+The safe way to cache a personalised page is to split it. Cache the shared shell publicly and fetch the personal parts from an uncached API call, or assemble them at the edge. For API responses that are the same for every user of a tenant or a plan, put the tenant or plan in the URL or a normalised header in the cache key, never rely on a cookie.
+
+## Edge compute and protecting the origin
+
+Most CDNs now run your code at the edge, as functions in a lightweight runtime close to the user. It is good at work that needs only the request and small, local data:
+
+- redirects, rewrites and header normalisation for the cache key;
+- verifying a signed token before a request reaches origin;
+- assigning A/B buckets or routing by country;
+- resizing images and assembling cached fragments.
+
+It is limited by design. Cloudflare Workers, as of late 2026, allow 10 ms of CPU time per request on the free plan and 30 seconds by default on paid plans, with 128 MB of memory per isolate; other providers set different limits, so read yours. The bigger limit is physics. An edge function that queries a database in one region pays the long round trip on every query. Three sequential queries from Sydney to a Virginia database cost at least 3 × 150 ms, slower than running the same code next to the database. Keep edge code to what the edge already knows, or pair it with data replicated to the edge.
+
+**Origin shielding.** Each edge site misses independently, so a popular new object can trigger one origin fetch per site. A shield is a designated mid-tier cache that all edges fetch through, so the origin sees as few as one request per object. CloudFront's Origin Shield, for example, also collapses concurrent requests for the same object into one origin fetch. Turn on request collapsing wherever your CDN offers it; it is the CDN's version of the stampede protection in [caching strategies](/learn/scaling/caching-strategies).
+
+**Close the side door.** A CDN protects an origin only if attackers cannot reach the origin directly. Accept traffic only from the CDN: restrict by the provider's published address ranges, require a secret header the CDN adds, or use authenticated origin pulls with mutual TLS. Otherwise a flood aimed at your origin's address skips every cache and rate limit in front of it.
+
+## Failure modes
+
+**Private page cached publicly.** Users see someone else's name, cart or session. Mark personalised responses `private` or `no-store` by default, never cache responses carrying `Set-Cookie`, and test with two users.
+
+**Wrong variant served.** A header that changes the response is missing from the cache key. Add it to the key or `Vary`, after normalising it.
+
+**Hit ratio near zero.** `Vary: Cookie`, or unique query parameters on every link, make every request a new key. Normalise the key at the edge and watch hit ratio per path.
+
+**Purge storm.** A purge of everything during peak sends every request to origin at once. Prefer versioned URLs and tag purges, and put a shield with request collapsing in front of origin.
+
+**Broken pages after deploy.** Cached HTML references assets the deploy deleted. Keep previous asset versions available for at least the HTML's cache lifetime.
+
+**Origin bypass.** Traffic reaches the origin by IP, skipping the CDN. Lock the origin to CDN traffic only.
+
+## Checklist
+
+- [ ] Every response sets `Cache-Control` explicitly; none relies on heuristic freshness.
+- [ ] Build artefacts use content-hashed names with `max-age=31536000, immutable`; HTML uses `no-cache` or a short `s-maxage`.
+- [ ] Authenticated and personalised responses are `private` or `no-store` by default in the framework.
+- [ ] Responses with `Set-Cookie` are never stored in a shared cache.
+- [ ] The cache key includes every input that changes the response, and drops tracking parameters.
+- [ ] `stale-if-error` is set on content that can safely be served stale during an outage.
+- [ ] An origin shield or request collapsing is on, and the origin accepts traffic only from the CDN.
+- [ ] Hit ratio and origin request rate are on a dashboard, per path prefix.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "An authenticated JSON endpoint uses a bearer token in the Authorization header. To cut load, someone adds Cache-Control: s-maxage=60. What changes?",
+      options: [
+        "Nothing; shared caches never store responses to Authorization requests",
+        "Browsers cache it for 60 seconds",
+        "Shared caches may now store it and serve one user's response to other users",
+        "The CDN revalidates it every 60 seconds with the user's token",
+      ],
+      answer: 2,
+      why: "RFC 9111 lets a shared cache reuse a response to an Authorization request only if it says public, s-maxage or must-revalidate, and s-maxage is one of them. The protection the first option describes is exactly what s-maxage switches off.",
+    },
+    {
+      q: "You want the browser to keep index.html but check with the server before every use, so a deploy is picked up immediately. Which header?",
+      options: ["no-store", "no-cache", "max-age=0, immutable", "private, max-age=3600"],
+      answer: 1,
+      why: "no-cache allows storing but requires revalidation before each reuse, so an unchanged page costs a 304 and a changed one is fetched. no-store throws away the copy and forces a full download every time.",
+    },
+    {
+      q: "After adding Vary: User-Agent to product pages, the CDN hit ratio drops from 0.9 to 0.1. What is the best fix?",
+      options: [
+        "Remove Vary and serve the desktop page to everyone",
+        "Raise s-maxage from 60 to 3,600 seconds",
+        "Normalise User-Agent to a device class at the edge and vary on that",
+        "Purge the cache more often",
+      ],
+      answer: 2,
+      why: "There are thousands of User-Agent strings, so each becomes its own cache entry. Collapsing them to two or three classes restores sharing while keeping the variants. A longer TTL does not help when almost every key is new.",
+    },
+    {
+      q: "A team purges the whole CDN on every deploy so users see new CSS. During a peak-hour deploy the origin falls over. What should they change?",
+      options: [
+        "Purge in smaller batches",
+        "Use content-hashed asset URLs with a long max-age and stop purging assets",
+        "Lower max-age on CSS to 60 seconds",
+        "Add more origin instances",
+      ],
+      answer: 1,
+      why: "A new hash gives new CSS a new URL, so nothing needs purging and only the changed files miss. Batching the purge or shortening max-age still sends repeated miss traffic to origin, and more instances only treat the symptom.",
+    },
+    {
+      q: "An edge function validates a session by querying a Postgres database in one region, then renders the page. Users far from that region report it is slower than before. Why?",
+      options: [
+        "Edge functions have less CPU than origin servers",
+        "Each database query from the edge pays the long round trip to the region, possibly several times per request",
+        "The CDN cannot cache responses from edge functions",
+        "Edge functions cannot open TCP connections",
+      ],
+      answer: 1,
+      why: "The function moved closer to the user but further from its data, so every sequential query crosses the distance that the CDN was meant to remove. Verify a signed token at the edge instead, or keep the work at origin. CPU limits are real but are not what users are feeling here.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111). The definitive semantics of freshness, validation, `Vary` and every `Cache-Control` directive, including the rule for `Authorization`.
+- [Cache-Control](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control), MDN. Directive-by-directive explanations with the header combinations for common cases.
+- [RFC 5861: HTTP Cache-Control Extensions for Stale Content](https://www.rfc-editor.org/rfc/rfc5861). The definitions of `stale-while-revalidate` and `stale-if-error`.
+- [Use Amazon CloudFront Origin Shield](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/origin-shield.html), AWS documentation. How a shield layer and request collapsing reduce origin load, and when it does not help.
+- [Workers limits](https://developers.cloudflare.com/workers/platform/limits/), Cloudflare documentation. Current CPU, memory and subrequest limits for one edge compute platform.

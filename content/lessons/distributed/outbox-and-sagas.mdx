@@ -1,0 +1,279 @@
+export const reviewed = "2026-12";
+
+The order service saves an order in Postgres and then publishes `OrderPlaced` to Kafka, where the inventory and email services pick it up. Month-end reconciliation finds 37 paid orders that inventory never reserved and nobody was emailed about. The logs show nothing wrong: each of those orders was committed a few milliseconds before a pod was killed during a deploy.
+
+The code has a **dual write**: two systems updated one after the other, with no way to make them agree when the process dies between the two. Every service that owns a database and emits events has this problem, whether or not anyone has noticed yet.
+
+This lesson fixes the single-service case with the transactional outbox, explains why two-phase commit is rarely the answer across services, and then coordinates work that spans several services with a saga, including what a saga cannot protect you from.
+
+## The dual-write problem, precisely
+
+There are two orders in which to do the writes, and both fail.
+
+**Commit first, then publish.**
+
+1. The order service commits `INSERT INTO orders ... (812, 'paid')`.
+2. The pod receives `SIGKILL` from a rolling deploy, or the broker is unreachable and the publish times out after retries.
+3. Order 812 exists. `OrderPlaced` for 812 never does. Inventory and email are never told.
+
+**Publish first, then commit.**
+
+1. The service publishes `OrderPlaced` for 812. Inventory reserves stock and email sends a confirmation.
+2. The commit fails: a serialization failure, a constraint violation, a failover.
+3. Every downstream system acted on an order that does not exist.
+
+There is a third, quieter failure even when nothing crashes. Two requests update order 812 concurrently. Request A commits first, then request B. B's publish reaches the broker before A's. Consumers apply the events in the wrong order and end with A's state while the database holds B's.
+
+Retries do not fix any of these, because the gap is between two systems that share no transaction. The fix is to have only one write.
+
+## The transactional outbox
+
+Write the event into a table in the same database, in the same transaction as the business change. A separate **relay** reads that table and publishes to the broker. Now the order and its event commit or fail together, and the broker becomes something you can catch up with later.
+
+```sql
+CREATE TABLE outbox (
+  id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  aggregate_type text        NOT NULL,
+  aggregate_id   text        NOT NULL,
+  event_type     text        NOT NULL,
+  payload        jsonb       NOT NULL,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  published_at   timestamptz
+);
+
+CREATE INDEX outbox_unpublished
+  ON outbox (created_at) WHERE published_at IS NULL;
+
+BEGIN;
+UPDATE orders SET status = 'paid' WHERE id = 812;
+INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload)
+VALUES ('order', '812', 'OrderPaid',
+        '{"orderId": 812, "totalCents": 4000}');
+COMMIT;
+```
+
+The `id` travels with the event as its message id, so consumers can deduplicate. `aggregate_id` becomes the partition key, which keeps all events for one order in order on the broker; the Debezium outbox router uses the same column for the same reason.
+
+<ArchDiagram
+  title="Transactional outbox with an inbox at the consumer"
+  nodes={[
+    { id: "client", label: "Checkout", kind: "client", col: 1, row: 2 },
+    { id: "svc", label: "Order service", kind: "service", col: 2, row: 2 },
+    { id: "db", label: "Postgres", kind: "database", col: 3, row: 2, note: "orders + outbox" },
+    { id: "relay", label: "Outbox relay", kind: "worker", col: 4, row: 2, note: "poll or CDC" },
+    { id: "broker", label: "Kafka", kind: "queue", col: 5, row: 2 },
+    { id: "inv", label: "Inventory service", kind: "service", col: 5, row: 4 },
+    { id: "invdb", label: "Inventory DB", kind: "database", col: 4, row: 4, note: "inbox table" },
+  ]}
+  edges={[
+    { from: "client", to: "svc", label: "pay", both: true },
+    { from: "svc", to: "db", label: "one tx" },
+    { from: "db", to: "relay", label: "read", style: "async" },
+    { from: "relay", to: "broker", label: "publish" },
+    { from: "broker", to: "inv", label: "OrderPaid", style: "async" },
+    { from: "inv", to: "invdb", label: "one tx" },
+  ]}
+  steps={[
+    { title: "Write once", text: "The order update and the outbox row commit in one Postgres transaction. Either both exist or neither does, and the request returns without touching Kafka.", path: ["client", "svc", "db"] },
+    { title: "Relay publishes", text: "The relay reads unpublished rows, publishes each keyed by order id, waits for the broker's acknowledgement and marks the rows published. Inventory consumes the event.", path: ["db", "relay", "broker", "inv", "invdb"] },
+    { title: "Relay crash", text: "The relay publishes and dies before marking the row. On restart it reads the same row and publishes it again. Inventory's inbox already holds that event id, so the second copy does nothing.", path: ["db", "relay", "broker", "relay", "db", "relay", "broker", "inv", "invdb"] },
+    { title: "Broker down", text: "Kafka is unreachable. Orders still commit and outbox rows accumulate. When the broker returns, the relay drains the backlog in order.", path: ["client", "svc", "db", "relay"] },
+  ]}
+  caption="The outbox turns two writes into one, and moves the remaining risk to duplicates, which the inbox absorbs."
+/>
+
+### Polling relay or change data capture
+
+There are two ways to build the relay.
+
+| Property | Polling publisher | Log-based CDC (for example Debezium) |
+| --- | --- | --- |
+| How it reads | Queries `WHERE published_at IS NULL` on an interval | Tails the database's write-ahead log through a replication slot |
+| Added latency | Up to one poll interval | Usually well under a second |
+| Load on the database | A query per interval, plus an update per batch | Log decoding; no queries on the table |
+| Order | By `created_at` or id, which is not commit order | Commit order, as the log records it |
+| Moving parts | A loop in your service | A connector cluster and a replication slot to monitor |
+| Cleanup | Delete published rows in batches | Delete rows right after insert; the log already has them |
+
+Polling is a few dozen lines and a good place to start at low volume. Watch its ordering trap: a sequence id is taken when the row is inserted and `now()` returns the transaction's start time, neither of them when it commits, so a slow transaction can commit a row with a lower id after the relay has already moved past it. A relay that remembers "last id seen" skips that row forever. Query for unpublished rows instead of a high-water mark, and run one relay at a time per ordering key.
+
+CDC reads changes in commit order with no polling load, which is why Debezium ships an outbox event router for exactly this table shape. You pay with a connector to operate and a replication slot that, if the connector stalls, makes Postgres retain write-ahead log until the disk fills.
+
+<Callout kind="rule">
+The outbox gives you at-least-once publication, never exactly once. The relay can always publish and crash before it records that it did. Every consumer of outbox events must deduplicate on the event id.
+</Callout>
+
+### The inbox on the consumer side
+
+The consumer half of the pattern is an **inbox**: a table of processed event ids, written in the same transaction as the consumer's own change. It is the dedup table from [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency), and the reasoning is identical. If the inventory service also emits events, its outbox insert goes into that same transaction, so "consumed, applied, and announced" is one commit.
+
+## Why not two-phase commit
+
+Two-phase commit (2PC) makes several resource managers commit atomically: a coordinator asks every participant to prepare, and only if all vote yes does it tell them to commit. It is correct, and it is rarely used between services, for three reasons.
+
+- **It blocks.** A participant that voted yes must hold its locks until it hears the decision. If the coordinator dies after the votes, participants stay in doubt, holding locks on hot rows, until the coordinator recovers.
+- **Availability multiplies down.** Every participant must be up for any transaction to commit. Three services each available 99.9% of the time give a commit path available at most 0.999 × 0.999 × 0.999 ≈ 99.7%.
+- **The participants cannot join.** Kafka's transactions cover Kafka only, and another team's HTTP API has no prepare phase at all.
+
+Inside one database, or between two databases you run that both support it, 2PC can be the right tool. Across service boundaries, use an outbox for each service and a saga for the workflow.
+
+## Sagas: a sequence of local transactions
+
+A **saga**, as defined by Garcia-Molina and Salem in 1987, is a long transaction broken into a sequence of local transactions, each with a **compensating action** that semantically undoes it. Either every step completes, or the steps that did complete are compensated in reverse order.
+
+"Semantically" is the key word. You cannot un-send an email or un-charge a card. A refund is a compensation for a charge; it is a new transaction with its own record, not a rollback.
+
+There are two ways to coordinate the steps.
+
+| Property | Choreography | Orchestration |
+| --- | --- | --- |
+| Who decides the next step | Each service reacts to the previous service's event | A saga orchestrator sends commands and records state |
+| Where the workflow is visible | Spread across every participant's event handlers | In one place, as a state machine or workflow |
+| Coupling | Services know each other's events | Services know only their own commands |
+| Adding a step | Change several services | Change the orchestrator |
+| Good for | Two or three steps with an obvious flow | Four or more steps, branching, timeouts, compensations |
+| Typical failure | Nobody can say what state an order is in | The orchestrator becomes a place where business logic piles up |
+
+<Callout kind="decision">
+Start with orchestration once a flow has compensations. Choreography looks simpler on the whiteboard, but a failed step three services deep is far easier to debug when one component holds the saga's state and its history.
+</Callout>
+
+## A worked saga: order, inventory, payment
+
+Order the steps so the hard-to-undo one comes as late as possible. Chris Richardson's *Microservices Patterns* names three kinds of step: **compensatable** steps that can be undone, one **pivot** step after which the saga commits to finishing, and **retriable** steps after the pivot that must eventually succeed.
+
+| Step | Service | Action | Compensation | Kind |
+| --- | --- | --- | --- | --- |
+| 1 | Order | Create order 812 as `PENDING` | Mark `REJECTED` | Compensatable |
+| 2 | Inventory | Reserve 2 units of SKU-17 | Release the reservation | Compensatable |
+| 3 | Payment | Charge 40.00 with key `saga-812` | Refund, if ever needed | Pivot |
+| 4 | Order | Mark `CONFIRMED` | None: retried until it succeeds | Retriable |
+| 5 | Email | Send confirmation | None: retried until it succeeds | Retriable |
+
+Reserving stock before charging means a declined card costs you a released reservation, not a refund. Here is that path.
+
+<SequenceDiagram
+  title="An order saga that compensates after a declined payment"
+  actors={["Saga orchestrator", "Order", "Inventory", "Payment"]}
+  messages={[
+    { from: "Saga orchestrator", to: "Order", label: "create 812 as PENDING" },
+    { from: "Order", to: "Saga orchestrator", label: "created", kind: "reply" },
+    { from: "Saga orchestrator", to: "Inventory", label: "reserve 2 x SKU-17" },
+    { from: "Inventory", to: "Saga orchestrator", label: "reserved r-55", kind: "reply" },
+    { from: "Saga orchestrator", to: "Payment", label: "charge 40.00, key saga-812" },
+    { from: "Payment", to: "Saga orchestrator", label: "declined", kind: "fail" },
+    { note: "The pivot failed, so undo the completed steps in reverse order." },
+    { from: "Saga orchestrator", to: "Inventory", label: "release r-55" },
+    { from: "Inventory", to: "Saga orchestrator", label: "released", kind: "reply" },
+    { from: "Saga orchestrator", to: "Order", label: "reject 812" },
+    { from: "Order", to: "Saga orchestrator", label: "REJECTED", kind: "reply" },
+    { note: "Compensations are retried until they succeed, so each one must be idempotent." },
+  ]}
+  caption="Compensation is forward progress: new transactions that undo the business effect, not a database rollback."
+/>
+
+Three details make this work in production.
+
+- **The orchestrator's state is durable.** It records each step's outcome before sending the next command, through its own outbox. If it crashes after step 2, it resumes at step 3, not at step 1. A [durable workflow engine](/learn/distributed/durable-workflows) gives you this for free.
+- **Every command and compensation is idempotent.** The orchestrator will resend after timeouts. The payment command carries `saga-812` as its idempotency key so a resend cannot charge twice.
+- **A timeout is not a failure.** If payment does not answer, the charge may have happened. Query or retry with the same key until you know; compensating on a timeout can refund nothing while the card was charged, or release stock for an order that is in fact paid.
+
+## Living without isolation
+
+A saga commits each step as it goes, so other transactions see its intermediate states. That is the lack of the I in ACID, and it allows the anomalies Richardson lists: **lost updates** (one saga overwrites a change another made), **dirty reads** (a reader sees a step that is later compensated) and **fuzzy reads** (two steps of one saga read different versions of the same data).
+
+Concrete version: saga A reserves the last unit of SKU-17. Customer B sees "out of stock" and leaves. A's payment is declined and it releases the unit. B saw a state that never became real and lost a sale.
+
+The countermeasures are design choices, not settings.
+
+- **Semantic lock.** A `PENDING` status is an application-level lock. Other operations check it: a cancel request for a `PENDING` order waits or is refused, and a report excludes pending orders.
+- **Commutative updates.** Design steps so order does not matter. `available = available - 2` and its compensation `available = available + 2` commute with other sagas' changes; `available = 7` does not.
+- **Pessimistic ordering.** Put steps that can fail before steps that publish effects others will read, as the table above does with payment and email.
+- **Reread before writing.** Before applying a step, check the record is still in the state the saga expects, using a version column, and fail the step if not.
+
+<Callout kind="failure">
+A compensation that can fail is the worst bug in a saga. If "release reservation" throws because the reservation expired, the saga is stuck half-undone. Write compensations that succeed when the thing they undo is already gone, retry them forever with backoff, and alert a human when one has been retrying for too long.
+</Callout>
+
+## Failure modes
+
+**Publishing from inside the transaction.** A developer calls the broker inside the `BEGIN ... COMMIT` "to be safe". The event goes out, the commit fails, and you have the publish-first failure again. Only the relay talks to the broker.
+
+**Outbox table bloat.** Published rows are never deleted. The table grows by millions of rows a day and the relay's query slows down. Delete published rows in small batches, or partition by day and drop old partitions.
+
+**Stalled replication slot.** The CDC connector stops consuming. Postgres keeps every segment of write-ahead log the slot has not confirmed, and the disk fills. Alert on slot lag in bytes, and know how to drop and recreate the slot.
+
+**Lost ordering in the relay.** Several relay instances publish rows in parallel, or a polling relay tracks a high-water mark. Events for one order arrive out of order or not at all. Partition relay work by `aggregate_id`, and select unpublished rows rather than rows above a mark.
+
+**Saga stuck in the middle.** A participant is down for an hour and the saga waits on it with no deadline. Give each step a timeout that leads to a retry or a compensation, and give operators a view of sagas in each state with a way to push one forward or back.
+
+## Checklist
+
+- [ ] No code path writes the database and calls the broker as two separate steps.
+- [ ] Outbox rows are written in the same transaction as the change they describe.
+- [ ] Events carry a unique id and are keyed by the aggregate id.
+- [ ] Every consumer deduplicates in an inbox written in the same transaction as its effect.
+- [ ] The relay preserves per-aggregate order, and published rows are cleaned up.
+- [ ] If you use CDC, replication slot lag is alerted on.
+- [ ] Each saga step has a compensation or is explicitly a pivot or retriable step, in that order.
+- [ ] Compensations are idempotent and succeed when there is nothing left to undo.
+- [ ] Intermediate states are visible as `PENDING`-style statuses that other code respects.
+- [ ] Timeouts lead to a status query or a retry with the same key, never straight to compensation.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service writes the order and the outbox row in one transaction. A polling relay selects rows with id greater than the last id it published, using a bigserial id. Occasionally an event is never published. Why?",
+      options: [
+        "The relay is crashing between publish and update",
+        "A transaction that took a lower id committed after the relay had moved past it",
+        "Kafka is dropping messages under load",
+        "The outbox insert is rolled back while the order commits",
+      ],
+      answer: 1,
+      why: "Sequence values are handed out when a transaction inserts, not when it commits. A slow transaction can make id 1001 visible after 1002 has been published and the mark has advanced. A relay crash would cause a duplicate, not a loss. Select unpublished rows instead.",
+    },
+    {
+      q: "In an order saga the steps are: charge card, reserve inventory, create shipment. Inventory reservation fails often. What is the cheapest improvement?",
+      options: [
+        "Switch from orchestration to choreography",
+        "Wrap all three steps in a two-phase commit",
+        "Reserve inventory before charging, so the common failure needs no refund",
+        "Retry the reservation until it succeeds",
+      ],
+      answer: 2,
+      why: "Put compensatable steps before the pivot. A failed reservation after a charge needs a refund, which costs fees and customer trust. Retrying forever cannot conjure stock that does not exist.",
+    },
+    {
+      q: "The orchestrator sends a charge command and the payment service times out. What should the orchestrator do next?",
+      options: [
+        "Retry the charge with the same idempotency key, or query its status, until the outcome is known",
+        "Compensate immediately by releasing inventory and rejecting the order",
+        "Send the charge again with a new key",
+        "Mark the order confirmed, since most charges succeed",
+      ],
+      answer: 0,
+      why: "A timeout means the outcome is unknown, not failed. Compensating could leave a charged customer with a rejected order, and a new key could charge twice. The same key makes the retry safe.",
+    },
+    {
+      q: "A team proposes using the outbox to publish events, and argues consumers no longer need to deduplicate because the event is only written once. What do you tell them?",
+      options: [
+        "They are right as long as CDC is used instead of polling",
+        "The relay can publish and crash before recording it, so consumers will see duplicates",
+        "They are right if the broker has idempotent producers enabled",
+        "Duplicates only happen if two relays run at once",
+      ],
+      answer: 1,
+      why: "The outbox removes lost and phantom events, not duplicates. A CDC connector that restarts from its last committed log position republishes too, and the broker's idempotent producer does not survive a relay restart.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html), Chris Richardson, microservices.io. The pattern, its relay options and why consumers must still be idempotent.
+- [Pattern: Saga](https://microservices.io/patterns/data/saga.html), Chris Richardson, microservices.io. Choreography and orchestration with examples, and a pointer to the isolation countermeasures in his book.
+- [Outbox event router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html), Debezium documentation. A production CDC relay: expected table shape, topic routing and the aggregate id as the message key.
+- [Sagas](https://dl.acm.org/doi/10.1145/38713.38742) (Garcia-Molina and Salem, SIGMOD 1987). The original definition of a saga and compensating transactions, written for long-lived database transactions.

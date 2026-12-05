@@ -1,0 +1,23 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
+/* Consistent hashing: the ring drawing and membership controls. */
+.ringWrap { overflow-x: auto; }
+.ringWrap:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+/* Below 420px the labels would shrink past legibility, so the ring scrolls inside its box instead. */
+.ring { display: block; width: 100%; min-width: 420px; max-width: 540px; height: auto; margin-inline: auto; }
+
+.circle { fill: none; stroke: var(--color-rule-2); stroke-width: 1; }
+.arc { fill: none; stroke: var(--color-ink); stroke-width: 6; stroke-linecap: butt; }
+.token { stroke: var(--color-rule); stroke-width: 1; }
+.token[data-mine="true"] { stroke: var(--color-ink); stroke-width: 2.5; }
+.key { fill: none; stroke: var(--color-rule); stroke-width: 1; }
+.key[data-moved="true"] { fill: var(--color-ink); stroke: var(--color-ink); }
+.tokenLabel { fill: var(--color-ink); font-family: var(--font-outlier); font-size: var(--text-xs); font-weight: 500; }
+.center { fill: var(--color-ink); font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; }
+.centerNote { fill: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); font-weight: 500; }
+
+.membership { display: grid; gap: var(--space-sm); padding-top: var(--space-md); border-top: var(--rule-hair) solid var(--color-rule-2); }
+.row { display: flex; flex-wrap: wrap; gap: var(--space-xs); align-items: end; }
+.change { font-size: var(--text-sm); color: var(--color-ink-2); }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--space-xl); }
+.legend { display: flex; flex-wrap: wrap; gap: var(--space-xs) var(--space-lg); margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); color: var(--color-ink-2); }
+.legend li { display: flex; align-items: center; gap: var(--space-xs); }

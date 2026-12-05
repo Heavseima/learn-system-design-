@@ -1,0 +1,233 @@
+export const reviewed = "2026-12";
+
+Your search API looks healthy on every dashboard you own. Each of its 50 index shards answers in 8 ms at p50 and 40 ms at p99. Yet the search endpoint itself shows a p50 of 30 ms and a p99 above 200 ms, and the product team wants to know why a service built from fast parts is slow.
+
+The answer is arithmetic. A request that waits for 50 backends is as slow as the slowest of them, and the chance that one of 50 has a bad moment is high. At scale the tail of each component becomes the typical experience of the whole. This lesson shows you how to predict that effect, where the slow calls come from, and which fixes pull the tail in without quietly doubling your load.
+
+## Why the tail becomes the median
+
+Jeffrey Dean and Luiz André Barroso set out the problem in "The Tail at Scale" (Communications of the ACM, 2013). Their example: a server that usually responds in 10 ms but takes one second at its 99th percentile. A user request served by one such server is slow 1 time in 100. A request that must collect answers from 100 of them in parallel is slow 63% of the time.
+
+The general form: if each of N parallel calls independently has probability p of being slow, the request is slow when at least one is.
+
+```text
+P(request hits at least one slow call) = 1 - (1 - p)^N
+
+p = 0.01 (each call is slow 1% of the time)
+```
+
+| Fan-out N | Share of requests that wait on a slow call |
+| --- | --- |
+| 1 | 1.0% |
+| 5 | 4.9% |
+| 10 | 9.6% |
+| 20 | 18.2% |
+| 50 | 39.5% |
+| 100 | 63.4% |
+| 200 | 86.6% |
+
+At a fan-out of 50, your search API, roughly two requests in five include at least one call at its p99. The backend's p99 has become something close to the endpoint's p60.
+
+Run it backwards to set targets. If the endpoint's p99 must equal a single backend's slow threshold at a fan-out of 100, each backend may be slow with probability `1 - 0.99^(1/100)`, about 0.01%. You need the backend's p99.99 to be where you thought its p99 was. The paper makes the same point from the other side: even if only 1 in 10,000 calls takes over a second, a request touching 2,000 such servers is slow almost one time in five.
+
+The paper also reports a measurement from a real Google service with this shape. At the root, the 99th percentile for one random leaf to answer was 10 ms; for all leaves to answer it was 140 ms; and for 95% of leaves it was 70 ms. Waiting for the last 5% of leaves accounted for half of the total.
+
+<Callout kind="rule">
+Any request that fans out to N backends experiences their tail roughly N times as often. Track latency at the percentile your fan-out turns into the user's median, and alert on it, not on the backend p50 that always looks fine.
+</Callout>
+
+These numbers assume slow calls are independent. When the cause is shared, such as the whole fleet near saturation, every call is slow together, and the techniques below that rely on a second, healthy replica stop working.
+
+## Where slow calls come from
+
+The paper lists the usual sources of variability: shared resources contended by other applications on the same machine, background daemons that cause multi-millisecond hiccups, global resources such as network switches and shared file systems, maintenance activities including log compaction and garbage collection, multiple layers of queueing, CPU power and thermal throttling, garbage collection inside SSDs, and power-saving modes that take time to wake. In a typical backend service you will meet them as:
+
+| Source | What it looks like | Where to look |
+| --- | --- | --- |
+| Garbage collection pauses | Latency spikes on one instance at a time, aligned with GC logs | GC pause metrics, allocation rate |
+| Queueing near saturation | Tail grows sharply as utilisation rises, on every instance | Utilisation against latency, queue length |
+| Noisy neighbours | One host slow while its peers are fine, with nothing changed in your code | Host-level CPU steal, disk and network contention |
+| Background work | Periodic spikes: compaction, backups, cron, log rotation | Correlate spikes with schedules |
+| Cold caches | Slow after deploys, restarts or failover, then recovering | Hit ratio per instance over time |
+| Retries | A bimodal tail at timeout plus a second attempt | Retry counts, attempt number in traces |
+
+Queueing deserves its own warning. Its effect on the tail is not linear: the closer a server runs to full, the longer the occasional queue behind a slow request, which is why the [queue lab](/labs/queue) shows wait times climbing steeply near full utilisation. Retries deserve another: a call that times out at 200 ms and succeeds on retry takes more than 200 ms by construction, so a retry policy writes a floor into your tail.
+
+The paper's conclusion is that eliminating every source of variability is impractical, especially on shared machines. The goal is to build systems that tolerate slow components, the way fault-tolerant systems tolerate failed ones.
+
+## Hedged and tied requests
+
+The most direct fix uses replicas you already run. Dean and Barroso describe a **hedged request**: send the request to the replica you prefer, and if it has not answered after a short delay, send the same request to another replica, use whichever answers first and cancel the other.
+
+Sending both copies immediately doubles the load. The paper's refinement is to wait until the first request has been outstanding longer than the 95th-percentile expected latency for that class of request, which limits the extra load to about 5% while shortening the tail substantially. It reports a Google benchmark reading 1,000 keys from a BigTable spread across 100 servers, where hedging after 10 ms cut the 99.9th-percentile latency from 1,800 ms to 74 ms while sending only 2% more requests.
+
+<ArchDiagram
+  title="A fan-out request, a slow replica and a hedge"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 3 },
+    { id: "agg", label: "Search aggregator", kind: "service", col: 3, row: 3, note: "waits for all 50" },
+    { id: "others", label: "Shards 1 to 49", kind: "service", col: 3, row: 1, note: "p50 8 ms" },
+    { id: "c1", label: "Shard 50 replica 1", kind: "service", col: 5, row: 3, note: "GC pause 1 s" },
+    { id: "c2", label: "Shard 50 replica 2", kind: "service", col: 5, row: 5, note: "healthy" },
+  ]}
+  groups={[{ label: "Shard 50", col: 5, row: 3, cols: 1, rows: 3 }]}
+  edges={[
+    { from: "client", to: "agg", label: "query", both: true },
+    { from: "agg", to: "others", label: "49 sub-queries", both: true },
+    { from: "agg", to: "c1", label: "sub-query", both: true },
+    { from: "agg", to: "c2", label: "hedge after p95", via: "v", both: true },
+  ]}
+  steps={[
+    { title: "Normal", text: "The aggregator sends 50 sub-queries in parallel and answers when the last returns. With every shard near its median, the response is the slowest of 50 fast calls.", path: ["client", "agg", "others", "agg", "c1", "agg", "client"] },
+    { title: "One slow backend", text: "Replica 1 of shard 50 is in a one-second pause. The other 49 answered in milliseconds, but the client waits the full second, because the response is the maximum of its parts.", path: ["client", "agg", "c1", "agg", "client"] },
+    { title: "Hedged", text: "Once the call to replica 1 passes the p95 for this request type, the aggregator sends the same sub-query to replica 2, takes its answer and cancels the first. About 5% of sub-queries get a second copy.", path: ["agg", "c1", "agg", "c2", "agg", "client"] },
+    { title: "Hedging with no budget", text: "Under overload every replica is slow, so every call passes the old p95 and is hedged. Load on the shards doubles exactly when they have no room, and both replicas get slower.", path: ["agg", "c1", "agg", "c2"] },
+  ]}
+  caption="The response is the maximum of its parts; a hedge helps only when another replica is healthy and the extra load is capped."
+/>
+
+**Tied requests** remove the delay. The client sends the request to two servers at once, each tagged with the identity of the other. When one server starts executing it, it tells the other to cancel or deprioritise its copy. The paper suggests a small gap of about two network message delays between the two sends, so both servers do not start the same work when their queues are empty. In Google's cluster file system, on a mostly idle cluster, the paper reports tied requests cutting median latency by 16% and the 99.9th percentile by nearly 40%, with under 1% added disk utilisation.
+
+Tied requests target queueing delay specifically: once a request starts executing, its remaining time varies much less, so having it wait in two queues and run in one is cheap. They need servers that can talk to each other about cancellation, which hedging does not.
+
+<Lab id="tail-latency">Raise the fan-out and watch the end-to-end p99 climb, then turn on hedging at different delays and compare the latency gained with the extra requests sent.</Lab>
+
+## Hedging needs a budget
+
+A hedge that triggers on a fixed p95 threshold sends about 5% extra requests only while the system behaves as it did when the threshold was measured. In overload, most calls exceed that threshold, almost every call is hedged, and the backend receives up to twice its traffic at the moment it can least afford it. The hedges that were meant to rescue a few slow calls now keep the whole tier overloaded.
+
+Three rules keep hedging safe:
+
+1. **Cap the rate.** Allow at most a fixed share of requests to be hedged, enforced locally with a token bucket, the same way the Amazon Builders' Library article on retries recommends limiting retries.
+2. **Hedge only idempotent work.** Reads, lookups and searches. A payment or any write without an idempotency key must never be sent twice.
+3. **Cancel the loser and mark hedges low priority.** The paper notes that tagging hedges as lower priority than primary requests reduces their overhead further.
+
+In TypeScript, with the budget refilling at 0.05 tokens per request so hedges cannot exceed 5% over time:
+
+```ts
+const budget = { tokens: 10, max: 10, refill: 0.05 };
+
+async function hedged<T>(call: (signal: AbortSignal) => Promise<T>, hedgeAfterMs: number): Promise<T> {
+  budget.tokens = Math.min(budget.max, budget.tokens + budget.refill);
+  const controllers = [new AbortController()];
+  const attempts = [call(controllers[0].signal)]; // call picks a replica per attempt
+  const waited = await Promise.race([
+    attempts[0].then(() => "done", () => "done"),
+    new Promise((resolve) => setTimeout(() => resolve("slow"), hedgeAfterMs)),
+  ]);
+  if (waited === "slow" && budget.tokens >= 1) {
+    budget.tokens -= 1;
+    controllers.push(new AbortController());
+    attempts.push(call(controllers[1].signal));
+  }
+  try {
+    return await Promise.any(attempts);
+  } finally {
+    controllers.forEach((c) => c.abort()); // cancel whichever is still running
+  }
+}
+```
+
+Take `hedgeAfterMs` from a recent per-endpoint p95 rather than a constant, and export a counter of hedges sent and hedges won. If hedges rarely win, the slowness is shared and hedging is only adding load.
+
+## The other techniques and what each costs
+
+| Technique | What it does | What you pay | Use when |
+| --- | --- | --- | --- |
+| Hedged requests | Second copy to another replica after a delay | A few percent more load; needs idempotency and a cap | Reads with replicas and uncorrelated slowness |
+| Tied requests | Queue in two places, execute in one | Server-to-server cancellation | Queueing dominates the variance |
+| Timeouts with a deadline budget | Each hop gets only the time left on the caller's clock | Some requests fail fast instead of succeeding slowly | Every call path; it bounds the tail you can be blamed for |
+| Partial, good-enough results | Answer once enough shards reply; skip optional parts | Slightly incomplete answers | Search, feeds, recommendations, optional widgets |
+| Load-aware balancing | Send to the least-loaded of a few candidates; take slow hosts out of rotation | Load information at the balancer | Uneven hosts, noisy neighbours, GC pauses |
+| Reducing fan-out | Fewer calls per request: batch keys per server, replicate small data, cache merged results | Memory, staleness, data placement work | When N is the multiplier you control |
+
+**Deadline budgets.** A request with 300 ms left should not call a dependency with a 1-second timeout. Pass the remaining deadline down and derive each call's timeout from it; gRPC documents deadline propagation for exactly this. Set the timeout itself from a high percentile of the dependency, not a round number, as the Builders' Library article describes. The [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers) lesson covers the mechanics.
+
+**Good enough.** The paper describes Google's search systems returning slightly incomplete results once an acceptable fraction of the corpus has been searched, and skipping non-essential subsystems such as ads or spelling correction when they do not answer in time. The product has to agree which parts are optional before an engineer decides at 3 a.m.
+
+**Load-aware balancing.** Picking the less loaded of two random servers performs exponentially better than picking one at random, as Mitzenmacher showed and the paper cites. The paper also describes latency-induced probation: temporarily excluding a slow machine while sending it shadow requests to see when it recovers. The [load balancing](/learn/scaling/load-balancing) lesson compares the algorithms.
+
+**Reducing fan-out** is often the cheapest fix because it changes N. Fetching 1,000 keys as one batched call per server rather than one call per key, or replicating a small lookup table into every shard, removes calls that could have been slow.
+
+## Failure modes
+
+**Watching averages.** Dashboards show backend p50 and mean latency, both fine, while users see the fanned-out tail. Chart p99 and p99.9 per dependency and end to end, and compute what the fan-out turns them into.
+
+**Hedge storms.** An overload makes every request cross the hedge threshold and load doubles. Cap hedges with a token bucket, derive the threshold from a recent percentile, and alert when the hedge rate leaves its normal band.
+
+**Hedging non-idempotent calls.** A write sent twice charges twice or creates duplicates. Hedge reads only, or require an idempotency key that the server enforces.
+
+**Correlated slowness.** Every replica is slow at once because they share a cause: a hot partition, a saturated database, a bad deploy. Hedging and retries only add load. Shed load, fix the shared cause, and use partial results.
+
+**Retry amplification.** Each layer retries three times, so one slow leaf turns into dozens of calls. Retry at one layer, with a budget, and pass deadlines down so lower layers stop working on requests nobody is waiting for.
+
+**Unbounded fan-out.** A query that touches every shard grows slower as you add shards for capacity. Route by key where you can, and track fan-out per request as a metric.
+
+## Checklist
+
+- [ ] End-to-end and per-dependency p99 and p99.9 are on one dashboard, alongside fan-out per request.
+- [ ] You have computed which backend percentile your fan-out turns into the endpoint's p99.
+- [ ] Every outbound call has a timeout derived from the remaining request deadline.
+- [ ] Hedging, where used, applies only to idempotent calls, waits for a recent p95, and is capped by a budget.
+- [ ] Hedges and retries are counted and alerted on when their rate rises.
+- [ ] The product has agreed which parts of a response may be partial or dropped when slow.
+- [ ] Balancing uses load information (least outstanding requests or two random choices), not plain round robin.
+- [ ] Known sources of pauses (GC, compaction, backups, cold caches after deploy) have been checked against latency spikes.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A recommendation endpoint calls 20 backends in parallel. Each one exceeds 100 ms on 1% of calls, independently. Roughly what share of endpoint requests take more than 100 ms?",
+      options: ["1%", "About 18%", "About 50%", "20%"],
+      answer: 1,
+      why: "1 - 0.99^20 is about 0.18. Adding the probabilities to get 20% overcounts requests that hit two slow calls; using 1% ignores the fan-out entirely.",
+    },
+    {
+      q: "During an incident, your database replicas are all at 95% CPU and latency has tripled on every one. A colleague proposes turning on hedged reads to cut the tail. What do you expect?",
+      options: [
+        "The tail improves, because the faster replica always wins",
+        "No change, because hedges are cancelled",
+        "Load rises towards double on already saturated replicas and latency gets worse",
+        "Only the p50 improves",
+      ],
+      answer: 2,
+      why: "Hedging works when slowness is uncorrelated, so another replica is likely fast. Here the cause is shared, almost every read crosses the hedge threshold, and the extra copies add load to replicas with no headroom.",
+    },
+    {
+      q: "Your endpoint fans out to 100 shards and its p99 target is 50 ms. Which shard-level measurement must be under 50 ms for that target to hold?",
+      options: ["The shard p50", "The shard p99", "The shard p99.9", "The shard p99.99"],
+      answer: 3,
+      why: "For 1% of requests to hit a slow call across 100 independent calls, each call may be slow only about 0.01% of the time: the p99.99. A shard p99 under 50 ms still leaves about 63% of requests waiting on a slower call.",
+    },
+    {
+      q: "Which call is safe to hedge as written?",
+      options: [
+        "GET /products?ids=1,2,3 against read replicas",
+        "POST /payments with no idempotency key",
+        "POST /orders that decrements stock",
+        "A call that publishes an event to a topic",
+      ],
+      answer: 0,
+      why: "A read has no side effect, so a duplicate costs only load. The other three change state, and a second copy can charge, decrement or publish twice unless an idempotency key makes the duplicate a no-op.",
+    },
+    {
+      q: "A search service waits for all 40 index shards. Product analysis shows the best result almost never comes from one particular shard, and users abandon slow searches. Which change cuts the tail most cheaply?",
+      options: [
+        "Return results once an agreed fraction of shards has answered, and log when that happens",
+        "Double the shard count so each shard holds less data",
+        "Raise every shard timeout to 2 seconds",
+      ],
+      answer: 0,
+      why: "A good-enough answer stops the slowest shard from setting the response time, at the cost of occasionally incomplete results. More shards raises the fan-out and makes the tail worse; a longer timeout makes slow requests slower.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/) (Dean and Barroso, Communications of the ACM 56(2), 2013, [doi:10.1145/2408776.2408794](https://doi.org/10.1145/2408776.2408794)). The source of the fan-out argument, hedged and tied requests, probation and good-enough results.
+- [Timeouts, retries, and backoff with jitter](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) (Marc Brooker, Amazon Builders' Library). Choosing timeouts from latency percentiles and capping retries with a token bucket.
+- [Deadlines](https://grpc.io/docs/guides/deadlines/), gRPC documentation. How a deadline set by the first caller is propagated to every downstream call.
+- [The Power of Two Choices in Randomized Load Balancing](https://www.eecs.harvard.edu/~michaelm/abstracts/tpds2001.html) (Mitzenmacher, IEEE Transactions on Parallel and Distributed Systems, 2001). Why sampling two servers and picking the less loaded beats random assignment by so much.

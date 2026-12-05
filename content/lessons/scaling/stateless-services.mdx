@@ -1,0 +1,257 @@
+export const reviewed = "2026-12";
+
+Your account service runs on one 8 vCPU virtual machine. Peak CPU has crept from 45% to 75% over six months, and the next size up is 16 vCPUs. That buys roughly one more year of the same growth, and then you are back here. Meanwhile, every deploy logs out everyone who is signed in, because sessions live in a map inside the process.
+
+Adding a second machine looks easy. It is not, until the process stops holding anything another instance would need. This lesson shows you how to find that state, where each kind should live instead, how to make instances safe to kill at any moment, and why ten instances do not give you ten times the throughput.
+
+## Where vertical scaling stops
+
+Vertical scaling means a bigger machine. Horizontal scaling means more machines behind a [load balancer](/learn/scaling/load-balancing). Most services should do the first until it hurts, because it changes no code.
+
+| | Vertical (bigger machine) | Horizontal (more machines) |
+| --- | --- | --- |
+| Code changes | None | State must leave the process |
+| Ceiling | The largest instance type your provider sells | Shared dependencies: database, cache, locks |
+| Failure domain | One machine; a restart is an outage | One instance of N; others keep serving |
+| Deploys | Downtime or a blue-green pair | Rolling, one instance at a time |
+| Cost curve | Steps: each size up roughly doubles the bill | Linear in instances, plus the balancer |
+| Where it stops | Hardware limit, or a single process that cannot use more cores | Contention on whatever all instances share |
+
+Two signals say vertical is over. The first is that the biggest machine you can buy, or afford, will be full within your planning horizon. The second arrives sooner and matters more: you need a deploy or a host failure to stop being an outage. Even a service at 10% CPU wants at least two instances for that reason alone.
+
+<Callout kind="rule">
+Run at least two instances of anything users depend on, from day one. The work of making a service safe to run twice is the same work as making it safe to run twenty times, and it is far cheaper before the codebase depends on local state.
+</Callout>
+
+## Find the state hiding in your process
+
+"Stateless" does not mean the service has no data. It means nothing a later request needs is kept only inside one instance. A request may land on any instance, and any instance may vanish between two requests from the same user.
+
+State hides in five places. Each one has a standard new home.
+
+| State in the process | What breaks with two instances | Where it moves |
+| --- | --- | --- |
+| Login sessions in memory | User is logged out whenever a request lands elsewhere | Signed cookie, or a session store such as Redis |
+| In-memory cache | Instances disagree; writes invalidate one copy of N | A shared cache, or accept short-lived per-instance copies |
+| Files on local disk (uploads, exports) | File exists on one instance only, and disappears with it | [Object storage](/learn/data/object-storage) |
+| WebSocket connections | A message for user A is produced on an instance that does not hold A's socket | A pub/sub broker that every instance subscribes to |
+| In-process scheduler (cron, timers) | The 02:00 job runs once per instance | A single scheduler with a lease, or jobs on a queue |
+
+**Sessions.** A signed cookie keeps the session on the client, so the server holds nothing. It suits small sessions: RFC 6265 asks browsers to support at least 4,096 bytes per cookie, and that is the practical ceiling. Its cost is revocation. A signed cookie is valid until it expires, so "log out everywhere" needs a server-side denylist, which is a session store by another name. A session store such as Redis keeps a small id in the cookie and the data on the server. You can revoke it instantly, at the price of one lookup of about half a millisecond per request and a new dependency that must stay up. The [authentication lesson](/learn/security/authentication) covers the security side of this choice.
+
+**Caches.** A per-instance cache is fine for data that is the same everywhere and changes rarely, such as configuration or a currency list. For anything a user writes, it is a bug waiting for a second instance: the write invalidates the cache on the instance that handled it and nowhere else. Move it to a shared cache, as described in [caching strategies](/learn/scaling/caching-strategies).
+
+**WebSockets.** You cannot move a live TCP connection between machines. What you move is the routing. Each instance subscribes to a broker channel (Redis pub/sub, NATS, a Kafka topic); whichever instance produces a message publishes it, and the instance holding the recipient's socket delivers it. When an instance dies, its clients reconnect to another one and resume. Plan for that reconnect storm; see [realtime transports](/learn/foundations/realtime-transports).
+
+**Schedulers.** A `setInterval` or an in-process cron library runs on every instance. Either run scheduled work in one place that holds a lease (see [leases and locks](/learn/distributed/consensus-and-coordination)), or have the scheduler only enqueue a job and let any worker take it from a queue.
+
+<ArchDiagram
+  title="A request before and after an instance dies"
+  nodes={[
+    { id: "client", label: "Browser", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2 },
+    { id: "api1", label: "api-1", kind: "service", col: 3, row: 1 },
+    { id: "api2", label: "api-2", kind: "service", col: 3, row: 2 },
+    { id: "api3", label: "api-3", kind: "service", col: 3, row: 3 },
+    { id: "store", label: "Session store", kind: "cache", col: 4, row: 2, note: "sessions, TTL 30 min" },
+  ]}
+  edges={[
+    { from: "client", to: "lb", label: "HTTPS", both: true },
+    { from: "lb", to: "api1", via: "v", both: true },
+    { from: "lb", to: "api2", both: true },
+    { from: "lb", to: "api3", via: "v", both: true },
+    { from: "api1", to: "store", label: "get session", both: true },
+    { from: "api2", to: "store", label: "get", both: true },
+    { from: "api3", to: "store", label: "get session", both: true },
+  ]}
+  steps={[
+    { title: "Before: normal request", text: "The balancer picks api-1. It reads the session by the id in the cookie from the shared store and answers. Nothing about this user is left behind in api-1.", path: ["client", "lb", "api1", "store"] },
+    { title: "api-1 dies", text: "The host fails. Health checks eject api-1 within a few seconds and the next request goes to api-2, which reads the same session from the store. The user notices nothing.", path: ["client", "lb", "api2", "store"] },
+    { title: "Same failure, memory sessions", text: "Had the session lived in api-1's memory, api-2 would find no session and send the user to the login page. Every user who was on api-1 is logged out at once.", path: ["client", "lb", "api2"] },
+  ]}
+  caption="The instance is disposable because the session outlives it. Requests in flight on api-1 when it died still fail; only the next ones are saved."
+/>
+
+## Sticky sessions, and what they cost
+
+Sticky sessions (session affinity) send every request from one client to the same instance, usually through a cookie the balancer sets. AWS Application Load Balancer, for example, issues an `AWSALB` cookie that names the target. It lets you keep in-memory sessions and scale out anyway. That is why teams reach for it, and why it is a compromise rather than a fix.
+
+What you pay:
+
+- **Instance death still loses state.** Stickiness routes around the problem while the instance is healthy. When it dies, its users lose their sessions exactly as before.
+- **Load becomes uneven.** One heavy customer pinned to one instance stays there. A new instance added under load receives only new sessions, so scaling out does not relieve the hot instances until old sessions expire. AWS documents manual rebalancing steps for this reason.
+- **Deploys and scale-in slow down.** Draining an instance either waits for its sessions to end or cuts them off.
+- **Source-IP affinity is worse.** Thousands of users behind one corporate NAT or mobile carrier gateway share an IP and land on one instance.
+
+Affinity is still right in two cases. WebSocket and other long-lived connections are inherently sticky for their lifetime. And routing by a key, such as tenant id with [consistent hashing](/learn/data/partitioning-and-sharding), can make a per-instance cache far more effective. In both, the instance holds an optimisation, never the only copy of something.
+
+<Callout kind="decision">
+Use stickiness to improve cache locality, never for correctness. Test it by turning stickiness off in staging: if anything breaks, you have state that will be lost on the next crash.
+</Callout>
+
+## Instances that are safe to kill
+
+A stateless instance can be started, stopped and replaced at any time. That needs three properties.
+
+**Fast start.** Autoscaling and recovery are only as fast as boot. Load configuration from the environment, connect lazily or in parallel, and avoid warming large caches before taking traffic. Use a readiness check so the balancer waits until the instance can actually serve.
+
+**Idempotent operations.** A request may be retried on another instance after the first one died halfway. If the first instance charged a card before dying, the retry must not charge it again. Accept an idempotency key on every write endpoint, as described in [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency).
+
+**Graceful shutdown.** On a deploy, the orchestrator sends `SIGTERM`, waits a grace period, then sends `SIGKILL`. In Kubernetes the grace period defaults to 30 seconds, and the pod is removed from Service endpoints at the same time as the signal is sent, not before. So for a moment, new requests can still arrive at an instance that is shutting down. A correct handler fails readiness, waits for that removal to propagate, stops accepting, finishes in-flight work, closes pools and exits before the deadline. In a Node service:
+
+```ts
+let shuttingDown = false;
+
+app.get("/ready", (_req, res) => {
+  res.status(shuttingDown ? 503 : 200).end();
+});
+
+const server = app.listen(8080);
+
+process.on("SIGTERM", async () => {
+  shuttingDown = true;
+  // Endpoint removal races the signal; keep serving while it propagates.
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  // Stop accepting, close idle keep-alive sockets, wait for in-flight requests.
+  server.close(async () => {
+    await db.end();
+    await redis.quit();
+    process.exit(0);
+  });
+  server.closeIdleConnections();
+  // Exit on our own terms before the orchestrator's SIGKILL at 30 s.
+  setTimeout(() => process.exit(1), 25_000).unref();
+});
+```
+
+Background workers do the equivalent: stop taking new jobs, finish or hand back the current one (a negative acknowledgement returns it to the queue), and release any locks.
+
+### The twelve-factor rules that matter here
+
+The Twelve-Factor App, written by engineers at Heroku, is still the shortest statement of these rules. Six of its twelve factors carry this lesson.
+
+| Factor | The rule | What breaks if you ignore it |
+| --- | --- | --- |
+| III. Config | Configuration comes from the environment | Each instance needs a hand-edited file; images differ per environment |
+| IV. Backing services | Databases, caches and brokers are attached resources named by URL | Swapping a failed Redis means a code change |
+| VI. Processes | Processes are stateless and share nothing; it calls sticky sessions a violation | Everything in the table above |
+| VIII. Concurrency | Scale out by running more processes | One process grows until it hits the machine |
+| IX. Disposability | Start fast, shut down gracefully on `SIGTERM`, survive sudden death | 502s on every deploy, lost jobs |
+| XI. Logs | Write logs to stdout as a stream | Logs vanish with the instance that wrote them |
+
+## What horizontal scale costs: coordination
+
+Moving state out of the process does not remove it. It moves it to something every instance shares, and sharing has a price that grows with the number of instances.
+
+Neil Gunther's Universal Scalability Law models this. Relative capacity with N instances is `C(N) = N / (1 + α(N − 1) + βN(N − 1))`. The α term is contention: work that queues for a shared resource, such as a connection pool, a hot row or a single Redis key. It caps throughput, as Amdahl's law does. The β term is coherency: the cost of keeping instances in agreement, such as broadcasting invalidations to every peer. Because it grows with N squared, it makes throughput fall as you add instances. Gunther shows the model is equivalent to a queueing bound in his 2008 paper listed below.
+
+An illustrative example, with assumed coefficients α = 0.05 and β = 0.001:
+
+```text
+C(N) = N / (1 + 0.05 * (N - 1) + 0.001 * N * (N - 1))
+
+N = 8:   8 / (1 + 0.35 + 0.056) =  8 / 1.406 = 5.7
+N = 16: 16 / (1 + 0.75 + 0.240) = 16 / 1.990 = 8.0
+N = 32: 32 / (1 + 1.55 + 0.992) = 32 / 3.542 = 9.0
+N = 64: 64 / (1 + 3.15 + 4.032) = 64 / 8.182 = 7.8
+
+peak near N = sqrt((1 - α) / β) = sqrt(950), about 31
+```
+
+Doubling from 32 to 64 instances buys less than nothing. The numbers are made up; the shape is not. Measure throughput at 1, 2, 4 and 8 instances under a [load test](/learn/scaling/load-testing-and-profiling), fit α and β, and you learn where your ceiling is before production finds it. Then cut the shared work: fewer database round trips per request, no all-to-all chatter between instances, no single global lock.
+
+## Failure modes
+
+**Logged out on every deploy.** Sessions or carts live in process memory. Users report being signed out at release time. Move sessions to a signed cookie or a session store.
+
+**The job that runs N times.** An in-process scheduler sends the daily digest email once per instance. It appears the day you scale from one instance to three. Move scheduling to one leased runner or a queue, and make the job idempotent anyway.
+
+**Connection exhaustion on scale-out.** Each instance opens its own database pool. Twenty instances with a pool of 10 open 200 connections, and Postgres ships with `max_connections` set to 100. Autoscaling under load is exactly when this fires. Budget connections per instance, or put a pooler in front, as covered in [scaling the database](/learn/scaling/scaling-the-database).
+
+**502s at every rollout.** The process exits on `SIGTERM` immediately, or is killed while requests are in flight. Implement the shutdown sequence above and check the grace period is longer than your slowest request.
+
+**Files that exist on one instance.** An upload lands on local disk and a later download hits another instance and returns 404. Write to object storage and serve through presigned URLs.
+
+**Sticky hot spot.** One instance runs at 95% CPU while the others idle, because a large tenant is pinned to it. Remove stickiness or switch from cookie affinity to a balancing algorithm that reacts to load.
+
+## Checklist
+
+- [ ] The service runs with at least two instances in every environment that users touch.
+- [ ] Sessions live in a signed cookie or a shared store, and a test restarts an instance mid-session.
+- [ ] No user-written data is cached only in process memory.
+- [ ] Uploads and generated files go to object storage, never local disk.
+- [ ] Scheduled jobs run once per schedule across the fleet, and are idempotent.
+- [ ] Every write endpoint accepts an idempotency key or is naturally idempotent.
+- [ ] `SIGTERM` fails readiness, drains in-flight work and exits before the grace period ends.
+- [ ] Instances × pool size stays below the database's connection limit at maximum scale.
+- [ ] Throughput has been measured at several instance counts, and you know where it flattens.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "You scale a service from one instance to three. The next morning, customers get three copies of the daily summary email. What is the cause?",
+      options: [
+        "The load balancer retried the request on three instances",
+        "An in-process scheduler fires once on every instance",
+        "The email provider deduplicates per instance, not per message",
+        "Sticky sessions were not enabled",
+      ],
+      answer: 1,
+      why: "Each instance runs its own copy of the timer, so the job runs once per instance. Move it to a single leased scheduler or a queue. A retry by the balancer would affect one request, not a scheduled batch.",
+    },
+    {
+      q: "A team turns on cookie-based sticky sessions so they can keep sessions in memory. An instance crashes. What do its users see?",
+      options: [
+        "Nothing; the balancer moves their sessions to a healthy instance",
+        "A short delay while the session is copied over",
+        "They are logged out, because the only copy of their session died",
+        "An error until the crashed instance restarts",
+      ],
+      answer: 2,
+      why: "Stickiness chooses where requests go; it does not replicate anything. The balancer routes them to a healthy instance, which has no session for them. Getting an error until restart is wrong too: the balancer does reroute, it just cannot restore the state.",
+    },
+    {
+      q: "Pods are terminated during a rollout and the balancer logs a burst of 502s each time, even though the app handles SIGTERM by closing the server immediately. What is the most likely fix?",
+      options: [
+        "Increase the number of replicas",
+        "Keep serving for a few seconds after SIGTERM, then stop accepting and drain",
+        "Lower terminationGracePeriodSeconds so pods die faster",
+        "Switch the load balancer to least connections",
+      ],
+      answer: 1,
+      why: "Endpoint removal happens concurrently with SIGTERM, so traffic still arrives for a moment after the signal. Failing readiness and waiting before closing covers that window. A shorter grace period makes the problem worse, and more replicas only spread the same errors.",
+    },
+    {
+      q: "Load tests show 4 instances serve 3,600 requests per second and 8 instances serve 4,000. What should you investigate before adding more instances?",
+      options: [
+        "A shared resource every request waits on, such as a hot row, a lock or the database pool",
+        "Whether the load balancer algorithm is round robin",
+        "Whether instances are using enough memory",
+        "Nothing; throughput is still rising, so keep adding instances",
+      ],
+      answer: 0,
+      why: "Doubling instances added about 11% throughput, which is the signature of contention on something shared. Find it and remove it. Adding instances past that point can even reduce throughput once coherency costs grow.",
+    },
+    {
+      q: "You need instant revocation of sessions when an admin disables an account. Which session design fits with the least extra machinery?",
+      options: [
+        "Signed cookies with a 24-hour expiry",
+        "A session store keyed by an opaque id in the cookie",
+        "In-memory sessions with sticky routing",
+        "Signed cookies with no expiry",
+      ],
+      answer: 1,
+      why: "Deleting the entry in the store revokes the session on the next request. A signed cookie stays valid until it expires unless you add a server-side denylist, which is a session store by another name.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [The Twelve-Factor App: Processes](https://12factor.net/processes). The case for share-nothing processes and against sticky sessions, in a page.
+- [The Twelve-Factor App: Disposability](https://12factor.net/disposability). Fast start, graceful shutdown on `SIGTERM`, and returning jobs to the queue.
+- [Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination), Kubernetes documentation. The exact order of `preStop`, `SIGTERM`, endpoint removal and `SIGKILL`.
+- [A General Theory of Computational Scalability Based on Rational Functions](https://arxiv.org/abs/0808.1431) (Neil Gunther, 2008). The Universal Scalability Law, its derivation and how it relates to Amdahl's law.
+- [Sticky sessions for Application Load Balancers](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html#sticky-sessions), AWS documentation. How cookie affinity works in practice and the rebalancing problem it creates.

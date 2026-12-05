@@ -1,0 +1,242 @@
+export const reviewed = "2026-12";
+
+The order history endpoint shows an average latency of 45 ms on the dashboard, and support has a queue of tickets saying the app hangs. Both are true. The p99 is 1.2 seconds, so at 1,000 requests a second, ten requests every second take longer than that, and a user who opens the screen a few times a day meets one sooner or later.
+
+Then one afternoon the shipping service it calls slows from 50 ms to 500 ms. Nothing in the order service changed, yet it stops answering health checks and the load balancer pulls every instance.
+
+Both incidents come from reading latency numbers wrongly. This lesson gives you the relationship between latency, throughput and concurrency, how to read percentiles, the handful of latency figures worth carrying in your head, and how to split one request's budget across its hops.
+
+## Latency, throughput and concurrency are one equation
+
+Three measurements describe a service under load, and they are not independent.
+
+| Measure | Unit | What it answers | What you size from it |
+| --- | --- | --- | --- |
+| Latency | Seconds per request | How long one request takes | Timeouts, budgets, user experience |
+| Throughput | Requests per second | How many complete per second | Instance counts, capacity plans |
+| Concurrency | Requests in flight | How many are inside the system at once | Thread pools, connection pools, memory |
+
+Little's law joins them. In any stable system, the average number of requests inside equals the arrival rate times the average time each spends there:
+
+```text
+L = λ * W
+concurrency = throughput * latency
+```
+
+John Little proved it in 1961, and it holds whatever the shape of the latency distribution, as long as you use long-run averages and the system is not accumulating a backlog.
+
+Apply it to the order service. Assume it receives 2,000 requests a second and spends 50 ms on each, 40 ms of which is waiting for the shipping service:
+
+```text
+normal:   2,000 req/s * 0.050 s = 100 requests in flight
+shipping slows by 450 ms, so W = 0.050 + 0.450 = 0.500 s
+slow:     2,000 req/s * 0.500 s = 1,000 requests in flight
+```
+
+The instance pool has 200 worker threads in total. At 500 ms each, 200 threads can complete at most 200 / 0.5 = 400 requests a second. The other 1,600 a second queue, the queue grows by that much every second, health checks wait in the same queue, and the load balancer marks every instance dead. A slow dependency became a full outage through arithmetic, with no error anywhere.
+
+<Callout kind="rule">
+Size every pool from Little's law: expected throughput times expected latency, plus headroom. Then ask what happens when the latency term grows tenfold. If the answer is that the pool fills, you need a timeout on the dependency that is shorter than the pool can tolerate, which is the subject of [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+</Callout>
+
+The same arithmetic sizes a database connection pool. At 2,000 requests a second with one 5 ms query each, about 2,000 * 0.005 = 10 connections are busy on average. A pool of 100 adds nothing but idle connections the database has to hold memory for; a pool of 10 has no headroom for the first slow query.
+
+## Reading percentiles
+
+An average is the wrong number for latency because latency distributions have long right tails: most requests are quick, a few are very slow, and the slow ones are what users remember. The Google SRE book's chapter on monitoring makes the point with an example: a service averaging 100 ms at 1,000 requests a second may easily have 1% of requests taking 5 seconds.
+
+A percentile answers a direct question. p99 = 400 ms means 99% of requests finished in 400 ms or less, and 1% took longer.
+
+| Percentile | Share slower than it | Use it for |
+| --- | --- | --- |
+| p50 (median) | Half | The typical experience; regressions in the common path |
+| p95 | 1 in 20 | Early warning that the tail is moving |
+| p99 | 1 in 100 | Most latency SLOs; the experience of heavy users |
+| p99.9 | 1 in 1,000 | Requests on critical paths and backends with high fan-out |
+| Max | One request | Finding outliers to investigate, never as a target |
+
+Two habits make percentiles useful.
+
+**Convert the percentage into a count.** At 1,000 requests a second, 1% is 10 requests a second, 600 a minute. And users make many requests: a screen that issues 20 backend calls hits at least one p99 call on 1 - 0.99^20, about 18%, of loads.
+
+**Never average percentiles.** The mean of ten hosts' p99 is not the fleet's p99, and the mean of 60 one-minute p99s is not the hour's p99. Percentiles do not combine arithmetically. Record histograms (counts of requests per latency bucket) and merge the buckets, then compute the percentile from the merged histogram. Prometheus histograms and HdrHistogram both work this way.
+
+**Coordinated omission** is the trap in measuring all this. Most simple load generators send a request, wait for the response, then send the next. When the server stalls for one second, the generator stalls with it, so it sends almost nothing during the stall and records only one slow request instead of the hundreds real users would have sent and waited on. The reported p99 looks fine because the tool politely stopped measuring the bad moment. Gil Tene named the effect; his wrk2 tool corrects it by sending at a fixed rate and timing each request from when it should have been sent, not when it actually was.
+
+## The numbers worth carrying
+
+A design argument often turns on one comparison: is this a memory lookup or a network call, a round trip in the building or across an ocean. These figures come from the table Jeff Dean presented as "Numbers Everyone Should Know" in his LADIS 2009 keynote, with the SSD row from the widely shared version of that table (dated about 2012) credited to Dean and Peter Norvig.
+
+| Operation | Time | Relative to a memory reference |
+| --- | --- | --- |
+| Main memory reference | 100 ns | 1 |
+| Read 4 KB randomly from SSD | 150 µs | 1,500 |
+| Read 1 MB sequentially from memory | 250 µs | 2,500 |
+| Round trip within the same datacenter | 0.5 ms | 5,000 |
+| Disk seek | 10 ms | 100,000 |
+| Packet California to the Netherlands and back | 150 ms | 1,500,000 |
+
+Treat every figure as an order of magnitude. Hardware has moved since they were measured, and the SSD row in particular differs a lot between drive generations. What has not moved are the ratios that matter for design: a network round trip costs thousands of memory references, and a cross-continent round trip costs hundreds of in-datacenter ones.
+
+The last row is bounded by physics. Light in optical fibre travels at about two thirds of its speed in vacuum, roughly 200,000 km a second. A fibre path of 9,000 km therefore costs at least:
+
+```text
+9,000 km / 200,000 km/s = 45 ms one way
+round trip minimum      = 90 ms, before any routing or queueing
+```
+
+No software change removes that. If a user in Sydney calls a database in Virginia three times in sequence, the request costs three intercontinental round trips. The design answer is fewer round trips or data closer to the user, not faster code. The [network path lesson](/learn/foundations/network-path) counts the round trips in a single cold HTTPS request.
+
+## A latency budget for one request
+
+A target like "p99 under 250 ms at the load balancer" means nothing to the five teams whose code runs inside it until you split it. A budget gives each hop its share and turns into the timeouts you configure.
+
+Here is an assumed budget for the order history endpoint. The numbers are illustrative allocations, not measurements:
+
+```text
+load balancer, warm connection       5 ms
+auth token check, in process         5 ms
+order service compute, serialise    30 ms
+Redis read                           5 ms
+Postgres query                      60 ms
+shipping service call              100 ms
+unallocated slack                   45 ms
+total p99 budget                   250 ms
+```
+
+Summing per-hop p99s is a budgeting convention, not a prediction. It usually overstates the end-to-end p99, because it is unlikely that every hop is slow on the same request. It is safe to plan with, and it leaves the slack line to absorb the hops you forgot.
+
+<ArchDiagram
+  title="Order history request against a 250 ms p99 budget"
+  nodes={[
+    { id: "client", label: "Mobile app", kind: "client", col: 1, row: 2 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "budget 5 ms" },
+    { id: "api", label: "Order service", kind: "service", col: 3, row: 2, note: "budget 35 ms" },
+    { id: "cache", label: "Redis", kind: "cache", col: 4, row: 1, note: "budget 5 ms" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 3, note: "budget 60 ms" },
+    { id: "ship", label: "Shipping service", kind: "service", col: 3, row: 4, note: "timeout 100 ms" },
+  ]}
+  edges={[
+    { from: "client", to: "lb", label: "HTTPS", both: true },
+    { from: "lb", to: "api", label: "HTTP", both: true },
+    { from: "api", to: "cache", label: "get", via: "v", both: true },
+    { from: "api", to: "db", label: "select", via: "v", both: true },
+    { from: "api", to: "ship", label: "status", both: true },
+  ]}
+  steps={[
+    { title: "Within budget", text: "Cache hit for the order list, one shipping call. The hops add to about 150 ms at p99, inside 250 ms with room to spare.", path: ["client", "lb", "api", "cache", "api", "ship"] },
+    { title: "Cache miss", text: "The list comes from Postgres instead of Redis. This spends the 60 ms database line, which is why it was in the budget even though most requests hit the cache.", path: ["client", "lb", "api", "cache", "api", "db", "api", "ship"] },
+    { title: "Retry breaks it", text: "Shipping times out at 100 ms and the client library retries once. Two shipping attempts plus everything else exceed 250 ms, so a retry only fits if it gets a shorter timeout or the remaining deadline is passed down.", path: ["client", "lb", "api", "ship", "api", "ship"] },
+  ]}
+  caption="Each hop's timeout comes from its line in the budget; a retry spends budget that must exist."
+/>
+
+Three consequences change what you configure on Monday.
+
+1. **Timeouts come from the budget.** The shipping client gets a 100 ms timeout because that is its line. A library default of 30 seconds means one slow dependency can hold a thread for 120 times the whole request budget.
+2. **Retries need remaining budget.** Propagate a deadline with the request (gRPC deadlines do this natively; for HTTP, pass the remaining time in a header your services agree on) and skip the retry when there is not enough left.
+3. **Measure at the edge, not only in the handler.** Time spent queued for a worker thread happens before your handler's timer starts. The load balancer's view of latency includes it; the service's own metric does not.
+
+## Why fan-out makes the tail the common case
+
+A single backend with a slow 1% is a tail problem. A request that waits on many backends turns it into the normal case. In "The Tail at Scale", Dean and Barroso give the example of servers that typically respond in 10 ms with a p99 of one second: if a user request must collect responses from 100 such servers in parallel, 63% of user requests take more than a second.
+
+```text
+P(one server under 1 s)        = 0.99
+P(all 100 under 1 s)           = 0.99^100 = about 0.37
+P(user request waits over 1 s) = 1 - 0.37 = about 0.63
+```
+
+The rarer event per server is not the safety it looks like. This is why services with high fan-out set targets at p99.9 for their backends, and why techniques like hedged requests (send a second copy after a short delay, use whichever answers first) exist. The [tail latency lesson](/learn/scaling/tail-latency) covers those fixes.
+
+<Lab id="tail-latency">Fan one request out to 1, 10 and 100 backends with the same per-backend p99, and watch the user-facing p99 move. Then turn on hedging and see what it costs in extra requests.</Lab>
+
+## Failure modes
+
+**Pool exhaustion from a slow dependency.** Throughput drops to a fraction of normal, health checks fail and instances are pulled, with no errors in the logs. Little's law predicts it: concurrency grows with latency. Fix: a timeout on every outbound call shorter than the pool can absorb, plus a bulkhead (separate pool) for each dependency.
+
+**Averaged percentiles on the dashboard.** The fleet p99 panel is the mean of per-host p99s and looks calm while one host serves seconds. Fix: export histograms and compute percentiles from merged buckets.
+
+**Load tests that cannot see the stall.** A closed-loop load generator reports p99 of 20 ms; production reports 400 ms at the same rate. Fix: use an open-loop generator that sends at a fixed rate and records from the intended send time, as wrk2 does.
+
+**Budgets that do not add up.** Each team sets its own timeout from a library default, and the sum exceeds the user-facing target several times over. Fix: write the budget down, derive timeouts from it, and propagate a deadline.
+
+**Measuring only inside the handler.** The service reports p99 of 50 ms while users see 600 ms, because requests queue for a thread before the timer starts. Fix: compare the load balancer's latency with the service's; the gap is queueing.
+
+**Buckets too coarse to see the target.** A histogram with buckets at 100 ms and 1 s cannot tell you whether p99 is 250 ms or 900 ms. Fix: put bucket boundaries around your SLO threshold.
+
+## Checklist
+
+- [ ] Latency targets are percentiles at a stated load, never averages.
+- [ ] Percentiles on dashboards are computed from merged histograms.
+- [ ] Histogram buckets are dense around the SLO threshold.
+- [ ] Every thread and connection pool is sized from throughput times latency, with headroom.
+- [ ] Every outbound call has a timeout derived from a written latency budget.
+- [ ] Retries are allowed only when the remaining deadline covers another attempt.
+- [ ] Latency is measured at the load balancer as well as inside the service.
+- [ ] Load tests use an open-loop generator that corrects for coordinated omission.
+- [ ] Endpoints with fan-out have backend targets at p99.9 or tighter.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A service handles 1,500 requests a second at 40 ms each, with 100 worker threads across the fleet. A dependency slows and requests now take 200 ms. What happens?",
+      options: [
+        "Throughput stays at 1,500 a second; each request is just slower",
+        "Throughput is capped at about 500 a second and the rest queue without bound",
+        "Throughput falls to 750 a second because latency rose fivefold",
+        "Nothing, because 100 threads is more than the 60 in flight before",
+      ],
+      answer: 1,
+      why: "By Little's law, 100 threads at 0.2 s each complete at most 500 a second, while 1,500 arrive. The 60 in flight before (1,500 * 0.04) is irrelevant once latency grows; 300 would now be needed.",
+    },
+    {
+      q: "The fleet dashboard shows p99 as the average of each host's p99. Ten hosts show 80 ms and one shows 2 s. What should you do?",
+      options: [
+        "Trust the panel; the average of about 250 ms is close enough",
+        "Show the maximum host p99 instead",
+        "Export latency histograms and compute the fleet p99 from the merged buckets",
+        "Switch the panel to the average latency, which can be combined",
+      ],
+      answer: 2,
+      why: "Percentiles cannot be averaged; only the merged distribution gives the fleet's true p99. The maximum host p99 is a useful extra panel but is not the fleet's p99 either.",
+    },
+    {
+      q: "A load test at 2,000 requests a second reports p99 of 20 ms. In production at the same rate, p99 is 400 ms, and the service pauses for garbage collection about once a minute. What is the most likely explanation?",
+      options: [
+        "The load generator waits for each response before sending the next, so it sent almost nothing during the pauses",
+        "Production traffic is more cacheable than the test traffic",
+        "The load test ran on faster hardware",
+      ],
+      answer: 0,
+      why: "That is coordinated omission: the closed-loop tool stalled with the server and recorded one slow request instead of hundreds. An open-loop generator that times from the intended send time would show the pauses.",
+    },
+    {
+      q: "A page makes 30 independent backend calls in parallel. Each call has a p99 of 200 ms. Roughly what share of page loads wait at least 200 ms on some call?",
+      options: ["1%", "About 26%", "About 50%", "30%"],
+      answer: 1,
+      why: "The chance all 30 are under their p99 is 0.99^30, about 0.74, so about 26% of pages hit at least one slow call. Adding 1% thirty times gives 30%, which is close but overstates it because events overlap.",
+    },
+    {
+      q: "A 250 ms p99 budget allocates 100 ms to a shipping call, and the other hops use about 150 ms. The HTTP client is configured to retry once on timeout. What do you change?",
+      options: [
+        "Keep it; retries improve availability",
+        "Raise the shipping timeout to 200 ms so the call rarely times out",
+        "Pass the remaining deadline down and only retry if it covers another attempt, or give the attempts shorter timeouts",
+        "Remove the timeout and rely on the retry",
+      ],
+      answer: 2,
+      why: "Two 100 ms attempts plus 150 ms elsewhere is 350 ms, over budget. A retry is only useful if there is deadline left for it. Raising the timeout spends the whole budget on one hop.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [The Tail at Scale](https://research.google/pubs/pub40801/) (Dean and Barroso, Communications of the ACM, 2013). Why fan-out magnifies tail latency and the techniques, including hedged requests, that contain it.
+- [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/), Google SRE book. Why averages hide the tail and how to bucket latencies into histograms.
+- [Designs, Lessons and Advice from Building Large Distributed Systems](https://www.cs.cornell.edu/projects/ladis2009/talks/dean-keynote-ladis2009.pdf) (Jeff Dean, LADIS 2009 keynote). The source of the latency numbers table and of back-of-envelope reasoning with it.
+- [wrk2](https://github.com/giltene/wrk2), Gil Tene. The README explains coordinated omission and how a constant-rate load generator corrects for it.
+- [HdrHistogram](https://hdrhistogram.github.io/HdrHistogram/). A histogram designed for recording latency across a wide range with fixed precision, so percentiles can be merged correctly.

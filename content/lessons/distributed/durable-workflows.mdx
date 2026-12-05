@@ -1,0 +1,249 @@
+export const reviewed = "2026-12";
+
+Your product has a 14-day free trial. On day 12 the customer gets a reminder email. On day 14 the card is charged. A declined card is retried on days 15, 17 and 21, then the account is downgraded. The customer can cancel at any moment, and support can extend a trial by a week.
+
+The first version is a `status` column, a `next_action_at` column and a cron job that runs every five minutes, finds rows that are due and puts a message on a queue. A year later it has nine statuses, three cron jobs, a retry counter in a JSON column and a bug where a customer who cancelled during a charge retry was charged anyway. Nobody can say from the code what happens to one customer on day 16.
+
+This lesson is about the alternative: writing that process as ordinary code that waits for days, survives crashes and deploys, and reads top to bottom. You will learn how durable execution works, the one constraint it imposes on your code, how to change code while instances are still running, and when a table and a queue are still the better choice.
+
+## Why cron, status columns and queues stop scaling
+
+Each piece of the first version is reasonable. The trouble is that the process itself, the thing the business cares about, exists nowhere in the code. It is spread across:
+
+- **State columns** that encode where each customer is, and that every handler must update correctly.
+- **Timers as data.** `next_action_at` plus a poller, with its own failure modes: a cron run that overlaps the previous one, a poller that is down for an hour and then fires everything at once.
+- **Retries as data.** Counters and backoff columns, re-implemented for each step.
+- **Events from outside.** A cancel request has to find the customer's row, check the state and race against whatever the cron job is doing to the same row at that moment.
+
+Every new requirement ("pause the trial while support investigates") touches all four. The bug in the opening is the typical one: the cancel handler and the charge-retry job both read the row, both decide, and the last writer wins.
+
+## Durable execution: code whose progress is recorded
+
+A durable execution engine lets you write the process as a function:
+
+```text
+reserve trial seat
+sleep 12 days
+send reminder
+sleep 2 days
+charge card, retrying on decline at days 15, 17, 21
+```
+
+The engine makes that function survive anything short of losing its own database. It does this with an **event history**. Every time the function does something with an effect, such as call an activity, start a timer or receive a signal, the engine appends an event to that instance's history: `ActivityScheduled`, `ActivityCompleted` with its result, `TimerStarted`, `TimerFired`.
+
+When a worker crashes, or the instance has been asleep for 12 days and its timer fires, a worker picks the instance up and **replays** it: it runs the function from the beginning, and every time the code reaches a step that the history says already happened, the engine hands back the recorded result instead of doing the work again. When the code reaches the first step with no event, replay is over and execution continues for real. Microsoft's Durable Functions documentation describes the same mechanism under the name event sourcing, and AWS's documentation for Lambda durable functions calls it checkpoint and replay.
+
+<ArchDiagram
+  title="A durable workflow surviving a worker crash"
+  nodes={[
+    { id: "api", label: "Billing API", kind: "client", col: 1, row: 2 },
+    { id: "engine", label: "Workflow service", kind: "database", col: 2, row: 2, note: "event history" },
+    { id: "wa", label: "Worker A", kind: "worker", col: 3, row: 1 },
+    { id: "wb", label: "Worker B", kind: "worker", col: 3, row: 3 },
+    { id: "pay", label: "Payment provider", kind: "external", col: 4, row: 2 },
+    { id: "ops", label: "Support console", kind: "client", col: 2, row: 4 },
+  ]}
+  edges={[
+    { from: "api", to: "engine", label: "start" },
+    { from: "engine", to: "wa", label: "tasks, events", via: "v", both: true },
+    { from: "engine", to: "wb", label: "tasks, events", via: "v", both: true },
+    { from: "wa", to: "pay", label: "activity" },
+    { from: "wb", to: "pay", label: "activity" },
+    { from: "ops", to: "engine", label: "signal: extend", style: "async" },
+  ]}
+  steps={[
+    { title: "Start and run", text: "The API starts one workflow per trial. Worker A runs the code, calls the charge activity, and the service records the scheduled and completed events in the history.", path: ["api", "engine", "wa", "pay", "wa", "engine"] },
+    { title: "Worker crash", text: "Worker A dies after the reservation completed. Its task times out and Worker B takes it, replays the code from the top, gets the reservation result from the history without calling anything, and carries on with the next step.", path: ["engine", "wa", "engine", "wb", "pay", "wb", "engine"] },
+    { title: "Signal while asleep", text: "Support extends the trial while the workflow sleeps. The signal is appended to the history; a worker replays the code, the handler moves the deadline, and the workflow sleeps again. No worker held the instance during the 12 days.", path: ["ops", "engine", "wb", "engine"] },
+  ]}
+  caption="Workers hold no state. The history is the state, and any worker can rebuild an instance from it."
+/>
+
+The engine owns the hard parts that the cron version re-implemented badly: durable timers, per-step retries with backoff, one instance per business key, and a recorded history you can inspect when a customer asks what happened.
+
+<Callout kind="note">
+Replay is why a sleeping workflow costs nothing. Between events no process holds the instance in memory, so a million trials asleep for 12 days are a million rows of history, not a million threads.
+</Callout>
+
+## The determinism rule, and why side effects live in activities
+
+Replay only works if the function, given the same history, makes the same decisions in the same order. That is the one constraint durable execution puts on you: **workflow code must be deterministic**.
+
+So workflow code must not do anything whose result could differ on a second run:
+
+- Read the clock or generate random numbers directly.
+- Make network calls, read files or query a database.
+- Iterate a structure whose order is not fixed, or depend on a global that another workflow could change.
+
+All of that goes into **activities**: ordinary functions, run by workers, that call payment providers, send email and write to your database. The workflow only schedules them and receives their results, and those results are what the history records.
+
+The engines enforce this to different degrees. Temporal's TypeScript SDK runs workflow code in a sandbox that replaces `Math.random()` and `Date.now()` with deterministic versions, per its documentation, so the time a workflow sees is the time recorded in its history. Other SDKs rely on you to use the engine's APIs for time and randomness.
+
+Two consequences follow, and both catch teams out.
+
+**Activities run at least once.** If a worker completes a charge and crashes before the engine records the result, the engine retries the activity. Everything from [delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency) applies: pass a stable idempotency key, such as the workflow id plus the step name, to the payment provider.
+
+**The engine records progress, not truth.** Microsoft's documentation puts it well: a recorded "in stock" result is a historical observation, not a reservation. If the workflow checks stock on day 1 and ships on day 3, it must reserve, not check, or re-verify at the point of use.
+
+## Timers, signals and long waits
+
+Here is the approval part of an order process, in Temporal's TypeScript SDK (written against the 1.x API documented at the time of writing).
+
+```ts
+import { proxyActivities, defineSignal, setHandler, condition } from '@temporalio/workflow';
+import type * as activities from './activities';
+
+const { reserveStock, releaseStock, chargeCard, sendReminder } =
+  proxyActivities<typeof activities>({
+    startToCloseTimeout: '30 seconds',
+    retry: { initialInterval: '1 second', backoffCoefficient: 2, maximumAttempts: 10 },
+  });
+
+export const approve = defineSignal<[{ approver: string }]>('approve');
+
+export async function largeOrder(order: { id: string; totalCents: number }): Promise<string> {
+  let approver: string | undefined;
+  setHandler(approve, (input) => { approver = input.approver; });
+
+  await reserveStock(order.id);
+
+  // Wait up to a day for approval, remind, then wait two more.
+  if (!(await condition(() => approver !== undefined, '1 day'))) {
+    await sendReminder(order.id);
+    if (!(await condition(() => approver !== undefined, '2 days'))) {
+      await releaseStock(order.id);
+      return 'expired';
+    }
+  }
+  await chargeCard(order.id, order.totalCents);
+  return `approved by ${approver}`;
+}
+```
+
+Read it as the business would. `condition` with a timeout returns `true` if the predicate became true first and `false` if the timer fired, according to the SDK's API reference. The signal handler is how the outside world talks to a running instance; the cancel-during-retry race from the opening disappears, because the signal and the retry loop run in one single-threaded instance that sees them in history order. A plain `sleep('30 days')` records a timer and frees the worker.
+
+Long-lived instances have one cost: history grows with every step. Temporal's documentation, as of late 2026, warns after 10,240 events and terminates an execution whose history exceeds 51,200 events. A workflow that loops forever, such as one per subscription that wakes up monthly, must periodically use **Continue-As-New**, which closes the current run and starts a fresh one with the state you pass it.
+
+## Changing code while instances are running
+
+A trial workflow lives 14 days. You will deploy many times during that window, and every in-flight instance will be replayed against the new code. If the new code schedules steps in a different order from the recorded history, replay cannot match them and the engine fails the workflow task with a non-determinism error.
+
+| Change | Safe for running instances? | What to do |
+| --- | --- | --- |
+| Edit an activity's implementation | Yes | Deploy normally; activities are not replayed |
+| Change a timeout or retry policy | Usually | Check your engine's docs for whether it is recorded in history |
+| Add, remove or reorder an activity call or timer | No | Branch on a version marker, or pin instances to the old code |
+| Change a workflow's input or output shape | Risky | Make new fields optional and keep accepting the old shape |
+
+Temporal offers two tools. `patched('change-id')` records a marker so new executions take the new branch and replayed old ones take the old branch; once no old executions remain, you move to `deprecatePatch` and then delete the old branch. **Worker Versioning** instead tags workers with a deployment version so that running instances stay on workers with the code they started on. Step Functions sidesteps much of this differently: an execution runs against the state machine definition it started with.
+
+<Callout kind="production">
+Add a replay test to CI: download histories of real running instances and replay them against the new workflow code before deploying. A non-determinism error in a test costs a minute; in production it stalls every instance that started before the deploy.
+</Callout>
+
+## What the engines provide, and when you do not need one
+
+These are the documented properties of four widely used options, as of late 2026.
+
+| Engine | How you write it | Duration and history | Notes from its documentation |
+| --- | --- | --- | --- |
+| Temporal | Workflow code in an SDK; you run workers, the service is self-hosted or managed | Unbounded with Continue-As-New; 51,200-event history limit | Deterministic sandbox in TypeScript; activity retries on by default |
+| AWS Step Functions (Standard) | A state machine in Amazon States Language JSON | Up to one year; history kept 90 days | Exactly-once workflow execution; billed per state transition |
+| AWS Step Functions (Express) | Same language | Up to five minutes | At-least-once (async) or at-most-once (sync); no `.waitForTaskToken` |
+| AWS Lambda durable functions | Code in a Lambda handler with a durable execution SDK | Up to one year | Checkpoint and replay; waits incur no compute charge |
+| Azure Durable Functions | Orchestrator functions in code | Seconds to months, or unbounded | Event-sourced history and replay; orchestrators must be deterministic |
+
+You do not always need one. A queue and a state machine in your own database is enough when:
+
+- The process has two or three steps, finishes in minutes, and has no human waits.
+- Each step is already an idempotent consumer, and the state machine is one column with a conditional update guarding each transition (`UPDATE ... SET status = 'charged' WHERE id = $1 AND status = 'reserved'`).
+- You can see every instance's state with one SQL query, and that is the visibility you need.
+
+<Callout kind="decision">
+Reach for a workflow engine when a process has timers longer than a deploy cycle, waits on people or external callbacks, or needs compensation across three or more steps. Below that, the engine is a new tier-one dependency that your team must learn, run and upgrade, which costs more than the state column it replaces.
+</Callout>
+
+## Failure modes
+
+**Non-determinism after a deploy.** Someone reorders two activity calls, and every in-flight instance fails its next workflow task. Version the change, keep replay tests in CI, and alert on workflow task failures separately from activity failures.
+
+**Side effects in workflow code.** A developer calls the email API directly from the workflow function. It runs again on every replay, so customers get the email every time the instance wakes up. Every effect goes through an activity.
+
+**Non-idempotent activities.** A charge activity times out after the provider accepted it, and the retry charges again. Give every activity an idempotency key derived from the workflow id and step.
+
+**Unbounded history.** A per-customer workflow that loops monthly reaches the event limit after a few years and is terminated. Use Continue-As-New on a schedule, and keep large payloads out of the history by storing them elsewhere and passing references.
+
+**Sensitive data in history.** Activity inputs and results are stored in the history for its retention period. Card numbers or personal data passed as arguments end up in the engine's database. Pass ids, or encrypt payloads with the codec your engine supports.
+
+**The engine as a single point of failure.** When the workflow service is down, no workflow advances. Treat it like your primary database: capacity planning, monitoring of task queue backlog and schedule-to-start latency, and a tested recovery plan.
+
+## Checklist
+
+- [ ] The process genuinely has long waits, human steps or multi-step compensation; otherwise a state column and queue were considered first.
+- [ ] Workflow code makes no network calls and reads time and randomness only through the engine's APIs.
+- [ ] Every activity is idempotent, keyed by workflow id and step.
+- [ ] Activity timeouts and retry policies are set explicitly per activity, with non-retryable errors marked.
+- [ ] Workflow ids are business keys (one trial, one order) so a duplicate start does not create a second instance.
+- [ ] Every code change to a workflow is checked for determinism, with replay tests of real histories in CI.
+- [ ] Long-running or looping workflows use Continue-As-New well before the history limit.
+- [ ] No secrets or large blobs pass through workflow inputs or activity results.
+- [ ] Workflow task failures, backlog and schedule-to-start latency are on a dashboard and alerted on.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A workflow calls `const discount = Math.random() < 0.1 ? 10 : 0` and then charges the card. It runs in an SDK without a deterministic sandbox. A worker crashes after the charge activity is scheduled. What can happen on replay?",
+      options: [
+        "Nothing; the charge result is in the history so replay is safe",
+        "Replay takes the other branch, schedules a different charge and fails with a non-determinism error or charges the wrong amount",
+        "The engine retries the whole workflow from scratch, charging twice",
+        "The random value is stored automatically in the history",
+      ],
+      answer: 1,
+      why: "On replay the random draw can differ, so the code asks for a different command than the history recorded. Get randomness from the engine's deterministic API or an activity. Temporal's TypeScript sandbox replaces Math.random for this reason, but other SDKs may not.",
+    },
+    {
+      q: "A team deploys a change that inserts a fraud-check activity before the charge in a 14-day trial workflow. Two hours later, workflow task failures spike. What is the cause and fix?",
+      options: [
+        "The fraud service is down; add retries to the activity",
+        "In-flight instances replay against code with a step their history does not contain; gate the new step behind a version check or pin old instances to old workers",
+        "The history limit was exceeded; use Continue-As-New",
+        "Signals are being dropped during the deploy; resend them",
+      ],
+      answer: 1,
+      why: "Adding an activity call changes the command sequence, so replay of instances started before the deploy no longer matches their history. New instances are fine, which is why the failures appear as old instances wake up. patched() or Worker Versioning lets both versions coexist.",
+    },
+    {
+      q: "An order process has three steps, all idempotent consumers, finishes in under a minute, and has no human steps. The team proposes adopting a workflow engine for it. What do you recommend?",
+      options: [
+        "Adopt the engine, since every multi-step process needs durable execution",
+        "Use a cron job that scans for stuck orders",
+        "Keep a status column with conditional updates and the existing queue consumers, and revisit if timers or human waits appear",
+        "Use Step Functions Express so it is cheap",
+      ],
+      answer: 2,
+      why: "Short, idempotent, machine-only flows are well served by a state machine in your database. The engine's value is timers, human waits and long-lived compensation; without those it is an extra system to run.",
+    },
+    {
+      q: "A charge activity has a 30-second start-to-close timeout. The provider takes 40 seconds but succeeds. What happens next with default retry behaviour?",
+      options: [
+        "The workflow fails immediately",
+        "The engine records the late success when it arrives",
+        "The activity is retried and, without an idempotency key, the card is charged again",
+        "The workflow waits indefinitely for the first attempt",
+      ],
+      answer: 2,
+      why: "After the timeout the engine treats the attempt as failed and schedules a retry; Temporal's documented default is unlimited attempts with backoff. The first call's success is invisible to it. An idempotency key on the provider call makes the retry return the first charge.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Events and Event History](https://docs.temporal.io/workflow-execution/event), Temporal documentation. What the history records, its size limits, and when to use Continue-As-New.
+- [Versioning in TypeScript](https://docs.temporal.io/develop/typescript/versioning), Temporal documentation. `patched`, `deprecatePatch` and Worker Versioning, with what causes non-determinism errors.
+- [Choosing workflow type in Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html), AWS documentation. Standard versus Express: duration, execution guarantees, history and billing.
+- [Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html), AWS documentation. Checkpoint and replay inside Lambda, waits without compute charges, and how it compares to Step Functions.
+- [Durable orchestrations overview](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-orchestrations), Microsoft Learn. Event sourcing, replay and determinism explained with a history table, plus why recorded results are observations, not reservations.

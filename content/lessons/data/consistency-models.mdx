@@ -1,0 +1,232 @@
+export const reviewed = "2026-12";
+
+A customer changes their delivery address, taps save, and lands on the order summary. It still shows the old address. They change it again, and now support has a ticket saying the app "lost" their edit. Nothing was lost: the write went to the primary and the summary page read from a replica that was 400 ms behind.
+
+The same week, a payment retry charges a card twice because two replicas each accepted the same idempotency key during a network blip. One bug is an annoyance, the other a refund. Both come from a question nobody asked: what is this read allowed to return?
+
+This lesson shows you how to answer it per operation: what a user can observe under each model, what CAP and PACELC actually claim, how to set quorums, and how to resolve conflicts without quietly dropping writes.
+
+## What a user can observe under each model
+
+A consistency model is a promise about which values a read may return. Stronger promises rule out more surprises and cost more coordination. Read the middle column.
+
+| Model | The promise | What a user can observe | Can stay available in a partition |
+| --- | --- | --- | --- |
+| Linearizable | Every operation appears to happen at one instant between its call and its return, on one copy | Nothing surprising: once any read sees a write, every later read sees it too | No |
+| Sequential | All clients see operations in one total order that respects each client's own order | Another user's write can appear late, but everyone sees the same order | No |
+| Causal | If one write could have influenced another, everyone sees them in that order | A reply never appears before the comment it answers; unrelated writes can arrive in any order | Sticky sessions only |
+| Read your writes | A client always sees its own earlier writes | Your edit is there when you refresh; other people may still see the old value | Sticky sessions only |
+| Monotonic reads | A client never sees a value older than one it already saw | No time travel on refresh; the data can still be minutes old | Yes |
+| Eventual | If writes stop, replicas converge eventually | Anything that was ever true, in any order, for an unbounded time | Yes |
+
+The last column follows Jepsen's map of consistency models: nothing at or above sequential can stay available on both sides of a partition, and read your writes and causal can only if each client keeps talking to replicas that have its writes ("sticky"). Read your writes and monotonic reads are session guarantees, from Terry and colleagues' 1994 Bayou work: they promise nothing about other users, only that one user's own view is not absurd.
+
+The delivery-address bug is a read-your-writes violation, and fixing it does not need a linearizable database. And "eventual" says nothing about how long: a replica 400 ms behind and one six hours behind both satisfy it. Ask for the lag distribution, not the label.
+
+<Callout kind="rule">
+Most user-facing bugs blamed on "eventual consistency" are missing session guarantees. Give each user read your writes and monotonic reads before reaching for anything stronger. They are cheap: route a user's reads to the primary for a few seconds after they write, or pin a session to one replica.
+</Callout>
+
+## What CAP actually says, and the trade you pay every day
+
+The CAP theorem as proved by Gilbert and Lynch in 2002 is narrower than its reputation. In their proof:
+
+- **C** means linearizability of a single read-write register. It is not the C in ACID, and it says nothing about transactions across keys.
+- **A** means every request received by a non-failing node gets a non-error response. A system whose minority side returns errors is not available in this sense, whatever its uptime.
+- **P** means the network may drop or delay messages between nodes for an arbitrary time. You do not choose P; you choose what a node does when it cannot reach the others.
+
+The theorem then says: during a partition, a node that cannot reach its peers must either refuse the request (giving up A) or answer from what it has (giving up C). It does not label whole systems, and it says nothing about a healthy network.
+
+The common misreadings, as Kleppmann lists them in "Please stop calling databases CP or AP":
+
+- **"Pick two of three."** P is not optional, so the choice only exists while a partition lasts.
+- **"Our database is CP."** A single leader with asynchronous replicas is neither: replica reads are not linearizable, and the minority side is not available.
+- **"We need A, so we accept stale data everywhere."** CAP availability is a strict property you rarely need. Most products can return an error on the minority side for a few seconds.
+
+### PACELC adds the trade that applies with no partition
+
+Partitions are rare; latency is constant. Abadi's PACELC (IEEE Computer, 2012) adds the missing half: if there is a Partition, choose between Availability and Consistency; Else, choose between Latency and Consistency. Any replicated system pays the ELC trade on every request, because a strongly consistent write waits for other replicas.
+
+The arithmetic makes the point. Assume two regions with a 70 ms round trip between them (an illustrative figure; measure your own).
+
+```text
+Write to a leader in region A, replicate asynchronously:
+  latency ~ local commit only, a few ms
+  cost    : a reader in region B can see the old value until replication lands
+
+Write that must be acknowledged by a replica in region B first:
+  latency >= local commit + 70 ms round trip
+  at 1 write per user action, every action is at least 70 ms slower
+```
+
+Abadi classifies the default configurations of Dynamo, Cassandra and Riak as PA/EL: they give up consistency both during partitions and for lower latency in normal operation. Fully ACID systems such as VoltDB and Megastore are PC/EC. These are defaults: the paper notes that raising R and W moves the quorum systems along the ELC axis.
+
+## Tunable consistency: quorum reads and writes
+
+Leaderless stores in the Dynamo family replicate each key to `N` nodes. A write succeeds when `W` of them acknowledge it; a read asks `R` of them and returns the newest version it sees. When `R + W > N`, every read set overlaps every write set in at least one node, so a read contacts at least one replica that has the latest acknowledged write.
+
+| Setting (N = 3) | Read sees latest write | Writes survive one node down | Reads survive one node down | Relative latency |
+| --- | --- | --- | --- | --- |
+| W = 3, R = 1 | Yes, overlap is 1 node | No | Yes | Slow writes, fast reads |
+| W = 2, R = 2 | Yes, overlap is 1 node | Yes | Yes | Waits for the second fastest of three on both |
+| W = 1, R = 1 | No | Yes | Yes | Fastest, stale reads expected |
+| W = 1, R = 3 | Yes | Yes | No | Fast writes, slow reads |
+
+The Dynamo paper (DeCandia et al., SOSP 2007) reports `(N, R, W) = (3, 2, 2)` as the common configuration. Each operation then waits for the second-fastest replica, not the slowest, which is kinder to tail latency than "wait for all".
+
+<Lab id="quorum">Set N = 3, R = 2, W = 2, partition one replica away, and confirm reads stay fresh. Then drop to R = 1 and find the read that goes stale.</Lab>
+
+`R + W > N` is not linearizability. Concurrent writes, a write reported as failed that still landed on some replicas, and "sloppy quorums" that accept writes on stand-in nodes during a partition can all produce reads that go backwards; Abadi's paper makes the same point. Treat quorum settings as a dial on staleness, not a proof.
+
+Real products expose the dial per request:
+
+- **DynamoDB:** reads are eventually consistent by default. `ConsistentRead: true` on `GetItem`, `Query` or `Scan` gives a strong read on tables and local secondary indexes at twice the read cost; global secondary indexes are always eventual (AWS documentation, late 2026).
+- **Cassandra:** every statement carries a consistency level such as `ONE`, `QUORUM` or `LOCAL_QUORUM`, so one table can serve relaxed and strict reads.
+- **Single-leader databases (Postgres, MySQL):** the dial is where you send the read. Reads on the leader see every committed write; replicas give you eventual consistency with measurable lag. See [replication and lag](/learn/data/replication).
+
+## Choose per operation, not per system
+
+A system does not have one consistency requirement. Each operation has its own cost of being wrong, so ask what a user would see if the read returned an older value.
+
+| Operation | Cost of a stale or lost write | Model to ask for | How to get it |
+| --- | --- | --- | --- |
+| Product listing and reviews | A review appears a few seconds late | Eventual, bounded lag | Any replica or cache |
+| Cart contents | An item disappears or reappears; mildly annoying | Read your writes, writes never lost | Session routing, merge on conflict |
+| Delivery address shown after edit | The user re-edits, files a ticket | Read your writes | Read from leader for a few seconds after a write |
+| Stock count on the product page | Shows "3 left" when 2 are | Eventual | Replica, cached |
+| Reserving the last unit at checkout | Oversell, a cancelled order | Linearizable on that item | Conditional write on the leader or `ConsistentRead` |
+| Charging the card | Double charge or lost payment | Linearizable on the idempotency key | Unique constraint on the leader, single-key strong write |
+
+The Dynamo paper's shopping cart is the classic choice of availability: "add to cart" is accepted even during failures and divergent versions are merged, so an add is never lost but deleted items can resurface. Fine for a cart; a disaster for a ledger, which is why the payment row lives on a single leader with a unique constraint and returns an error during a partition instead of guessing. The [payments ledger case study](/case-studies/payments-ledger) builds that out.
+
+<Callout kind="decision">
+For each write path, write down one sentence: "If two clients do this at once, or a read misses the latest write, the user sees ___." If the blank is "a slightly old list", use the cheapest read. If it is "money moves twice" or "we sell what we do not have", that operation needs a linearizable check on one key, and the rest of the system does not.
+</Callout>
+
+## Resolving conflicts when writes collide
+
+Once two replicas accept writes for the same key without coordinating (multi-leader, or available during a partition), something must decide the result.
+
+<SequenceDiagram
+  title="A lost update under last-writer-wins"
+  actors={["Phone", "Replica A", "Replica B", "Laptop"]}
+  messages={[
+    { note: "Both replicas hold cart = [book]. The link between them is slow." },
+    { from: "Phone", to: "Replica A", label: "set cart = [book, lamp] at t=10" },
+    { from: "Laptop", to: "Replica B", label: "set cart = [book, mug] at t=11" },
+    { from: "Replica A", to: "Phone", label: "ok", kind: "reply" },
+    { from: "Replica B", to: "Laptop", label: "ok", kind: "reply" },
+    { from: "Replica A", to: "Replica B", label: "sync [book, lamp] t=10", kind: "async" },
+    { from: "Replica B", to: "Replica A", label: "sync [book, mug] t=11", kind: "async" },
+    { note: "Both keep t=11. The lamp is gone, and both writes were acknowledged." },
+  ]}
+  caption="Each write succeeded. Neither client was told that one of them would be discarded."
+/>
+
+The options, from simplest to most capable:
+
+**Last-writer-wins (LWW).** Attach a timestamp and keep the highest. It converges by silently discarding every concurrent write but one, and drifting clocks mean "last" may not even be later in real time. Use it only where values are immutable or a lost write does not matter, such as a "last seen at" field. The S3 documentation states that concurrent PUTs to the same key resolve by last-writer-wins, a fair warning for anyone using object storage as a database.
+
+**Version vectors.** Each replica keeps a counter per writer, so the store can tell whether one version descends from another (keep the newer) or whether they are concurrent (keep both as "siblings" for the application to merge). Nothing is lost, but every reader must know how to merge. The Dynamo cart merges by taking the union of items, which is where the resurfacing deletes come from.
+
+**CRDTs.** Conflict-free replicated data types (Shapiro and colleagues, 2011) have merges that are commutative, associative and idempotent, so replicas that have seen the same updates hold the same state whatever the order. Counters, sets that tag each add, and sequences for collaborative text are the common ones. You trade custom merge code for metadata that grows with history and a fixed menu of semantics. See [time, clocks and ordering](/learn/distributed/time-and-ordering) for the clocks underneath.
+
+| Strategy | What you lose | Who merges | Use it for |
+| --- | --- | --- | --- |
+| Last-writer-wins | Every concurrent write but one | Nobody | Immutable values, presence, "last seen" |
+| Version vectors with siblings | Nothing, until your merge code is wrong | Your application on read | Carts, documents with a domain merge |
+| CRDT | Freedom to choose arbitrary semantics | The data type | Counters, sets, collaborative text |
+| Avoid the conflict | Availability on the minority side | A single leader per key | Money, inventory, uniqueness |
+
+## Failure modes
+
+**Read-your-writes violation after an edit.** The user saves, the next page reads from a lagging replica, and the old value appears. Route the user's reads to the leader for a window after their write (longer than your p99 replication lag), or record the write's log position and wait for a replica that has passed it.
+
+**Time travel across replicas.** A refresh lands on a replica further behind and data the user already saw vanishes. Pin the session, or carry the last-seen position and skip replicas behind it.
+
+**Silent loss under LWW.** Two acknowledged writes collapse into one with no error anywhere; it surfaces as edits that "didn't save". Use conditional writes (compare-and-set on a version) for anything a user edits, or keep siblings and merge.
+
+**Quorum that is not a quorum.** `R + W > N` on paper, but sloppy quorums or hinted handoff let writes land on stand-in nodes during a partition, so reads miss them. Know whether your store does this and turn it off where staleness matters.
+
+**Strong consistency where it was not needed.** Every read goes to the leader "to be safe", the leader saturates, and the replicas sit idle. Classify operations as in the table above and move the tolerant ones off the leader.
+
+<Callout kind="failure">
+A uniqueness or balance check performed against a replica is not a check. Two requests can both read "not yet charged" from replicas and both proceed. Put the invariant in a single-key conditional write or a unique constraint on the leader.
+</Callout>
+
+## Checklist
+
+- [ ] Every read path is labelled with the model it needs and the cost of a stale result.
+- [ ] Users see their own writes immediately after saving, verified with a test that writes then reads through a replica.
+- [ ] Replication lag is measured as a distribution and alerted on, not just "eventual".
+- [ ] Invariants (uniqueness, balances, stock) are enforced by a single-key conditional write or constraint on a leader.
+- [ ] Quorum settings (`N`, `R`, `W`, or consistency levels) are written down per operation, with the reason.
+- [ ] The conflict resolution strategy for each multi-writer key is named, and LWW is used only where losing a write is acceptable.
+- [ ] You know what each operation does on the minority side of a partition: error, stale answer or accept and merge later.
+- [ ] Nobody on the team describes the system as "CP" or "AP" without saying which operation and under which failure.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Users report that after changing their profile photo, the old one sometimes reappears on refresh and then the new one comes back. Reads are spread across three async replicas. Which guarantee is missing?",
+      options: [
+        "Linearizability, so the database needs consensus on every read",
+        "Monotonic reads, because successive reads hit replicas with different lag",
+        "Durability, because the write was lost and later recovered",
+        "Causal consistency between different users",
+      ],
+      answer: 1,
+      why: "The new photo appears, then an older one, then the new one again: reads are going backwards in time because each lands on a replica with different lag. Pinning the session to one replica or tracking the last-seen position fixes it without linearizable reads for everyone.",
+    },
+    {
+      q: "A store has N = 3. The team wants reads that always reflect the latest acknowledged write, and both reads and writes must keep working with one replica down. Which setting fits?",
+      options: ["W = 3, R = 1", "W = 1, R = 1", "W = 2, R = 2", "W = 1, R = 3"],
+      answer: 2,
+      why: "R + W = 4 is greater than 3, so read and write sets overlap, and needing only 2 of 3 on each side tolerates one node down. W = 3 fails writes when a node is down; R = 3 fails reads.",
+    },
+    {
+      q: "A colleague says: our Postgres primary with two async replicas is a CP system, so we never serve stale data. What is wrong with the claim?",
+      options: [
+        "Nothing; a single leader is linearizable",
+        "Postgres is AP because replicas keep serving during a partition",
+        "Reads from async replicas can be stale, so it is not linearizable, and the minority side is not CAP-available either",
+        "CAP does not apply to relational databases",
+      ],
+      answer: 2,
+      why: "Replica reads violate linearizability, and a node cut off from the primary cannot accept writes, so it fails CAP availability too. Like most real systems, it is neither CP nor AP; describe what each operation guarantees instead.",
+    },
+    {
+      q: "A multi-region notes app uses last-writer-wins on the whole note document. Two people edit different paragraphs of the same note within a second, in different regions. What happens?",
+      options: [
+        "Both edits are kept because they touched different paragraphs",
+        "One person's edit is discarded without an error",
+        "The second write fails with a conflict error",
+        "The replicas never converge",
+      ],
+      answer: 1,
+      why: "LWW compares whole values by timestamp and keeps one, so the other edit vanishes even though both were acknowledged. Merging per paragraph needs siblings with application merge, or a CRDT for text.",
+    },
+    {
+      q: "Checkout must not sell the last unit twice. The rest of the product page tolerates a few seconds of staleness. What is the cheapest correct design?",
+      options: [
+        "Make every read in the product linearizable",
+        "Read stock from a replica and decrement if it is above zero",
+        "Read from replicas for the page, and reserve with a conditional decrement on the leader at checkout",
+        "Use last-writer-wins on the stock count",
+      ],
+      answer: 2,
+      why: "Only the reservation needs a linearizable check on one key; a conditional write on the leader enforces it. Checking a replica first lets two buyers both see one unit left, and making every read strong pays leader load and latency for pages that do not need it.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services](https://www.comp.nus.edu.sg/~gilbert/pubs/BrewersConjecture-SigAct.pdf) (Gilbert and Lynch, SIGACT News 2002). The proof, with the precise definitions of C, A and P.
+- [Consistency Tradeoffs in Modern Distributed Database System Design](https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf) (Abadi, IEEE Computer 2012). The PACELC formulation and its classification of real systems.
+- [Please stop calling databases CP or AP](https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html) (Kleppmann, 2015). Why the labels mislead and what to say instead.
+- [Consistency models](https://jepsen.io/consistency/models), Jepsen. A map of the models, how they imply one another and which can stay available.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Quorums, vector clocks and the shopping cart that never loses an add.
+- [Conflict-free Replicated Data Types](https://inria.hal.science/inria-00609399) (Shapiro, Preguiça, Baquero and Zawirski, 2011). The definitions and the conditions a merge must satisfy.

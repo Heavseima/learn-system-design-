@@ -1,0 +1,215 @@
+export const reviewed = "2026-12";
+
+An engineer spends three weeks moving order notifications off a nightly cron job and onto a new Kafka cluster. In the pull request review, a staff engineer asks two questions: who will be on call for Kafka, and why not use the Postgres database the service already has? There is no good answer to either, and the work is redone. A two-page document circulated in the first week would have surfaced both questions in an afternoon, when changing course cost a conversation instead of a month.
+
+That is the job of a design doc: to find the expensive mistake while it is still cheap, and to leave a record of why the system looks the way it does. This lesson covers when to write one, what goes in it, how to argue a trade-off with numbers, how to record decisions as ADRs, and how to review someone else's design usefully.
+
+## When a design doc pays for itself
+
+A design doc costs the author a few days and each reviewer an hour or two. It pays back when being wrong is expensive or hard to undo. Malte Ubl's widely read description of design docs at Google gives the counter-case too: if the solution is obvious and there are no real trade-offs to discuss, skip the doc and write the code. A doc that reads like an implementation manual, with no alternatives and no reasoning, should have been the pull request.
+
+| Signal | Open a pull request | Write an ADR | Write a design doc |
+| --- | --- | --- | --- |
+| Reversible within a day | Yes | | |
+| One clear option, team agrees | Yes | If others will ask why later | |
+| A choice between real alternatives, small scope | | Yes | |
+| New datastore, queue or external dependency | | | Yes |
+| Changes a data model or needs a migration | | | Yes |
+| Touches more than one team's systems | | | Yes |
+| Changes the availability or cost of the service | | | Yes |
+
+Size the document to the risk. Ubl's article describes 10 to 20 pages for large projects and a one to three page "mini design doc" for smaller ones. Most work at most companies needs the mini version.
+
+## The anatomy of a reviewable doc
+
+A reviewer can only attack what is written down. Each section exists so that a specific question has a specific place to be answered.
+
+| Section | Contains | The reviewer checks |
+| --- | --- | --- |
+| Context | What exists today, the problem, who has it, with numbers | Is this the real problem, and is it measured? |
+| Goals and non-goals | What success means, as checkable targets; what is deliberately out of scope | Would I know when we are done? Is anything important silently excluded? |
+| The design | The architecture diagram, the interface, the data model, the request path, the failure handling | Does it meet each goal? What happens when each dependency fails? |
+| Alternatives considered | Two or three real options with the reason each was rejected | Was the obvious option considered? Is the comparison fair? |
+| Risks | What could go wrong, how likely, how you would notice, the mitigation | What is the worst day this design can have? |
+| Rollout and rollback | Phases, flags, migration steps, how to undo each step | Can every step be reversed? What is the point of no return? |
+| Open questions | What you do not know yet and who will answer it | Are the unknowns blocking? |
+
+**Non-goals** are the section most often missing and most often argued about. "This design does not support multi-region writes" stops a reviewer spending half the meeting on a requirement nobody has. Ubl's article defines them well: things that could reasonably have been goals but were chosen not to be.
+
+**Alternatives considered** is the section that earns the reviewer's trust. If the only alternative listed is a straw man, readers assume the author did not look, and they start designing in the comments.
+
+**Rollout and rollback** is where most production incidents in a new design are prevented. Name the step after which you cannot go back, such as dropping the old column or deleting the old queue, and put it last. [Zero-downtime migrations](/learn/reliability/zero-downtime-migrations) and [safe deploys](/learn/reliability/safe-deploys) cover the mechanics.
+
+## Defend a trade-off with numbers
+
+"Kafka is more scalable" is not an argument; it is an adjective. A trade-off that survives review states the requirement as a number, scores each option against it, and says what you give up.
+
+Here is the notification decision from the opening, with the requirement taken from the [capacity estimate](/learn/foundations/capacity-estimation) in the doc: assume a peak of 200 notifications a second, today's Postgres primary at 30% CPU, and a team with no one who has operated Kafka.
+
+| | Postgres table with `SKIP LOCKED` | Managed queue (SQS or similar) | Kafka |
+| --- | --- | --- | --- |
+| Meets 200 per second peak | Yes, adds about 400 writes a second to the primary (insert plus status update) | Yes | Yes |
+| New infrastructure to run | None | One managed service and its permissions | A cluster, or a managed one, plus schema and consumer-group operations |
+| Enqueue in the same transaction as the order | Yes, no dual write | No, needs an outbox | No, needs an outbox |
+| Replay past messages | Only if rows are kept | No | Yes |
+| On-call knowledge in the team | High | Medium | None |
+
+Then the paragraph a reviewer actually wants:
+
+> We choose the Postgres table. It meets the peak with no new infrastructure and enqueues in the same transaction as the order, which removes a class of lost-notification bugs. We give up replay and independent scaling. We will revisit if the peak passes 1,000 a second or the primary passes 60% CPU at peak, whichever comes first.
+
+That last sentence is the most valuable one in the doc. A **reversal trigger** turns "we might outgrow it" from an objection into a monitored threshold, and tells your successor exactly when the decision stops being right. Every number in the table is either measured or labelled as an assumption, so a reviewer can disagree with the input instead of the conclusion.
+
+<Callout kind="rule">
+Every trade-off in a design doc names three things: the requirement as a number, what the chosen option costs, and the condition under which you would choose differently. If you cannot write the third, you have not finished thinking about the decision.
+</Callout>
+
+## Record the decision as an ADR
+
+A design doc describes a whole design at a point in time and drifts out of date as the system changes. An architecture decision record captures one decision, permanently, in the repository next to the code. Michael Nygard proposed the format in 2011: a short numbered file with a title, a status, the context, the decision and its consequences. ADRs are never edited after acceptance; when a decision changes, a new ADR supersedes the old one and both stay in the history.
+
+In `docs/adr/0007-postgres-notification-queue.md`:
+
+```markdown
+# 7. Use a Postgres table as the notification queue
+
+Status: Accepted, 2026-12-03. Design doc: notifications-v2.
+
+## Context
+Order notifications are sent by a nightly cron job, so customers wait up to
+24 hours. Target: 95% sent within 60 s of the order. Peak is estimated at
+200 notifications per second. The orders Postgres primary runs at 30% CPU at
+peak. Nobody on the team has operated Kafka or SQS in production.
+
+## Decision
+Insert a row into notification_jobs in the same transaction as the order.
+Workers claim rows with SELECT ... FOR UPDATE SKIP LOCKED, send, and mark
+them done. Failed sends retry with backoff up to 10 attempts, then park.
+
+## Consequences
+- No dual write: an order and its notification commit or roll back together.
+- Adds about 400 writes per second to the primary at peak.
+- No replay of sent notifications beyond the 7-day row retention.
+- Revisit if peak exceeds 1,000 per second or primary CPU exceeds 60%.
+```
+
+Good ADRs are short enough to read in two minutes, written in full sentences, and specific about the forces behind the choice. The context is the part future readers need most: a decision that looks wrong in two years usually looks right once you know the constraints at the time.
+
+## Review a design so it gets better
+
+Reviewing is a skill separate from designing. The aim is to find what will hurt in production, not to redesign the system to your taste. A review moves through stages, and most of the value lands early.
+
+<SequenceDiagram
+  title="A design doc from draft to decision"
+  actors={["Author", "Two reviewers", "Wider group", "Repository"]}
+  messages={[
+    { from: "Author", to: "Two reviewers", label: "one-page draft, goals and options" },
+    { from: "Two reviewers", to: "Author", label: "wrong problem? missing option?", kind: "reply" },
+    { from: "Author", to: "Author", label: "revise, add numbers" },
+    { from: "Author", to: "Wider group", label: "full doc, comments open 3 days" },
+    { from: "Wider group", to: "Author", label: "async comments", kind: "reply" },
+    { from: "Wider group", to: "Author", label: "blocker: no rollback for step 4", kind: "fail" },
+    { from: "Author", to: "Author", label: "split migration, add flag" },
+    { from: "Author", to: "Wider group", label: "30 min review on open questions" },
+    { from: "Wider group", to: "Author", label: "approved with two follow-ups", kind: "reply" },
+    { from: "Author", to: "Repository", label: "ADR 0007, accepted" },
+    { note: "Later changes go in an amendment linked from the doc, or a superseding ADR." },
+  ]}
+  caption="Two early readers catch the wrong-problem mistakes; the wider group catches the cross-cutting ones; the meeting is only for what comments could not settle."
+/>
+
+The questions that find real problems, roughly in the order to ask them:
+
+1. **Is this the problem?** Is it measured, and does solving it move the metric in the goals?
+2. **What is the simplest thing that could work,** and why is it not the design?
+3. **What does it cost?** In requests per second, storage, money and on-call load, with the arithmetic shown.
+4. **What happens when each dependency is slow or down?** Which are hard dependencies, and what does the [availability arithmetic](/learn/foundations/availability-math) say the design can promise?
+5. **What is the data model,** and which query will be slow at ten times today's volume?
+6. **How is it rolled out and rolled back,** and where is the point of no return?
+7. **How will we know it is working?** Which metric, which alert, which SLO?
+8. **What would make this decision wrong,** and will we notice?
+
+Write each comment as a question or a concrete risk with a consequence ("if the queue table grows past 10 million rows, the claim query will scan; is there an index on status?"), and mark which ones are blocking. "I would have used X" is not a blocking comment unless you can say what the current choice breaks. The [design review checklist](/reference/design-review-checklist) groups these questions by concern for longer reviews.
+
+## Failure modes
+
+**The doc written after the code.** The design is already built and the doc is a justification, so reviewers cannot change anything. Circulate a one-page draft before the first line of implementation.
+
+**Straw-man alternatives.** Only obviously bad options are listed, so reviewers do not trust the comparison. Include the option a sceptical senior engineer would suggest first, and argue against it fairly.
+
+**Adjectives instead of numbers.** "Scalable", "fast" and "simple" with no figures. Put the requirement and each option's cost in numbers, and label assumptions.
+
+**Review by committee.** Twenty reviewers, two hundred comments, no decision. Name one approver and a comment deadline, and separate blocking comments from preferences.
+
+**The doc that rots.** The system changed and the doc still describes the original plan, misleading the next engineer. Record later decisions as ADRs or linked amendments, and mark the doc's status.
+
+**No rollback plan.** The migration has a step that cannot be undone, discovered halfway through. Make reversibility a required section and put irreversible steps last.
+
+## Checklist
+
+- [ ] The context states the problem with at least one measured number.
+- [ ] Goals are checkable, and non-goals name at least one thing a reviewer might assume is in scope.
+- [ ] At least two real alternatives are compared on the same criteria, with the reason each was rejected.
+- [ ] Every trade-off states the requirement, the cost and a reversal trigger.
+- [ ] Each dependency's failure behaviour is described, hard or soft.
+- [ ] The rollout has a rollback for every step, and the irreversible step is named and last.
+- [ ] Open questions have an owner and a date.
+- [ ] Reviewers, an approver and a comment deadline are named.
+- [ ] The accepted decision is recorded as an ADR in the repository.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A teammate wants to bump a logging library by a minor version, which the team can revert in one deploy. They ask whether to write a design doc first. What do you advise?",
+      options: [
+        "Write a full design doc, since every change deserves review",
+        "Write an ADR recording the version choice",
+        "Open the pull request; it is reversible and has no real alternatives to weigh",
+      ],
+      answer: 2,
+      why: "Design docs pay for themselves when a mistake is expensive or hard to undo, or when real alternatives need weighing. A reversible library bump has neither, so the pull request review is enough.",
+    },
+    {
+      q: "You are reviewing a design that adds a new datastore. The alternatives section lists only 'do nothing'. What is your most useful comment?",
+      options: [
+        "Approve, since doing nothing clearly fails the goals",
+        "Ask for the strongest real alternative, such as using the existing database, compared on the same criteria",
+        "Propose your own preferred datastore in detail",
+        "Ask for the doc to be shortened",
+      ],
+      answer: 1,
+      why: "A straw-man alternative hides whether the expensive choice was necessary. Asking for the option a sceptic would raise first, compared fairly, tests the decision. Designing your own alternative in the comments turns review into a competition.",
+    },
+    {
+      q: "Two years after ADR 0007 chose a Postgres queue, the team moves notifications to a managed queue. What should happen to ADR 0007?",
+      options: [
+        "Edit it to describe the new queue",
+        "Delete it, since it no longer describes the system",
+        "Mark it superseded and link to a new ADR that records the new context and decision",
+        "Leave it unchanged with no link",
+      ],
+      answer: 2,
+      why: "ADRs are an immutable log. The old record explains why the earlier choice was right under its constraints; the new one explains what changed. Editing or deleting it loses exactly the history ADRs exist to keep.",
+    },
+    {
+      q: "Which sentence in a design doc best defends choosing a single-region deployment?",
+      options: [
+        "Single region is simpler and good enough for now",
+        "Multi-region is over-engineering for our scale",
+        "Single region meets the 99.9% SLO by the dependency arithmetic in section 4; we give up surviving a region outage; we revisit if an enterprise contract requires regional failover",
+        "Most companies start in one region",
+      ],
+      answer: 2,
+      why: "It states the requirement as a number, names the cost and gives a reversal trigger, so a reviewer can check the input instead of arguing taste. The others are adjectives or appeals to what others do.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Design Docs at Google](https://www.industrialempathy.com/posts/design-docs-at-google/) (Malte Ubl, 2020). The sections of a design doc, when not to write one, and how review works in practice.
+- [Documenting Architecture Decisions](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions) (Michael Nygard, 2011). The original proposal for ADRs and the title, context, decision, status and consequences format.
+- [Architectural Decision Records](https://adr.github.io/), the ADR GitHub organisation. Templates, tooling and further reading on recording decisions.
+- [ADR process](https://docs.aws.amazon.com/prescriptive-guidance/latest/architectural-decision-records/adr-process.html), AWS Prescriptive Guidance. A worked process for proposing, reviewing and superseding ADRs in a team.

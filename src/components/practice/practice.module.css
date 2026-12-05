@@ -1,0 +1,88 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
+/* Practice: the answer pad, the self-assessment and the model answer. They sit inside the reader's .prose. */
+
+/* Answer pad: what to cover, then the sheet to write on. */
+.pad { display: grid; gap: var(--space-md); min-width: 0; }
+.covers { max-width: var(--measure); padding-inline-start: var(--space-md); border-inline-start: var(--rule-hair) solid var(--color-rule-2); }
+.coversTitle { font-size: var(--text-sm); font-weight: 500; color: var(--color-muted); }
+.pad .coversList { margin: var(--space-2xs) 0 0; padding-inline-start: var(--space-lg); font-size: var(--text-md); line-height: 1.5; color: var(--color-ink-2); }
+.pad .coversList li + li { margin-top: var(--space-3xs); }
+.padField { display: grid; gap: var(--space-2xs); min-width: 0; }
+.padLabel { font-size: var(--text-sm); font-weight: 500; }
+.padField .padInput { min-height: 18lh; max-height: 80vh; }
+.padFoot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2xs) var(--space-md); }
+.padFoot > p { margin: 0; }
+.status { min-height: 1lh; font-size: var(--text-sm); color: var(--color-muted); }
+.count { font-family: var(--font-outlier); font-size: var(--text-sm); font-weight: 500; font-variant-numeric: tabular-nums; color: var(--color-muted); white-space: nowrap; }
+
+/* Rubric: square drafting boxes on hairline rows. One ink: a ticked box is filled, an open one is outlined. */
+.rubric { display: grid; gap: var(--space-sm); min-width: 0; margin: 0; padding: 0; border: 0; }
+.rubricLegend { padding: 0; font-size: var(--text-sm); font-weight: 500; color: var(--color-muted); }
+.rubricHint { font-size: var(--text-sm); color: var(--color-ink-2); }
+.rows { display: grid; border-top: var(--rule-hair) solid var(--color-rule); }
+.row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-sm); align-items: start;
+  padding: var(--space-sm) var(--space-xs); border-bottom: var(--rule-hair) solid var(--color-rule-2);
+  font-size: var(--text-md); line-height: 1.45; cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+.row:hover { background: var(--color-paper-2); }
+.rubric .row input[type="checkbox"].check {
+  appearance: none; position: relative; flex: none; width: 1.25rem; height: 1.25rem; margin: 0.1em 0 0;
+  border: var(--rule-hair) solid var(--color-rule); border-radius: 0; background: transparent; cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out);
+}
+.rubric .row input[type="checkbox"].check:checked { background: var(--color-accent); border-color: var(--color-accent); }
+.rubric .row input[type="checkbox"].check:checked::after {
+  content: ""; position: absolute; left: 34%; top: 12%; width: 30%; height: 58%;
+  border: solid var(--color-accent-ink); border-width: 0 var(--rule-heavy) var(--rule-heavy) 0; transform: rotate(45deg);
+}
+.rubric .row input[type="checkbox"].check:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.tally { font-size: var(--text-sm); color: var(--color-ink-2); }
+.tally b { font-family: var(--font-outlier); font-weight: 500; color: var(--color-ink); }
+
+/* Model answer: a disclosure drawn as a control, and the worked answer under a heavy rule. */
+.model { display: grid; gap: var(--space-md); min-width: 0; }
+.details { min-width: 0; }
+.summary {
+  display: inline-flex; align-items: center; gap: var(--space-xs); min-height: var(--control, 40px); padding: 0 var(--space-md);
+  border: var(--rule-hair) solid var(--color-rule); background: transparent; color: var(--color-ink);
+  font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; line-height: 1; cursor: pointer; list-style: none;
+  transition: background-color var(--dur-micro) var(--ease-out), transform var(--dur-micro) var(--ease-out);
+}
+.summary::-webkit-details-marker { display: none; }
+.summary::before { content: "+"; font-family: var(--font-outlier); color: var(--color-muted); }
+.details[open] > .summary::before { content: "\2212"; }
+.summary:hover { background: var(--color-paper-3); }
+.summary:active { transform: translateY(1px); }
+.whenOpen { display: none; }
+.details[open] .whenOpen { display: inline; }
+.details[open] .whenClosed { display: none; }
+.body { margin-top: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-heavy) solid var(--color-rule); min-width: 0; }
+/* The reader's .prose spaces only its direct children, so the same rhythm is repeated one level down. */
+.body > * { max-width: var(--measure); }
+.body > * + * { margin-top: var(--space-md); }
+.body > figure, .body > div { max-width: none; }
+.body > figure, .body > div, .body > aside, .body > section { margin-block: var(--space-lg); }
+.body > h3:first-child { margin-top: 0; }
+
+/* The nudge: inline, set apart by a heavy line like a drawing note. */
+.nudge { display: grid; gap: var(--space-sm); max-width: var(--measure); padding: var(--space-md) var(--space-lg); border-inline-start: var(--rule-heavy) solid var(--color-rule); background: var(--color-paper-2); }
+.nudge p { max-width: none; }
+.nudgeActions { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
+
+.rubric:disabled .row, .rubric .row:has(input:disabled) { cursor: not-allowed; opacity: 0.55; }
+.rubric:disabled .row:hover, .rubric .row:has(input:disabled):hover { background: transparent; }
+.padField .padInput:disabled { opacity: 0.55; cursor: not-allowed; }
+
+@media (prefers-reduced-motion: reduce) {
+  .row, .summary, .rubric .row input[type="checkbox"].check { transition: none; }
+  .summary:active { transform: none; }
+}
+@media (forced-colors: active) {
+  .rubric .row input[type="checkbox"].check { appearance: auto; }
+}
+@media (max-width: 40rem) {
+  .padField .padInput { min-height: 14lh; }
+  .nudge { padding: var(--space-sm) var(--space-md); }
+}

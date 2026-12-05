@@ -1,14 +1,13 @@
-import { ButtonLink } from "@/components/ui";
+import { buildIndex, SUGGESTED } from "./build-index";
+import { SearchPalette } from "./SearchPalette";
 
 /**
- * Integration point for search (owned by the search workstream).
- * Rendered in the top bar. Replace with the button that opens the search
- * palette; keep the export name and zero props.
+ * The search button in the top bar. A server component: it builds the index
+ * from the registry at render time (static, no request data) and hands the
+ * palette a plain array, so the registry modules never reach the client bundle.
  */
 export function SearchTrigger() {
-  return (
-    <ButtonLink href="/learn" variant="quiet" size="sm">
-      Search
-    </ButtonLink>
-  );
+  const index = buildIndex();
+  const suggested = SUGGESTED.flatMap((href) => index.filter((entry) => entry.h === href));
+  return <SearchPalette index={index} suggested={suggested} />;
 }

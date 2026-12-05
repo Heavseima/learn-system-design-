@@ -1,0 +1,240 @@
+export const reviewed = "2026-12";
+
+Your checkout endpoint charges the card, writes the order, renders a PDF invoice and sends a confirmation email, all before it returns. The email provider's p99 is 2 seconds on a good day, so checkout's p99 is at least that. When the provider has a bad hour and starts timing out after 10 seconds, checkout times out with it, and customers who were charged see an error page.
+
+None of the last two steps has to happen before the customer sees "order placed". Put them on a queue and checkout returns as soon as the order is committed. The email still goes out, a few seconds later, and a provider outage turns into a backlog instead of failed orders.
+
+That move buys a lot and costs more than it first appears. This lesson gives you the two broker models you will choose between, the guarantees each one actually makes, how to size consumers so the backlog drains, and how to keep one bad message from stopping the line.
+
+## What asynchronous buys and what it costs
+
+A queue between a producer and a consumer gives you three things.
+
+1. **Decoupling in time and failure.** The producer does not wait for the consumer and does not fail when the consumer is down. The broker holds the work until someone can do it.
+2. **Load smoothing.** A burst of 2,000 orders in a minute can be worked off at the rate the consumers can sustain, instead of the rate customers arrive.
+3. **Retries for free.** A consumer that fails simply does not acknowledge the message, and the broker hands it out again.
+
+You pay for each of them.
+
+| You gain | You give up | When it bites |
+| --- | --- | --- |
+| Producer never waits | The caller cannot get the result in the response | Product asks to show "email sent" on the confirmation page |
+| Bursts are absorbed | Work can be minutes or hours late | A backlog builds during an incident and nobody is alerted |
+| Automatic redelivery | Messages arrive more than once | A consumer sends two emails or, worse, issues two refunds |
+| Independent deploys | Message format is now a contract between teams | A producer renames a field and the consumer drops every message |
+| A new moving part | One more system to run, monitor and secure | The broker's disk fills and producers start failing |
+
+<Callout kind="decision">
+Go asynchronous when the caller does not need the result to continue, and when the work is allowed to be late. If the user is staring at a spinner waiting for the outcome, a queue only hides the latency behind polling.
+</Callout>
+
+## Work queues and replayable logs
+
+Brokers come in two shapes, and most confusion about "queues versus Kafka" is confusion between them.
+
+A **work queue** hands each message to one consumer out of many competing for work, and forgets it once that consumer acknowledges it. Amazon SQS and RabbitMQ's classic and quorum queues work this way. In SQS, a received message stays in the queue but is hidden for the **visibility timeout** (30 seconds by default, up to 12 hours, per the SQS documentation as of late 2026); the consumer deletes it when done, and if it does not, the message becomes visible again for another consumer. RabbitMQ does the same with explicit acknowledgements: its documentation states that when a channel or connection closes, every unacknowledged delivery is requeued and redelivered with the `redelivered` flag set.
+
+A **replayable log** appends messages to an ordered, durable file and never removes them on read. Apache Kafka is the common example. A topic is split into **partitions**; each consumer tracks its position in each partition as a single integer, the **offset**. A **consumer group** shares the partitions among its members, and the Kafka design documentation states that each partition is consumed by exactly one consumer in the group at a time. Messages stay until a retention limit removes them (Kafka's `retention.ms` defaults to 7 days), so a new group, or an old one rewound to an earlier offset, can read the history again.
+
+| Property | Work queue (SQS, RabbitMQ queues) | Replayable log (Kafka topics) |
+| --- | --- | --- |
+| After a successful read | Message is deleted | Message stays; the group's offset moves forward |
+| Unit of parallelism | Any number of consumers on one queue | One consumer per partition per group |
+| Ordering | None in SQS standard; per queue in RabbitMQ, lost under redelivery and multiple consumers | Strict within a partition |
+| Failed message | Redelivered on its own; others carry on | Consumer cannot commit past it without skipping it |
+| Replay | Not possible once deleted | Rewind the offset, within retention |
+| Many independent readers | One queue per reader (fan-out in front) | Each consumer group reads the same topic |
+| Typical use | Jobs: send an email, resize an image | Event streams: order placed, feeding several systems |
+
+The lines blur. SQS FIFO queues give ordering within a message group. RabbitMQ has a stream queue type that behaves like a log. And Kafka 4.2, released in February 2026, made share groups production-ready: a share group lets more consumers than partitions take records cooperatively with per-record acknowledgement, at the cost of per-partition ordering. Choose by the behaviour you need, then check that the product you have provides it.
+
+<Callout kind="rule">
+If the message is a command ("send this email"), you want a work queue. If it is a fact that several teams will consume ("order 812 was placed"), you want a log. Using a log as a job queue works until one slow job blocks its whole partition.
+</Callout>
+
+## Acknowledgements, redelivery and the dead-letter queue
+
+Every broker that redelivers does so because it cannot tell a slow consumer from a dead one. The drawing below follows one email job through a work queue in three situations.
+
+<ArchDiagram
+  title="An email job through a work queue"
+  nodes={[
+    { id: "api", label: "Checkout API", kind: "service", col: 1, row: 2 },
+    { id: "queue", label: "email-jobs", kind: "queue", col: 2, row: 2, note: "visibility 30 s" },
+    { id: "w1", label: "Worker A", kind: "worker", col: 3, row: 1 },
+    { id: "w2", label: "Worker B", kind: "worker", col: 3, row: 3 },
+    { id: "email", label: "Email provider", kind: "external", col: 4, row: 2 },
+    { id: "dlq", label: "email-jobs-dlq", kind: "queue", col: 2, row: 4, note: "alert on depth" },
+  ]}
+  edges={[
+    { from: "api", to: "queue", label: "send" },
+    { from: "queue", to: "w1", label: "receive, delete", via: "v", both: true },
+    { from: "queue", to: "w2", label: "receive, delete", via: "v", both: true },
+    { from: "w1", to: "email", label: "send mail" },
+    { from: "w2", to: "email", label: "send mail" },
+    { from: "queue", to: "dlq", label: "after 5 receives", style: "async" },
+  ]}
+  steps={[
+    { title: "Normal flow", text: "Worker A receives the job, which hides it for 30 seconds. It sends the email and deletes the message. Nobody else ever sees it.", path: ["api", "queue", "w1", "email", "w1", "queue"] },
+    { title: "Consumer crash", text: "Worker A receives the job and dies before deleting it. Thirty seconds later the message is visible again and Worker B processes it. If A died after the email went out, the customer gets two.", path: ["api", "queue", "w1", "queue", "w2", "email", "w2", "queue"] },
+    { title: "Poison message", text: "The payload has a template id that no longer exists, so every attempt throws. After the fifth receive the redrive policy moves it to the dead-letter queue, and the rest of the queue keeps flowing.", path: ["queue", "w1", "queue", "w2", "queue", "dlq"] },
+  ]}
+  caption="Redelivery is how the queue survives a crash, and it is also where duplicates come from."
+/>
+
+Three settings decide how this behaves.
+
+**The visibility or acknowledgement timeout** must exceed your real processing time, including the slow tail. Set it below p99 processing time and healthy messages get delivered twice while the first worker is still on them. Set it to an hour and a crashed worker's messages sit invisible for an hour. For long jobs, extend it while working: SQS's `ChangeMessageVisibility` exists for this heartbeat, though the documentation caps total visibility at 12 hours from first receipt. RabbitMQ's consumer documentation, as of late 2026, gives a default delivery acknowledgement timeout of 30 minutes, after which unacknowledged messages go back to the queue.
+
+**The redelivery limit** decides when a message stops being retried. SQS calls it `maxReceiveCount` on the redrive policy. RabbitMQ quorum queues have a delivery limit that defaults to 20 since RabbitMQ 4.0; past it, a message is dropped unless a dead-letter exchange is configured, so configure one.
+
+**Prefetch** is how many unacknowledged messages a consumer may hold. RabbitMQ's documentation suggests values around 100 to 300 for throughput and notes that 0 means no limit at all. Unlimited prefetch lets one consumer take messages it will not reach for minutes while other consumers sit idle.
+
+Redelivery means every consumer sees duplicates sooner or later. [Delivery semantics and idempotency](/learn/distributed/delivery-and-idempotency) covers how to make that harmless.
+
+## Ordering and partition keys
+
+A log gives you order within a partition, and nothing across partitions. The producer chooses the partition, usually by hashing a **partition key**, and the Kafka introduction states that events with the same key go to the same partition and are read in the order they were written.
+
+So the key is a decision about which messages must stay in order relative to each other.
+
+- Key by `order_id` and every event for one order (`placed`, `paid`, `shipped`) is processed in sequence. Different orders proceed in parallel.
+- Key by `customer_id` and all of one customer's orders are serialised, which is correct if a later order depends on an earlier one and needlessly slow if it does not.
+- Use no key and the producer spreads messages for throughput, with no ordering promise at all.
+
+Two costs come with the key. A key that is too coarse makes a **hot partition**: if 30% of your events belong to one large tenant and you key by tenant, one consumer does 30% of the work no matter how many you add. And the partition count caps parallelism for a classic consumer group: with 12 partitions, the 13th consumer gets nothing to read. Adding partitions later changes which partition a key hashes to, so messages for one key can briefly be processed out of order across the change. Pick the count with headroom up front.
+
+<Callout kind="production">
+Work queues lose order quietly. Two consumers take messages 1 and 2; consumer 1 is slow, so 2 finishes first. A redelivered message lands behind messages that were sent after it. If order matters, either key it into a log or SQS FIFO message group, or make the consumer reject stale updates by comparing a version number.
+</Callout>
+
+## Sizing consumers and watching lag
+
+The number that tells you whether an asynchronous system is healthy is **consumer lag**: how far behind the consumers are. In Kafka it is the newest offset in each partition minus the group's committed offset. In SQS the closest signal is `ApproximateAgeOfOldestMessage`. Alert on age in seconds rather than message count, because the business cares how late the email is, not how many are waiting.
+
+Capacity starts from two numbers: the arrival rate `λ` and the time one consumer spends on one message, the service time `S`.
+
+```text
+Assume: λ = 200 messages/s at peak, S = 50 ms per message per consumer
+
+One consumer handles     1 / 0.05 s  = 20 messages/s
+Minimum consumers        200 / 20     = 10
+Utilisation with 10      200 / (10 × 20) = 1.0   (never catches up after a burst)
+Utilisation with 14      200 / (14 × 20) ≈ 0.71
+```
+
+Ten consumers is not enough, even though the averages match. Waiting time does not grow in proportion to utilisation; it explodes as utilisation nears 1. The textbook single-server model with random arrivals and service times (M/M/1) gives the average time in the system as `S / (1 − ρ)`, where `ρ` is utilisation.
+
+```text
+ρ = 0.50   time in system = S / 0.50 =   2 × S
+ρ = 0.80                  = S / 0.20 =   5 × S
+ρ = 0.90                  = S / 0.10 =  10 × S
+ρ = 0.99                  = S / 0.01 = 100 × S
+```
+
+This is a model, not a measurement of your system, and a pool of many consumers degrades less sharply than one server. The shape holds: the last 10% of utilisation costs more waiting than the first 90%. Target around 0.7 at peak and keep the headroom.
+
+<Lab id="queue">Set producers just below consumer capacity, then nudge the arrival rate up and watch wait time and lag turn from flat to vertical.</Lab>
+
+Lag also tells you how long recovery takes. Suppose consumers handle 200 messages a second and arrivals run at 250 a second for 10 minutes during a sale:
+
+```text
+Backlog built   (250 − 200) × 600 s = 30,000 messages
+After the sale, arrivals fall to 100/s
+Drain rate      200 − 100 = 100 messages/s
+Time to drain   30,000 / 100 = 300 s, five minutes
+```
+
+If arrivals never fall below capacity, the backlog never drains, and adding consumers is the only fix. For a log, check that you have partitions to put them on. When you cannot add capacity, the right move is to refuse work at the front door, which [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure) covers.
+
+## Failure modes
+
+**Poison message.** One message fails every time: a malformed payload, a reference to a deleted row. In a work queue it is redelivered until the receive limit moves it to the dead-letter queue, burning a worker each time. In a log it is worse: the consumer cannot commit past it, so its whole partition stops while lag climbs. Catch the error, publish the record to a dead-letter topic with the exception attached, commit, and move on. Kafka brokers have no dead-letter queue of their own; frameworks such as Kafka Connect and Spring for Apache Kafka provide one.
+
+**Dead-letter queue as a landfill.** Messages land in the DLQ and nobody looks. Alert on DLQ depth above zero, keep the original message and error together, and have a tested way to redrive messages once the bug is fixed. SQS's documentation also warns that a standard queue's message keeps its original enqueue timestamp in the DLQ, so set the DLQ's retention longer than the source queue's or messages expire before anyone reads them.
+
+**Visibility timeout shorter than processing.** A job that takes 45 seconds on a queue with a 30-second timeout is processed twice, every time. The duplicate rate tracks your latency tail, so it rises exactly when the system is already slow. Set the timeout from p99 processing time and heartbeat long jobs.
+
+**Retry storm.** A downstream dependency fails, every message fails, and every message is redelivered immediately, multiplying load on the dependency that is already down. Back off between attempts (SQS can delay redelivery by changing visibility on failure), and pause consumption when the error rate is high.
+
+**Rebalance churn.** In a Kafka consumer group, every member joining or leaving moves partitions around, and in-flight work on moved partitions is redone by the new owner. Rolling a deploy of 20 consumers can trigger many rebalances in a row. Use the consumer protocol and static membership options your Kafka version documents, and make processing idempotent so the redone work is harmless.
+
+<Callout kind="failure">
+A queue hides an outage until it does not. Consumers that fail silently let lag grow for hours, and then the backlog lands on the downstream system all at once when they recover. Alert on the age of the oldest message, and size the drain so it does not overload what is behind the consumer.
+</Callout>
+
+## Checklist
+
+- [ ] The work is allowed to be late, and the maximum acceptable delay is written down.
+- [ ] You chose a work queue or a log from whether messages are commands or shared facts, and whether you need replay.
+- [ ] The visibility or acknowledgement timeout exceeds p99 processing time, and long jobs extend it.
+- [ ] Every queue has a dead-letter destination with a delivery limit, an alert on depth and a redrive procedure.
+- [ ] The partition key matches the ordering the consumers need, and no single key carries a dominant share of traffic.
+- [ ] Consumer count is sized for utilisation around 0.7 at peak, and a log has enough partitions for that count.
+- [ ] Consumer lag is alerted on as age in seconds, per queue or per partition.
+- [ ] Every consumer is idempotent, because redelivery will happen.
+- [ ] You know how long a one-hour consumer outage takes to drain, and that the downstream can take the drain rate.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A topic has 8 partitions and its consumer group runs 8 consumers at 95% utilisation. Lag is growing. The team scales the group to 16 consumers. What happens?",
+      options: [
+        "Throughput roughly doubles and lag drains",
+        "Eight consumers sit idle and lag keeps growing",
+        "Messages are split across all 16 consumers but lose ordering",
+        "The broker rejects the extra consumers",
+      ],
+      answer: 1,
+      why: "In a classic consumer group each partition goes to exactly one member, so 8 partitions feed at most 8 consumers. The fix is more partitions (planned, because keys move) or faster processing per message. Share groups relax this, but they are a different group type.",
+    },
+    {
+      q: "Email jobs take 20 seconds at p50 and 40 seconds at p99. The SQS queue uses the default visibility timeout. Customers report occasional duplicate emails, more during busy periods. What is the most likely cause?",
+      options: [
+        "The producer is sending each job twice",
+        "Slow jobs outlive the 30-second visibility timeout and are handed to a second worker",
+        "SQS standard queues deliver every message twice under load",
+        "The dead-letter queue is redriving messages automatically",
+      ],
+      answer: 1,
+      why: "The default visibility timeout is 30 seconds, below the p99 of 40. Every job slower than 30 seconds becomes visible again and a second worker starts it. Busy periods lengthen processing, so the duplicate rate rises with load.",
+    },
+    {
+      q: "Consumers handle 500 messages a second. Normal arrivals are 300 a second. A 20-minute incident stops all consumers. Roughly how long after they restart is the backlog cleared, assuming arrivals stay at 300 a second?",
+      options: ["About 12 minutes", "About 20 minutes", "About 30 minutes", "About 50 minutes"],
+      answer: 2,
+      why: "The backlog is 300 × 1,200 s = 360,000 messages. The spare capacity is 500 − 300 = 200 a second, so it drains in 1,800 s, 30 minutes. The tempting 12 minutes divides by the full 500 and forgets that new messages keep arriving.",
+    },
+    {
+      q: "Payment events are keyed by merchant_id. One merchant produces 40% of events and its partition's lag is hours behind while others are near zero. What change fixes the cause?",
+      options: [
+        "Add consumers to the group",
+        "Increase the topic's retention",
+        "Key by payment_id if per-payment ordering is enough, so the merchant's events spread across partitions",
+        "Move to a work queue so ordering no longer matters",
+      ],
+      answer: 2,
+      why: "A hot key pins 40% of traffic to one partition and therefore one consumer, so more consumers cannot help. A finer key spreads the load while keeping order where it matters. Moving to a work queue also spreads load, but drops ordering for every event, which may break consumers that need it per payment.",
+    },
+    {
+      q: "A Kafka consumer hits a record it cannot deserialise and throws. It retries forever. What do you see?",
+      options: [
+        "Only that record is delayed; the rest of the partition keeps flowing",
+        "The whole partition stops and its lag climbs steadily",
+        "Kafka moves the record to a dead-letter topic after the default limit",
+        "The record is deleted once retention expires and processing continues normally",
+      ],
+      answer: 1,
+      why: "A consumer group's position is one offset per partition, so it cannot commit past a record it has not handled. Brokers have no built-in dead-letter topic; the consumer or its framework must publish the bad record aside and commit.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Amazon SQS visibility timeout](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html), AWS documentation. How receipt, deletion, heartbeating and the 12-hour limit interact, with the at-least-once caveat.
+- [Consumer acknowledgements and publisher confirms](https://www.rabbitmq.com/docs/confirms), RabbitMQ documentation. Manual acknowledgement, requeue on channel close, the redelivered flag and prefetch.
+- [Kafka design](https://kafka.apache.org/44/design/design/), Apache Kafka 4.4 documentation. Partitions, consumer position as an offset, consumer groups, share groups and delivery semantics from the people who build it.
+- [Avoiding insurmountable queue backlogs](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs), Amazon Builders' Library. How AWS teams isolate tenants, sideline old messages, heartbeat long work and measure backlog age.

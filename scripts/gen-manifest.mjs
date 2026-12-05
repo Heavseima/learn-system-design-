@@ -5,6 +5,13 @@
 import { readdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join, relative, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { compile } from "@mdx-js/mdx";
+import remarkGfm from "remark-gfm";
+
+// --strict (used by the production build) fails on a file that does not compile.
+// Without it such a file is skipped with a warning, so one half-written lesson
+// cannot take every content page down in development.
+const strict = process.argv.includes("--strict");
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const contentDir = join(root, "content");
@@ -21,6 +28,13 @@ for (const file of walk(contentDir)) {
   const rel = relative(contentDir, file).replaceAll("\\", "/");
   const [group, ...rest] = rel.split("/");
   if (!(group in groups)) continue;
+  try {
+    await compile(readFileSync(file, "utf8"), { remarkPlugins: [remarkGfm] });
+  } catch (error) {
+    console.warn(`skipped ${rel}: ${String(error.message ?? error).split("\n")[0]}`);
+    if (strict) process.exitCode = 1;
+    continue;
+  }
   groups[group].push({ key: rest.join("/").replace(/\.mdx$/, ""), path: `@content/${rel}` });
 }
 

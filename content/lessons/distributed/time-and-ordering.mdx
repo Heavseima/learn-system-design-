@@ -1,0 +1,254 @@
+export const reviewed = "2026-12";
+
+A customer changes the email on their account, then corrects a typo 30 ms later. The two requests land on different instances of the profile service, and the store keeps whichever write carries the later `updated_at`. The first instance's clock is accurate. The second runs 80 ms behind. The correction is stamped 50 ms earlier than the typo it fixes, so the typo wins. Both requests returned 200, nothing was logged, and the customer's password reset emails now go to an address that does not exist.
+
+Nothing in that story is exotic. Clocks on different machines disagree by milliseconds on a good day and by seconds on a bad one, and any design that orders events across machines by reading a wall clock inherits that error as silent data loss.
+
+This lesson gives you the tools to stop doing that: which clock to read for which job, what logical clocks do and do not promise, how hybrid clocks and Spanner's TrueTime bound the error, and the cheaper ordering mechanisms (sequence numbers, offsets, database ids, time-sortable ids) that cover most real needs.
+
+## Why a wall clock cannot order events across machines
+
+A server's wall clock is a quartz oscillator corrected by a time protocol, usually NTP. Each part of that arrangement adds error.
+
+- **Drift.** Quartz runs fast or slow by an amount that changes with temperature and age. Between corrections the error grows. The Spanner paper budgets for a worst-case drift of 200 microseconds per second; over its 30-second poll interval that is 200 µs times 30, or 6 ms of possible error before the next correction.
+- **Steps.** When the offset is large, the time daemon jumps the clock instead of slewing it gradually. The reference `ntpd` steps whenever the offset exceeds 128 ms by default, according to its man page. A step can go backwards, so the same machine can hand out the same timestamp twice, or a later event can get an earlier time.
+- **Leap seconds and smearing.** Google and AWS absorb a leap second by running clocks slightly slow for 24 hours, noon to noon UTC, about 11.6 parts per million according to Google's published description. Centred on the leap second, that puts a smeared clock up to half a second away from an unsmeared one. A fleet that takes time from both kinds of source disagrees by that much for a day.
+- **Pauses.** A process reads the clock, then stops: a stop-the-world garbage collection, a VM live migration, a container throttled by its CPU quota. When it resumes, it uses a timestamp that was true some unknown time ago. No amount of clock accuracy fixes this, because the clock was right when it was read.
+
+The result is the bug in the opening, and it has a name: **last-writer-wins on timestamps**. Any merge rule of the form "keep the version with the later timestamp" (a sync service comparing `updated_at`, a replicated store resolving conflicting writes, a cache that refuses older values) decides the winner by whichever machine's clock was further ahead.
+
+<SequenceDiagram
+  title="Two writes ordered wrongly by wall clock"
+  actors={["User", "App A", "App B", "Store"]}
+  messages={[
+    { from: "User", to: "App A", label: "set email = typo@x" },
+    { from: "App A", to: "Store", label: "write, ts 10:00:00.050" },
+    { from: "Store", to: "App A", label: "ok", kind: "reply" },
+    { note: "30 ms later. App B's clock runs 80 ms behind true time." },
+    { from: "User", to: "App B", label: "set email = fixed@x" },
+    { from: "App B", to: "Store", label: "write, ts 10:00:00.000" },
+    { from: "Store", to: "App B", label: "ok", kind: "reply" },
+    { from: "Store", to: "Store", label: "keep newest ts: typo@x" },
+    { note: "The later write is discarded. Both callers saw success." },
+  ]}
+  caption="The true order was typo, then fix. The timestamps say the opposite, and the store believes the timestamps."
+/>
+
+The arithmetic: the fix happened at a true time of 10:00:00.080, and App B, 80 ms behind, stamped it 10:00:00.000. Any skew larger than the gap between two writes can reverse them, and 30 ms between a mistake and its correction is a normal human gap.
+
+## Monotonic time for durations, wall time for humans
+
+Every mainstream runtime exposes two clocks, and most timeout and lease bugs come from reading the wrong one.
+
+| Clock | Examples | Can jump | Comparable across machines | Use it for |
+| --- | --- | --- | --- | --- |
+| Wall clock | `Date.now()`, `System.currentTimeMillis()`, `CLOCK_REALTIME` | Yes, both ways | Only roughly | Showing a time to a person, log timestamps, calendar logic |
+| Monotonic clock | `performance.now()`, `System.nanoTime()`, `CLOCK_MONOTONIC` | No | No, and not across reboots | Timeouts, elapsed time, lease expiry, rate limiter windows |
+
+Measure every duration with the monotonic clock:
+
+```ts
+// Wrong: an NTP step during the call makes this negative or huge.
+const started = Date.now();
+await inventory.reserve(order);
+const elapsedMs = Date.now() - started;
+
+// Right: monotonic, meaningful only inside this process.
+const t0 = performance.now();
+await inventory.reserve(order);
+const tookMs = performance.now() - t0;
+```
+
+Go hides most of this: `time.Now()` carries a monotonic reading, and `time.Since` uses it. A monotonic value is a number with no meaning outside the process that read it, so never put one in a message or a database row.
+
+<Callout kind="rule">
+Wall clocks are for humans and for logs. Durations use the monotonic clock. Ordering across machines uses neither: it uses one of the mechanisms in the rest of this lesson.
+</Callout>
+
+## Logical clocks: what Lamport and vector clocks tell you
+
+Leslie Lamport's 1978 paper replaced physical time with causality. Event `a` **happened before** `b` if they are on the same process in that order, or `a` is sending a message that `b` receives, or there is a chain of those steps between them. Two events with no such chain are **concurrent**: neither could have influenced the other.
+
+A **Lamport clock** is one counter per process:
+
+```text
+on a local event or a send:  L = L + 1   (attach L to the message)
+on receiving a message m:    L = max(L, m.L) + 1
+total order:                 compare (L, processId)
+```
+
+It guarantees one direction only: if `a` happened before `b`, then `L(a)` is less than `L(b)`. The converse does not hold. `L(a) = 3` and `L(b) = 7` may be causally related or entirely unrelated, and the numbers cannot tell you which. Lamport clocks are good for a total order that never contradicts causality, such as a tie-break everyone agrees on. They are useless for detecting a conflict.
+
+A **vector clock** fixes that by keeping one counter per process. Each process increments its own entry, and on receive takes the element-wise maximum. Compare two vectors entry by entry:
+
+```text
+V1 = [A:2, B:0]   V2 = [A:2, B:1]   V1 is before V2 (every entry less than or equal)
+V1 = [A:2, B:0]   V3 = [A:1, B:1]   concurrent (each is ahead somewhere)
+```
+
+Concurrent means a real conflict: two writers changed the same thing without seeing each other. The Dynamo paper describes exactly this: the store keeps both versions, and the next reader merges them (the shopping cart that unions its items). That is the job vector clocks do that nothing else on this page can.
+
+The cost is size. The vector has an entry for every process that ever wrote the item, so production systems key it by replica rather than by client, and prune old entries. If your merge rule is "pick one", you did not need a vector clock. If your merge rule is "show both to the user or merge them", you do. The [collaborative editor case study](/case-studies/collaborative-editor) takes this further with CRDTs.
+
+## Hybrid logical clocks and TrueTime
+
+Logical clocks capture causality but have no relation to real time, so you cannot ask "what did the database look like at 14:00". Physical clocks have the opposite problem. Two designs combine them.
+
+**Hybrid logical clocks.** Kulkarni, Demirbas and colleagues (2014) proposed a timestamp of two parts: `l`, the largest physical time this node has seen, and `c`, a counter for events that share the same `l`.
+
+```text
+send or local event:  l' = l;  l = max(l', pt)
+                      c = (l == l') ? c + 1 : 0
+receive message m:    l' = l;  l = max(l', m.l, pt)
+                      c = (l == l' == m.l) ? max(c, m.c) + 1
+                        : (l == l')        ? c + 1
+                        : (l == m.l)       ? m.c + 1
+                        : 0
+```
+
+Here `pt` is the local wall clock. The paper shows that an HLC respects happened-before like a Lamport clock, stays within the clock synchronisation error of physical time, and fits in a 64-bit NTP-format timestamp. A node whose clock runs behind simply adopts the larger time it receives, so the reversal in the opening diagram cannot happen between causally related writes. CockroachDB's documentation describes each node maintaining an HLC for exactly this purpose. HLC does not order concurrent writes by true time: two unrelated writes on skewed nodes still get timestamps in skew order.
+
+**TrueTime.** Spanner, as described in its OSDI 2012 paper, takes a different route: make the uncertainty explicit and wait it out. `TT.now()` returns an interval `[earliest, latest]` guaranteed to contain the true time, maintained from GPS receivers and atomic clocks in every datacenter. The paper reports the half-width of that interval, ε, as a sawtooth from about 1 to 7 ms, averaging 4 ms.
+
+The **commit-wait** rule uses it. The coordinator picks a commit timestamp `s` no smaller than `TT.now().latest`, then does not let anyone see the commit until `TT.after(s)` is true, meaning `s` is definitely in the past everywhere. Any transaction that starts afterwards must get a larger timestamp, so timestamp order matches real-time order across the whole planet. The paper puts the expected wait at at least 2ε, overlapped with Paxos replication, and measured commit wait at about 5 ms in its single-replica benchmarks.
+
+<Callout kind="decision">
+The lesson from TrueTime is not "buy atomic clocks". It is that correct real-time ordering costs a wait proportional to clock uncertainty. Assume ordinary NTP gives you an error bound of 100 ms across regions: commit wait would then cost about 200 ms per write. Use causal or per-key ordering instead, and reserve global real-time order for a database that provides it.
+</Callout>
+
+## Practical ordering without trusting clocks
+
+Most application code does not need any of the clocks above. It needs one of these.
+
+**A single writer with a sequence number.** If only one process assigns order to a thing, its counter is the order. A per-aggregate `version` column with a conditional update is the everyday form:
+
+```sql
+UPDATE accounts
+SET email = 'fixed@example.com', version = version + 1
+WHERE id = 42 AND version = 7;   -- zero rows updated means someone else got there first
+```
+
+The database is the single writer for that row. The opening bug disappears: the second write either builds on the first or fails visibly.
+
+**Per-partition offsets.** Kafka and similar logs give every record an offset that is strictly increasing within one partition, and promise nothing across partitions. Partition by the key whose events must stay in order (the order id, the account id) and you get a total order per key for free. See [queues and streams](/learn/distributed/queues-and-streams).
+
+**Database-assigned ids.** A sequence or identity column is unique and increases in the order values are handed out, not the order transactions commit. Transaction 1 takes id 100, transaction 2 takes id 101 and commits first, and for a moment 101 is visible while 100 is not. PostgreSQL's documentation also notes that `nextval` is never rolled back, so gaps are normal. A poller that says "give me ids greater than the last one I saw" will skip 100 forever.
+
+**Time-sortable ids.** These put a timestamp in the high bits so ids sort roughly by creation time and index well.
+
+```text
+UUIDv7 (RFC 9562):  48-bit Unix ms | version | 74 bits random or counter
+Snowflake (2010):   41-bit ms since custom epoch | 10-bit machine | 12-bit sequence
+  41 bits of ms:    2^41 ms, about 69 years
+  12-bit sequence:  4,096 ids per ms per machine, about 4.1 million per second
+```
+
+RFC 9562 lets one generator stay monotonic within a millisecond with a counter, but promises nothing across generators: two hosts are ordered only as well as their clocks agree. Twitter's original Snowflake README is explicit that its ids are k-sorted, roughly ordered within a bound it targeted at about a second, and that the generator refuses to issue ids while the clock is behind the last one it used.
+
+### Choosing by need
+
+| You need | Use | What it does not give you |
+| --- | --- | --- |
+| A duration or timeout in one process | Monotonic clock | Any meaning outside the process |
+| Order of writes to one record | Version column and conditional write | Order across records |
+| Order of events for one key in a stream | Partition by key, use offsets | Order across partitions |
+| To detect concurrent conflicting writes | Vector clocks or version vectors | A winner; you still need a merge rule |
+| Causal timestamps close to real time | Hybrid logical clock | Real-time order of unrelated writes |
+| Real-time order across the world | Spanner-style TrueTime and commit wait | Cheap writes; you pay about 2ε per commit |
+| Unique ids that sort roughly by time | UUIDv7 or Snowflake-style ids | Exact order across machines |
+
+## Failure modes
+
+**Silent lost updates.** Last-writer-wins on `updated_at` across instances drops writes whenever skew exceeds the gap between them. It looks like users reporting that a change "did not stick", with nothing in the logs. Replace it with a version column and a conditional write, or with a single writer per key.
+
+**Timeouts and leases on the wall clock.** A lease checked with `Date.now()` lasts longer or shorter than intended when the clock steps. It looks like rare double processing after an NTP correction. Measure lease time with the monotonic clock, and do not let lease expiry alone guard correctness (see [consensus and locks](/learn/distributed/consensus-and-coordination) for fencing).
+
+**Pollers that skip rows.** A job that reads `WHERE id > :last` or `WHERE created_at > :last` misses rows whose transaction committed after a higher id or later timestamp was already visible. It looks like a handful of orders never reaching the warehouse. Poll with an overlap window and deduplicate, or read the database's change log instead of the table.
+
+**Treating Lamport order as causality.** Code that assumes a smaller Lamport timestamp "caused" a larger one merges unrelated updates as if one superseded the other. Use version vectors when you need to know whether two writes conflict.
+
+**Mixed time sources around a leap second.** Some hosts follow a smeared source and some a stepping one, and for a day they disagree by up to half a second. Use one time source across the fleet.
+
+**Id generators after a clock step backwards.** A time-based id generator either issues duplicates or must stall until the clock passes its last timestamp. Snowflake chose to stall. Alert on it, and configure the time daemon so it does not step production clocks backwards.
+
+## Checklist
+
+- [ ] No conflict resolution compares wall-clock timestamps from different machines.
+- [ ] Every timeout, elapsed-time measurement and lease check uses the monotonic clock.
+- [ ] Every record that several writers update has a version column and conditional writes.
+- [ ] Events that must stay in order share a partition key.
+- [ ] No consumer or poller assumes database ids or timestamps become visible in order.
+- [ ] Every host takes time from the same source, smeared or not, and clock offset is alerted on.
+- [ ] Time-sortable ids are used for index locality, never as proof of ordering across hosts.
+- [ ] Where concurrent edits must be merged rather than overwritten, the design tracks causality explicitly.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A mobile sync service keeps whichever copy of a note has the later updated_at, set by the server instance that handled the write. Users report edits occasionally reverting. What is the most likely cause?",
+      options: [
+        "The database is not durable enough",
+        "Clock skew between instances lets an earlier write carry a later timestamp",
+        "The updated_at column needs millisecond precision instead of seconds",
+        "The mobile client is caching stale data",
+      ],
+      answer: 1,
+      why: "Last-writer-wins trusts whichever instance's clock was ahead. Extra precision only helps ties within one clock; it does nothing for 50 ms of skew between machines. A version number with a conditional write fixes it.",
+    },
+    {
+      q: "Event a has Lamport timestamp 4 and event b has Lamport timestamp 9. What can you conclude?",
+      options: [
+        "a happened before b",
+        "b did not happen before a",
+        "a and b are concurrent",
+        "Nothing at all",
+      ],
+      answer: 1,
+      why: "If b had happened before a, b's timestamp would be smaller. So b did not cause a. But a may or may not have caused b, which is why Lamport clocks cannot detect concurrency and vector clocks can.",
+    },
+    {
+      q: "An outbox relay polls SELECT * FROM outbox WHERE id > :last ORDER BY id, using a sequence-backed id. Once a week a message is never published. What is happening?",
+      options: [
+        "The sequence wrapped around",
+        "Two transactions committed out of id order, and the relay advanced past the id that became visible later",
+        "Kafka dropped the message after it was published",
+        "The relay's clock drifted",
+      ],
+      answer: 1,
+      why: "Ids are allocated in order but committed in any order. If 101 commits before 100, the relay reads 101, moves its cursor, and never looks at 100 again. Poll with an overlap and deduplicate, or read the change log.",
+    },
+    {
+      q: "A team wants Spanner-style externally consistent ordering in their own database across three regions, using ordinary NTP with an uncertainty of about 100 ms. Using the commit-wait rule, what does each write cost?",
+      options: [
+        "Nothing; NTP is accurate enough",
+        "About 100 ms of extra latency",
+        "At least about 200 ms of waiting per commit",
+        "One extra network round trip",
+      ],
+      answer: 2,
+      why: "Commit wait picks a timestamp at the top of the uncertainty interval and waits until it has definitely passed, at least twice the error bound. With 100 ms of uncertainty that is around 200 ms, which is why Spanner invests in GPS and atomic clocks to keep the bound near 4 ms.",
+    },
+    {
+      q: "You need ids for a new events table that index well and sort roughly by creation time, generated on 40 app instances. Which statement about UUIDv7 is correct?",
+      options: [
+        "Ids from different instances are strictly ordered by creation time",
+        "Ids from one generator can be monotonic, but ordering across instances is only as good as their clock agreement",
+        "UUIDv7 needs a central coordinator to stay unique",
+        "UUIDv7 ids are random and do not sort by time at all",
+      ],
+      answer: 1,
+      why: "RFC 9562 puts a 48-bit millisecond timestamp first and lets one generator add a counter for monotonicity, but two hosts with skewed clocks produce ids in skew order. Use them for locality, not as proof of what happened first.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Time, Clocks and the Ordering of Events in a Distributed System](https://www.microsoft.com/en-us/research/publication/time-clocks-ordering-events-distributed-system/) (Lamport, CACM 1978). The happened-before relation and logical clocks, from the source.
+- [Spanner: Google's Globally-Distributed Database](https://www.usenix.org/conference/osdi12/technical-sessions/presentation/corbett) (Corbett et al., OSDI 2012). Section 3 describes TrueTime and section 4 the commit-wait rule.
+- [Logical Physical Clocks and Consistent Snapshots in Globally Distributed Databases](https://cse.buffalo.edu/tech-reports/2014-04.pdf) (Kulkarni, Demirbas et al., 2014). The hybrid logical clock algorithm and its bounds.
+- [RFC 9562: Universally Unique IDentifiers](https://www.rfc-editor.org/rfc/rfc9562). The UUIDv7 layout and the monotonicity options in section 6.2.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Vector clocks and reader-side reconciliation in a production store.
+- [Leap Smear](https://developers.google.com/time/smear), Google Public NTP. How the 24-hour linear smear works and why every host should use the same one.

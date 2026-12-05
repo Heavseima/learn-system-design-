@@ -1,0 +1,604 @@
+export const reviewed = "2026-12";
+
+The order service needs an HTTP API. The mobile team wants to place an order, fetch it by id, list a customer's recent orders and cancel a mistake, and they want status codes their client library can act on without parsing error strings. You have a Spring Boot project with nothing in it yet.
+
+By the end you will have that API running locally: four endpoints, Java records for request and response bodies, correct status codes and headers, and a clear picture of what Spring does between the socket and your method. Written against Spring Boot 4.2 (Spring Framework 7.1, Jackson 3.1, Tomcat 11) and Java 25.
+
+Persistence is out of scope: orders live in an in-memory repository behind an interface, so [the JPA lesson](/learn/spring-data/jpa-and-repositories) can swap in a database without touching the controller.
+
+## What happens between the socket and your method
+
+A controller method receives typed arguments and returns an object. Spring MVC turns socket bytes into those arguments and your return value back into bytes, and knowing its steps lets you predict a 400, a 404 or a 415 before you see one.
+
+At startup, component scanning finds every class annotated `@RestController` under your application's package. `@RestController` is `@Controller` plus `@ResponseBody`: it marks the class as a request handler and says every return value is the response body rather than the name of a template. `RequestMappingHandlerMapping` then reads each `@RequestMapping`, `@GetMapping` and similar annotation and builds a registry keyed by path pattern, HTTP method and media types. Two methods with the same key fail the startup with `Ambiguous mapping`, which is the cheapest possible place to learn about it.
+
+At request time, the path looks like this:
+
+<ArchDiagram
+  title="One request through Spring MVC"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "filters", label: "Servlet filters", kind: "gateway", col: 2, row: 2, note: "Tomcat worker thread" },
+    { id: "dispatcher", label: "DispatcherServlet", kind: "service", col: 3, row: 2 },
+    { id: "mapping", label: "Handler mapping", kind: "service", col: 3, row: 1, note: "path, method, type" },
+    { id: "adapter", label: "Handler adapter", kind: "service", col: 4, row: 2, note: "resolves arguments" },
+    { id: "controller", label: "OrderController", kind: "service", col: 5, row: 2 },
+    { id: "converter", label: "Jackson converter", kind: "worker", col: 4, row: 3, note: "JSON in and out" },
+    { id: "errors", label: "Exception resolvers", kind: "service", col: 3, row: 3, note: "exception to status" },
+  ]}
+  edges={[
+    { from: "client", to: "filters", label: "HTTP", both: true },
+    { from: "filters", to: "dispatcher", label: "chain", both: true },
+    { from: "dispatcher", to: "mapping", label: "lookup", both: true },
+    { from: "dispatcher", to: "adapter", label: "invoke", both: true },
+    { from: "adapter", to: "controller", label: "call", both: true },
+    { from: "adapter", to: "converter", label: "JSON", both: true },
+    { from: "dispatcher", to: "errors", label: "throws", both: true },
+  ]}
+  steps={[
+    { title: "Successful create", text: "The mapping matches POST /orders to create(). The adapter asks Jackson to read the body into a CreateOrderRequest, calls your method, then asks Jackson to write the returned record as JSON with status 201.", path: ["client", "filters", "dispatcher", "mapping", "dispatcher", "adapter", "converter", "adapter", "controller", "adapter", "converter", "adapter", "dispatcher", "filters", "client"] },
+    { title: "Body fails to bind", text: "Jackson cannot parse the body and throws HttpMessageNotReadableException. Your method never runs. DefaultHandlerExceptionResolver turns the exception into a 400 and Spring Boot's /error endpoint writes the JSON error body.", path: ["client", "filters", "dispatcher", "mapping", "dispatcher", "adapter", "converter", "adapter", "dispatcher", "errors", "dispatcher", "filters", "client"] },
+    { title: "No mapping matches", text: "A path nobody mapped gives 404; a known path with the wrong method gives 405 with an Allow header. Nothing in your code is involved.", path: ["client", "filters", "dispatcher", "mapping", "dispatcher", "errors", "dispatcher", "filters", "client"] },
+  ]}
+  caption="Your method is one box out of eight. Most 4xx responses are decided before it runs."
+/>
+
+Filters run first, on the Tomcat worker thread that owns the request; Spring Security and tracing live here. `DispatcherServlet` then asks the handler mapping which method matches. The handler adapter (`RequestMappingHandlerAdapter`) walks the method's parameters and, for each one, finds an argument resolver: `@PathVariable` reads a URI template variable, `@RequestParam` reads the query string, `@RequestBody` hands the body to whichever `HttpMessageConverter` can read the request's `Content-Type`. Type conversion happens here, so `/orders/abc` against a `long id` fails with a 400 before your code runs.
+
+When the method returns, the same converters work in reverse. Spring compares the client's `Accept` header with what the converters can produce, picks one, and writes the body. Exceptions from any step go to the exception resolvers, which map the standard ones to a status code.
+
+## Mapping requests to methods
+
+`@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping` and `@DeleteMapping` are `@RequestMapping` with the method fixed. A class-level `@RequestMapping("/orders")` prefixes every method in the class, so each handler declares only the part that differs.
+
+The read endpoint, in `OrderController.java` (the imports cover the whole file, including methods added in later sections):
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriComponentsBuilder;
+
+@RestController
+@RequestMapping("/orders")
+public class OrderController {
+
+    private final OrderService orders;
+
+    public OrderController(OrderService orders) {
+        this.orders = orders;
+    }
+
+    @GetMapping("/{id}")
+    public ResponseEntity<OrderResponse> get(@PathVariable long id) {
+        return orders.find(id)
+                .map(OrderResponse::from)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+```
+
+The controller receives `OrderService` through its only constructor, so Spring injects it without `@Autowired` and the field can be `final`. `@PathVariable long id` binds the `{id}` segment by parameter name. That works because the Spring Boot parent POM and Gradle plugin compile with `-parameters`; if you build some other way, write `@PathVariable("id")`.
+
+The four binding annotations cover nearly every endpoint you will write:
+
+| Annotation | Reads from | Missing or wrong value gives | Typical use |
+| --- | --- | --- | --- |
+| `@PathVariable` | A URI template segment | 404 if the path does not match, 400 if conversion fails | The identity of a resource |
+| `@RequestParam` | Query string or form field | 400, unless it has a `defaultValue` or is optional | Filters, paging, sorting |
+| `@RequestBody` | The request body, through a message converter | 400 if unreadable, 415 if the `Content-Type` has no converter | The payload of a create or update |
+| `@RequestHeader` | One HTTP header | 400 if required and absent | Idempotency keys, tracing ids |
+
+## Records at the edge, the domain inside
+
+The domain model is what the service reasons about; the API contract is what clients depend on. They change for different reasons, so they are different types.
+
+The domain, in `Order.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+
+public record Order(
+        long id,
+        String customerId,
+        List<LineItem> lineItems,
+        Status status,
+        Instant createdAt) {
+
+    public enum Status { NEW, PAID, SHIPPED, CANCELLED }
+
+    public record LineItem(String sku, int quantity, BigDecimal unitPrice) {
+        public BigDecimal subtotal() {
+            return unitPrice.multiply(BigDecimal.valueOf(quantity));
+        }
+    }
+
+    public Order {
+        lineItems = List.copyOf(lineItems);
+    }
+
+    public BigDecimal total() {
+        return lineItems.stream()
+                .map(LineItem::subtotal)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+}
+```
+
+What a client may send, in `CreateOrderRequest.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+public record CreateOrderRequest(String customerId, List<Item> items) {
+
+    public record Item(String sku, int quantity, BigDecimal unitPrice) {}
+
+    List<Order.LineItem> toLineItems() {
+        return items.stream()
+                .map(i -> new Order.LineItem(i.sku(), i.quantity(), i.unitPrice()))
+                .toList();
+    }
+}
+```
+
+What a client receives, in `OrderResponse.java`:
+
+```java
+package com.example.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+
+public record OrderResponse(
+        long id,
+        String customerId,
+        List<Item> items,
+        String status,
+        BigDecimal total,
+        Instant createdAt) {
+
+    public record Item(String sku, int quantity, BigDecimal unitPrice) {}
+
+    static OrderResponse from(Order order) {
+        List<Item> items = order.lineItems().stream()
+                .map(li -> new Item(li.sku(), li.quantity(), li.unitPrice()))
+                .toList();
+        return new OrderResponse(order.id(), order.customerId(), items,
+                order.status().name(), order.total(), order.createdAt());
+    }
+}
+```
+
+Jackson 3 binds records through their canonical constructor and accessors, so no annotations are needed. What the split buys:
+
+- **The request cannot set what the server owns.** `CreateOrderRequest` has no `id`, `status` or `createdAt`. A client that sends `"status":"SHIPPED"` gets a `NEW` order, because Spring Boot's Jackson setup ignores properties the target type does not declare.
+- **The response can differ from storage.** `total` is computed, and `items` is named for the client rather than the domain's `lineItems`. When the next track turns `Order` into a JPA entity with a version column and lazy associations, none of that reaches the JSON.
+- **The contract changes only when you change it.** Renaming a domain field is a refactor; renaming a response field is a visible breaking change.
+
+<Callout kind="rule">
+One request record and one response record per resource is the default. Share a record between request and response only when they are genuinely identical, which is rarer than it looks: the response almost always carries server-owned fields.
+</Callout>
+
+## Status codes that mean something
+
+A client decides what to do from the status line before it reads the body: retry, show a form error, follow a `Location`, give up. `ResponseEntity` lets a handler set the status and headers as well as the body. Add these two methods to `OrderController.java`, after `get`:
+
+```java
+    @PostMapping
+    public ResponseEntity<OrderResponse> create(@RequestBody CreateOrderRequest request,
+                                                UriComponentsBuilder uris) {
+        Order order = orders.place(request.customerId(), request.toLineItems());
+        URI location = uris.path("/orders/{id}").buildAndExpand(order.id()).toUri();
+        return ResponseEntity.created(location).body(OrderResponse.from(order));
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> delete(@PathVariable long id) {
+        return orders.delete(id)
+                ? ResponseEntity.noContent().build()
+                : ResponseEntity.notFound().build();
+    }
+```
+
+`UriComponentsBuilder` is another resolved argument: a builder preloaded with the current request's scheme, host, port and context path, so `Location` is an absolute URL. `ResponseEntity.created` sets 201 and that header in one call. `noContent()` sets 204 and Spring writes no body. `notFound().build()` sets 404 with an empty body; the next lesson gives it a proper error body.
+
+| Operation | Method and path | Success | Common errors |
+| --- | --- | --- | --- |
+| Create | `POST /orders` | 201, `Location` header, order body | 400 unreadable JSON, 415 wrong `Content-Type` |
+| Fetch | `GET /orders/{id}` | 200, order body | 404 no such order, 400 id is not a number |
+| List | `GET /orders?page=0&size=20` | 200, page body | 400 `page` or `size` is not a number |
+| Delete | `DELETE /orders/{id}` | 204, no body | 404 no such order |
+| Wrong method | `PUT /orders/1` | None | 405 with an `Allow: DELETE, GET` header |
+| Wrong format | `GET /orders` with `Accept: application/xml` | None | 406 |
+
+A second `DELETE` of the same order returns 404. That is still idempotent: the server's state is the same after one call or ten. Some teams return 204 for both; pick one and document it. [API design](/learn/foundations/api-design) covers that choice, idempotency keys and versioning at the design level.
+
+Bad input today produces a 500: a body with no `items` reaches `toLineItems()` and throws a `NullPointerException`. [Validation and error handling](/learn/spring-core/validation-and-error-handling) fixes that with Bean Validation and `ProblemDetail` bodies from one `@RestControllerAdvice`.
+
+## Paging a list endpoint
+
+A list endpoint without a limit works in the demo and returns every order in the table once the service has real traffic. The simplest correct version takes a page number and size, applies defaults, and caps the size. Add the last method to `OrderController.java`, which closes the class:
+
+```java
+    @GetMapping
+    public OrderPage list(@RequestParam(defaultValue = "0") int page,
+                          @RequestParam(defaultValue = "20") int size) {
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.clamp(size, 1, 100);
+        var items = orders.list(safePage, safeSize).stream()
+                .map(OrderResponse::from)
+                .toList();
+        return new OrderPage(items, safePage, safeSize, orders.count());
+    }
+}
+```
+
+And the envelope, in `OrderPage.java`:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+
+public record OrderPage(List<OrderResponse> items, int page, int size, long totalItems) {}
+```
+
+`defaultValue` makes the parameter optional and is converted like any other value, so `?size=abc` is a 400 and `?size=5000` becomes 100. It returns the record directly: when 200 is the only success, `@RestController` writes a plain return value with status 200. An object rather than a bare array leaves room to add a cursor later. Offset paging gets slow and inconsistent on large, changing tables; [queries and pagination](/learn/spring-data/queries-and-projections) covers keyset paging once a database is involved.
+
+## What the JSON looks like, and why
+
+Spring Boot 4 uses Jackson 3 for JSON. Its classes live under `tools.jackson`; the annotations such as `@JsonProperty` keep their `com.fasterxml.jackson.annotation` package. The defaults you will see in the hands-on, checked against Boot 4.2:
+
+- `Instant` is written as an ISO-8601 string (`"2026-12-05T17:29:14.565682920Z"`), not a number of milliseconds.
+- `BigDecimal` keeps its scale: `12.50` stays `12.50`.
+- A JSON `null` or a missing value for a primitive `int` field is rejected with a 400. Use `Integer` if absence is legal.
+- Unknown properties in a request are ignored.
+
+Content negotiation picks the converter. With only the Jackson converter registered for objects, a request with `Accept: application/xml` gets 406, and a POST whose `Content-Type` is not JSON gets 415. Spring Framework 7 also adds API versioning through a `version` attribute on the mapping annotations; it does nothing until configured.
+
+<Callout kind="production">
+Of everything in this lesson, the Jackson 3 move is the part most likely to bite an upgrade from Spring Boot 3: custom serializers, mapper beans and `com.fasterxml.jackson.databind` imports all need porting to `tools.jackson`. Read the Boot 4.0 migration guide before upgrading a service with a customised mapper.
+</Callout>
+
+## Hands-on
+
+You need a JDK 25 and `curl`. No Maven or Gradle install is needed: the project brings its own wrapper.
+
+1. Generate the project from Spring Initializr with Spring Web (the `web` dependency, which brings `spring-boot-starter-webmvc`) and unpack it:
+
+```bash
+curl https://start.spring.io/starter.zip -d type=maven-project -d bootVersion=4.2.0 -d javaVersion=25 -d groupId=com.example -d artifactId=orders -d name=orders -d packageName=com.example.orders -d dependencies=web -o orders.zip
+unzip orders.zip -d orders
+cd orders
+```
+
+For Gradle, use `type=gradle-project` and replace `./mvnw spring-boot:run` with `./gradlew bootRun` below.
+
+2. In `src/main/java/com/example/orders/`, create the files from the sections above: `Order.java`, `CreateOrderRequest.java`, `OrderResponse.java`, `OrderPage.java`, and `OrderController.java` (its three blocks in order).
+
+3. Add the repository interface, in `OrderRepository.java`. The JPA lesson replaces it with a Spring Data repository:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+import java.util.Optional;
+
+public interface OrderRepository {
+
+    long nextId();
+
+    Order save(Order order);
+
+    Optional<Order> findById(long id);
+
+    List<Order> findPage(long offset, int limit);
+
+    long count();
+
+    boolean deleteById(long id);
+}
+```
+
+4. Add the in-memory implementation, in `InMemoryOrderRepository.java`. A `ConcurrentSkipListMap` is safe under concurrent requests and keeps orders sorted by id, so pages are stable:
+
+```java
+package com.example.orders;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+import org.springframework.stereotype.Repository;
+
+@Repository
+class InMemoryOrderRepository implements OrderRepository {
+
+    private final ConcurrentSkipListMap<Long, Order> orders = new ConcurrentSkipListMap<>();
+    private final AtomicLong sequence = new AtomicLong();
+
+    @Override
+    public long nextId() {
+        return sequence.incrementAndGet();
+    }
+
+    @Override
+    public Order save(Order order) {
+        orders.put(order.id(), order);
+        return order;
+    }
+
+    @Override
+    public Optional<Order> findById(long id) {
+        return Optional.ofNullable(orders.get(id));
+    }
+```
+
+The rest of the same class:
+
+```java
+    @Override
+    public List<Order> findPage(long offset, int limit) {
+        return orders.values().stream().skip(offset).limit(limit).toList();
+    }
+
+    @Override
+    public long count() {
+        return orders.size();
+    }
+
+    @Override
+    public boolean deleteById(long id) {
+        return orders.remove(id) != null;
+    }
+}
+```
+
+5. Add the service the controller calls, in `OrderService.java`. It owns the rules (a new order starts as `NEW`, the server sets the time), so the controller only translates HTTP:
+
+```java
+package com.example.orders;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+import org.springframework.stereotype.Service;
+
+@Service
+public class OrderService {
+
+    private final OrderRepository orders;
+
+    public OrderService(OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    public Order place(String customerId, List<Order.LineItem> lineItems) {
+        Order order = new Order(orders.nextId(), customerId, lineItems,
+                Order.Status.NEW, Instant.now());
+        return orders.save(order);
+    }
+
+    public Optional<Order> find(long id) {
+        return orders.findById(id);
+    }
+
+    public List<Order> list(int page, int size) {
+        return orders.findPage((long) page * size, size);
+    }
+
+    public long count() {
+        return orders.count();
+    }
+
+    public boolean delete(long id) {
+        return orders.deleteById(id);
+    }
+}
+```
+
+6. Start the service and wait for the `Started OrdersApplication` log line:
+
+```bash
+./mvnw spring-boot:run
+```
+
+7. In a second terminal, create an order:
+
+```bash
+curl -i -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+```
+
+You should see this (your `Date` and `createdAt` will differ):
+
+```text
+HTTP/1.1 201
+Location: http://localhost:8080/orders/1
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Sat, 05 Dec 2026 17:29:14 GMT
+
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:29:14.565682920Z"}
+```
+
+8. Fetch it, add a second order, then list one per page:
+
+```bash
+curl localhost:8080/orders/1
+curl -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-7","items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}]}'
+curl 'localhost:8080/orders?page=0&size=1'
+```
+
+```text
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:29:14.565682920Z"}
+{"id":2,"customerId":"c-7","items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}],"status":"NEW","total":8.00,"createdAt":"2026-12-05T17:29:14.605969862Z"}
+{"items":[{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:29:14.565682920Z"}],"page":0,"size":1,"totalItems":2}
+```
+
+9. Ask for an order that does not exist, then delete order 2 twice:
+
+```bash
+curl -i localhost:8080/orders/99
+curl -i -X DELETE localhost:8080/orders/2
+curl -i -X DELETE localhost:8080/orders/2
+```
+
+```text
+HTTP/1.1 404
+Content-Length: 0
+Date: Sat, 05 Dec 2026 17:29:14 GMT
+
+HTTP/1.1 204
+Date: Sat, 05 Dec 2026 17:29:14 GMT
+
+HTTP/1.1 404
+Content-Length: 0
+Date: Sat, 05 Dec 2026 17:29:14 GMT
+```
+
+Tomcat sends no reason phrase, so `201` stands alone. Then try the diagram's second path: send `-d '{"customerId":'` and watch a 400 arrive without your method running.
+
+## Common mistakes
+
+**Returning the entity.** Symptom: the JSON grows fields nobody designed (`version`, audit columns, a password hash), lazy JPA associations fail or fire a query per row during serialisation, and renaming a column breaks a mobile app. Fix: map to a response record.
+
+**200 for everything.** Symptom: `{"error":"not found"}` with status 200, retries that never fire, and an error-rate dashboard at 0% during an outage. Fix: use the table above.
+
+**Field injection.** Symptom: `@Autowired private OrderService orders;` works in the app, but in a plain unit test the field is null and the first call throws `NullPointerException`. Fix: one constructor, `final` fields.
+
+**Business logic in the controller.** Symptom: the rule that a new order starts as `NEW` exists in the controller, and the message listener added next quarter skips it. Fix: controllers translate HTTP to a service call and back; rules live in the service.
+
+**`@RequestBody` on a GET.** Symptom: a GET handler with a `@RequestBody` parameter returns 400 to a plain `curl` and the log says `Required request body is missing`; with a body, some proxies drop it. RFC 9110 gives content in a GET no defined meaning. Fix: query parameters, or a POST to a search resource.
+
+**Forgetting `@RequestBody`.** Symptom: the method runs with every field null. Without the annotation, Spring treats the record as a model attribute bound from query and form parameters, ignores the JSON body, and here `toLineItems()` then throws, giving a 500. Fix: annotate every body parameter.
+
+**415 from a missing `Content-Type`.** Symptom: `curl -d '{...}' localhost:8080/orders` returns 415 and the log shows `Content-Type 'application/x-www-form-urlencoded;charset=UTF-8' is not supported`. `curl -d` sends that type by default. Fix: send `-H 'Content-Type: application/json'`.
+
+**Trailing slashes and path matching.** Symptom: `GET /orders/` returns 404 while `GET /orders` works. Since Spring Framework 6.0 a trailing slash no longer matches, and in Spring Boot 4.2 path matching is no longer configurable at all (`spring.mvc.pathmatch.matching-strategy` is deprecated with no replacement). Fix: publish one canonical URL. If old clients send the slash, register Spring's `UrlHandlerFilter`, ordered before any security filter so authorization and mapping see the same path. In `WebConfig.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.filter.UrlHandlerFilter;
+
+@Configuration
+class WebConfig {
+
+    @Bean
+    UrlHandlerFilter trailingSlashFilter() {
+        return UrlHandlerFilter.trailingSlashHandler("/orders/**").wrapRequest().build();
+    }
+}
+```
+
+Spring Boot registers any `Filter` bean with the servlet container, so `/orders/` is now handled as `/orders`.
+
+**Blocking calls on request threads.** Symptom: every endpoint slows down at once, including ones that do no I/O. Each request holds a Tomcat worker thread (200 by default) for its whole life, so a dependency that takes two seconds caps the service near 100 requests a second, and further requests queue. Fix: timeouts on every outbound call ([timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers)), then consider [virtual threads](/learn/spring-production/virtual-threads-and-performance).
+
+<Callout kind="failure">
+The 200-thread pool is shared by every endpoint. One slow downstream call on one endpoint is enough to make health checks time out, and the orchestrator then restarts healthy instances.
+</Callout>
+
+## Checklist
+
+- [ ] Every endpoint accepts and returns DTO records, never domain objects or entities.
+- [ ] Create returns 201 with a `Location` header, delete returns 204, a missing resource returns 404, and no failure returns 200.
+- [ ] Every body parameter has `@RequestBody`, and clients are documented to send `Content-Type: application/json`.
+- [ ] Every list endpoint has a default page size and a maximum.
+- [ ] Controllers use constructor injection and contain no business rules.
+- [ ] Each resource has one canonical URL, and trailing-slash behaviour is a decision, not an accident.
+- [ ] Status codes and headers are tested (`curl -i` or MockMvc), not only bodies.
+- [ ] Every outbound call made while handling a request has a timeout.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A colleague writes @PostMapping public OrderResponse create(CreateOrderRequest request) and tests it with a JSON body and the right Content-Type. What happens?",
+      options: [
+        "415, because the method does not declare that it consumes JSON",
+        "Spring infers @RequestBody for records and the order is created",
+        "The method runs with customerId and items null, then fails with a 500",
+        "400, because the body cannot be bound",
+      ],
+      answer: 2,
+      why: "Without @RequestBody the record is a model attribute, bound from query and form parameters, so the JSON body is ignored. Nothing fails until toLineItems() dereferences the null list. Spring never infers @RequestBody.",
+    },
+    {
+      q: "curl -X POST localhost:8080/orders -d with a valid JSON order returns 415. The same JSON works from the mobile app. Why?",
+      options: [
+        "curl -d sends Content-Type application/x-www-form-urlencoded, and no converter reads that into the record",
+        "curl does not send an Accept header",
+        "-X POST is redundant with -d and confuses Tomcat",
+        "The JSON needs a trailing newline",
+      ],
+      answer: 0,
+      why: "The argument resolver picks a message converter from the request's Content-Type. Jackson reads JSON, not form encoding, so Spring answers 415 before the method runs. The Accept header would affect the response format (406), not the request.",
+    },
+    {
+      q: "A client sends a create request that includes id 999 and status SHIPPED. Using this lesson's records, what comes back?",
+      options: [
+        "400, because id and status are unknown properties",
+        "An order with id 999 and status SHIPPED",
+        "An order with id 999 and status NEW",
+        "An order with a server-assigned id and status NEW",
+      ],
+      answer: 3,
+      why: "CreateOrderRequest has no id or status, and Spring Boot's Jackson setup ignores unknown properties, so they never reach the service. Binding a request straight onto a domain object or entity is what would let the client set them.",
+    },
+    {
+      q: "After upgrading an old service from Spring Boot 2.7 to 4.2, a partner's calls to GET /orders/ start returning 404. GET /orders still works. What is the right fix?",
+      options: [
+        "Set spring.mvc.pathmatch.matching-strategy to ant_path_matcher",
+        "Ask the partner to drop the slash, or register UrlHandlerFilter for /orders/** while they migrate",
+        "Add a second mapping ending in a slash to every handler method",
+        "Downgrade to Spring Framework 5",
+      ],
+      answer: 1,
+      why: "Trailing-slash matching was turned off by default in Framework 6 and path matching is no longer configurable in Boot 4.2. UrlHandlerFilter is the supported bridge; duplicating every mapping works but spreads the problem through the code.",
+    },
+    {
+      q: "Each request to one endpoint makes a blocking call that takes 2 seconds. Tomcat has its default 200 worker threads. Traffic to that endpoint rises to 150 requests a second. What do you expect?",
+      options: [
+        "That endpoint slows down and the others are unaffected",
+        "Tomcat starts more threads automatically to absorb the load",
+        "Requests queue for every endpoint, latency climbs across the service, and health checks may time out",
+        "Requests over 100 a second are rejected with 503 immediately",
+      ],
+      answer: 2,
+      why: "200 threads held for 2 seconds each serve at most 100 requests a second. The surplus waits for a thread, and every endpoint shares the same pool. Timeouts bound the damage; virtual threads change the arithmetic.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [DispatcherServlet](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet.html), Spring Framework reference. The special beans, processing order and exception resolvers behind the diagram above.
+- [Mapping requests](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html), Spring Framework reference. Path patterns, consumes and produces, HEAD and OPTIONS handling, and API versioning.
+- [Servlet web applications](https://docs.spring.io/spring-boot/reference/web/servlet.html), Spring Boot reference. What Boot auto-configures for Spring MVC, including message converters and the `/error` handling.
+- [Spring Boot 4.0 migration guide](https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-4.0-Migration-Guide), Spring Boot wiki. The Jackson 3 move, starter renames and other changes to check when upgrading.
+- [RFC 9110: HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110). The definitions of the status codes and methods this lesson uses, including what a GET body means.

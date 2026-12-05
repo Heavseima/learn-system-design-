@@ -1,0 +1,285 @@
+## The brief
+
+A small visit-counter service has been running on one developer's laptop with a locally installed Postgres and Redis. Two more engineers join next week, and the next step after that is a pipeline that builds an image on every push. The ticket you are handed:
+
+> **Containerise the visits service and its dependencies.**
+>
+> - A production image built from a multi-stage `Dockerfile`. It runs as a non-root user, has a health check, stops cleanly on `SIGTERM`, and is under 300 MB in `docker image ls`.
+> - A `compose.yaml` that brings up the service, Postgres 18 and Redis 8 with one command, `docker compose up --wait`, and returns only when all three report healthy.
+> - The service starts only after Postgres and Redis are ready. No sleep, no retry loop in the code.
+> - Visit counts survive `docker compose down` followed by `up`.
+> - The database password is not in the image, the Compose file, or `docker inspect` output.
+> - Only the service's port is reachable from the host, and only from the host itself.
+
+You need Docker Engine with Compose v2 (Docker Desktop includes both). Start from an empty folder with these two files. In `package.json`:
+
+```json
+{
+  "name": "visits",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "pg": "^8.23.1", "redis": "^6.4.0" }
+}
+```
+
+In `server.js`:
+
+```js
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import pg from "pg";
+import { createClient } from "redis";
+
+const password = readFileSync(process.env.DATABASE_PASSWORD_FILE, "utf8").trim();
+const db = new pg.Pool({ host: process.env.DATABASE_HOST, user: "app", database: "app", password });
+const cache = createClient({ url: process.env.REDIS_URL });
+cache.on("error", (error) => console.error("redis", error));
+await cache.connect();
+await db.query("CREATE TABLE IF NOT EXISTS visits (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now())");
+
+const server = createServer(async (req, res) => {
+  try {
+    if (req.url === "/healthz") {
+      await db.query("SELECT 1");
+      await cache.ping();
+      res.writeHead(200).end("ok\n");
+      return;
+    }
+    await db.query("INSERT INTO visits DEFAULT VALUES");
+    const { rows } = await db.query("SELECT count(*)::int AS n FROM visits");
+    const hits = await cache.incr("hits");
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ visits: rows[0].n, hits }) + "\n");
+  } catch (error) {
+    console.error(error);
+    res.writeHead(503).end("unavailable\n");
+  }
+});
+server.listen(8080, () => console.log("listening on 8080"));
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+```
+
+The service connects at startup and exits if it cannot, which is the point: Compose has to get the ordering right. `npm ci` needs a lock file; create one without installing Node locally:
+
+```bash
+docker run --rm -v "$PWD":/app -w /app node:26-alpine npm install --package-lock-only
+```
+
+A finished answer is the `Dockerfile`, `.dockerignore` and `compose.yaml`, plus the commands that prove each acceptance criterion below.
+
+## Your design
+
+Note your decisions here as you work (base image, user, how the password travels, what you checked) before you open the model answer.
+
+<AnswerPad />
+
+## Rubric
+
+<Rubric
+  items={[
+    { id: "multi-stage", text: "The Dockerfile has a separate stage that installs dependencies, and the final stage copies only node_modules and the application files from it" },
+    { id: "layer-cache", text: "Editing server.js and rebuilding reuses the cached npm ci layer: package.json and the lock file are copied before the source" },
+    { id: "non-root", text: "docker compose exec app id -u prints 1000, not 0" },
+    { id: "image-size", text: "docker image ls visits:dev reports under 300 MB" },
+    { id: "healthy-up", text: "docker compose up --wait exits 0 and docker compose ps shows all three services as healthy" },
+    { id: "start-order", text: "The app waits for Postgres and Redis through depends_on with condition: service_healthy, and the Postgres check cannot pass during its first-run initialisation" },
+    { id: "data-survives", text: "After docker compose down and docker compose up --wait, the visits count continues from where it was instead of starting at 1" },
+    { id: "no-baked-secrets", text: "The password reaches both containers as a file under /run/secrets, and neither docker history --no-trunc nor docker inspect shows it" },
+    { id: "ports", text: "Only the app port is published, bound to 127.0.0.1; Postgres and Redis publish nothing" },
+    { id: "clean-stop", text: "docker compose stop app returns in well under the 10 second grace period, because the exec-form CMD delivers SIGTERM to node" },
+  ]}
+/>
+
+## Model answer
+
+<ModelAnswer>
+
+Written against Docker Compose v2 and the Compose Specification as documented on docs.docker.com in December 2026, with `node:26-alpine`, `postgres:18-alpine` and `redis:8-alpine`.
+
+### Keep the build context small
+
+In `.dockerignore`:
+
+```text
+node_modules
+.git
+secrets
+compose.yaml
+Dockerfile
+```
+
+Docker sends everything in the folder to the builder unless it is ignored. Leaving `node_modules` out stops a host-built copy (possibly for another CPU or libc) from leaking into the image, and leaving `secrets` out means the password cannot be copied in by a careless `COPY . .`.
+
+### The Dockerfile
+
+In `Dockerfile`:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM node:26-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
+
+FROM node:26-alpine
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json server.js ./
+USER node
+EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+CMD ["node", "server.js"]
+```
+
+What each choice buys:
+
+- **Two stages.** The `deps` stage is where installing happens. The npm cache sits in a cache mount, so it never becomes a layer of either stage. With plain JavaScript the gain is modest; once there is a TypeScript compile or a bundler, that stage also holds the dev dependencies and the compiler, and none of it reaches the final image.
+- **Manifest before source.** Layers are cached until an input changes. Because only `package.json` and the lock file feed `npm ci`, editing `server.js` rebuilds the last `COPY` and nothing before it.
+- **`USER node`.** The official Node images ship a `node` user with uid 1000. The application files stay owned by root, so the process can read its code but not rewrite it.
+- **Alpine base.** Most of the image size is the base. The Debian-based `node:26` is several times larger than `node:26-alpine`; check yours with `docker image ls`. Alpine uses musl instead of glibc, which matters only if you add native modules.
+- **`wget` for the health check.** Alpine's BusyBox includes it, so no extra package is installed. `wget` exits non-zero on a 503, so an unhealthy dependency makes the container unhealthy.
+- **Exec form `CMD`.** With the JSON array form, `node` is PID 1 and receives `SIGTERM` directly. The shell form would wrap it in `/bin/sh -c`, which does not forward the signal, and Docker would kill the container after its 10 second grace period.
+
+### The Compose file
+
+The file is called `compose.yaml`, the preferred default name, and has no top-level `version` key: Compose treats `version` as obsolete, warns if it is present, and always validates against the current specification. The first half, in `compose.yaml`:
+
+```yaml
+services:
+  app:
+    build: .
+    image: visits:dev
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      DATABASE_HOST: db
+      DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      REDIS_URL: redis://cache:6379
+    secrets:
+      - db_password
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    restart: unless-stopped
+```
+
+The second half of the same file:
+
+```yaml
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  cache:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  db-data:
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+```
+
+<SequenceDiagram
+  title="What docker compose up --wait waits for"
+  actors={["Docker", "Postgres", "Redis", "App"]}
+  messages={[
+    { from: "Docker", to: "Postgres", label: "start db" },
+    { from: "Docker", to: "Redis", label: "start cache" },
+    { from: "Postgres", to: "Postgres", label: "first-run init, socket only" },
+    { from: "Docker", to: "Postgres", label: "pg_isready -h 127.0.0.1" },
+    { from: "Postgres", to: "Docker", label: "no response", kind: "reply" },
+    { from: "Postgres", to: "Postgres", label: "restart, listen on TCP" },
+    { from: "Docker", to: "Postgres", label: "pg_isready -h 127.0.0.1" },
+    { from: "Postgres", to: "Docker", label: "accepting connections", kind: "reply" },
+    { from: "Docker", to: "Redis", label: "redis-cli ping" },
+    { from: "Redis", to: "Docker", label: "PONG", kind: "reply" },
+    { from: "Docker", to: "App", label: "start app" },
+    { from: "App", to: "Postgres", label: "connect, CREATE TABLE" },
+    { from: "Docker", to: "App", label: "wget /healthz" },
+    { from: "App", to: "Docker", label: "200 ok", kind: "reply" },
+    { note: "All three healthy: up --wait exits 0." },
+  ]}
+  caption="The app is started only after both health checks pass, and the command returns only once the app's own check passes."
+/>
+
+Four details carry the acceptance criteria:
+
+**`depends_on` with `condition: service_healthy`.** The short list form only waits for the container to start, and Postgres takes several seconds after that to accept connections. The long form waits for the health check to pass.
+
+**`pg_isready -h 127.0.0.1`.** On first start with an empty volume, the Postgres entrypoint runs a temporary server that listens only on the Unix socket while it creates the user and database, then restarts. A plain `pg_isready` checks the socket and can report ready during that window, and the app then fails to connect. Checking over TCP passes only once the real server is up.
+
+**The volume path.** From Postgres 18 the official image keeps data under a version-specific directory (`/var/lib/postgresql/18/docker`) and expects the volume at `/var/lib/postgresql`. Mounting at the old `/var/lib/postgresql/data` path is the mistake to avoid on 18. Named volumes survive `docker compose down`; only `down -v` deletes them.
+
+**Secrets as files.** Compose mounts each secret at `/run/secrets/<name>`. The Postgres image reads any variable ending in `_FILE` from that path, and the service does the same with `DATABASE_PASSWORD_FILE`. Only the path appears in the environment, so `docker inspect` shows no password, and nothing was copied during the build, so `docker history` cannot either. The file is read once, on the first start with an empty volume; changing it later does not change the password.
+
+Redis has no named volume on purpose: it is a cache here, and the `hits` counter is allowed to start over.
+
+### Run it and check each criterion
+
+Create the secret, start the stack and make two requests:
+
+```bash
+mkdir -p secrets
+openssl rand -hex 24 > secrets/db_password.txt
+docker compose up --wait --build
+curl -s http://127.0.0.1:8080/
+curl -s http://127.0.0.1:8080/
+```
+
+You should see the count rise:
+
+```text
+{"visits":1,"hits":1}
+{"visits":2,"hits":2}
+```
+
+Restart the stack and request again; `visits` reads 3, because Postgres kept its volume:
+
+```bash
+docker compose down
+docker compose up --wait
+curl -s http://127.0.0.1:8080/
+```
+
+Then the remaining checks:
+
+```bash
+docker compose ps
+docker compose exec app id -u
+docker image ls visits:dev
+docker history --no-trunc visits:dev
+docker compose exec app env
+time docker compose stop app
+```
+
+`ps` lists all three as `healthy`, `id -u` prints `1000`, the image is under the size limit, neither `history` nor `env` contains the password, and the stop returns in about a second. For the reasoning behind each line, see [writing good Dockerfiles](/learn/containers/writing-dockerfiles) and [local environments with Docker Compose](/learn/containers/docker-compose).
+
+### Where reasonable engineers differ
+
+A distroless Node base drops the shell and package manager for a smaller attack surface, but then `wget` is gone and the health check must be a small Node script. Some teams put the health check in `compose.yaml` instead of the image, which keeps the image neutral for Kubernetes, where probes replace `HEALTHCHECK`. For local development many people also mount the source and run a watcher; keep that in a separate `compose.override.yaml` so the production image stays as tested.
+
+</ModelAnswer>

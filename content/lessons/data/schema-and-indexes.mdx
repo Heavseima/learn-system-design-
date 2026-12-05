@@ -1,0 +1,297 @@
+export const reviewed = "2026-12";
+
+The order history page takes 1.2 seconds at p99 for your largest customers and 15 ms for everyone else. The `orders` table has 40 million rows and an index on `customer_id`, so the query is "using an index". It still reads 40,000 rows from disk for a customer with 40,000 orders, sorts them all by date, and throws away all but 20.
+
+Nothing in that schema is wrong in the textbook sense. The index was chosen from the table instead of from the query. Most slow endpoints in a relational database come from that one habit, and they get slower as the data grows, which is why they surface a year after launch.
+
+This lesson works from the other direction: list the queries, shape the tables and keys around them, choose each index for a specific query and price its write cost, then read the query plan to confirm the database does what you intended. Examples are Postgres, checked against versions 18 and 19.
+
+## Model from the access patterns
+
+Before you write a `CREATE TABLE`, write down the queries the service will run, with a rough rate for each. For an order service:
+
+| Access pattern | Rate (assumed) | Shape it needs |
+| --- | --- | --- |
+| Fetch one order by id | 3,000/s | Primary key lookup |
+| List a customer's orders, newest first, 20 per page | 800/s | Index on customer, then date |
+| List pending orders older than 10 minutes for a retry job | Once a minute | Small index on the pending subset |
+| Find customer by email at sign-in | 200/s | Unique index, case-insensitive |
+| Daily revenue report | Once a day | Belongs in an analytics store, not this index set |
+
+The last row matters as much as the others. A query that runs once a day does not earn an index that every insert pays for.
+
+**Normalise by default.** Third normal form keeps each fact in one place, so an update changes one row and cannot leave two copies disagreeing. Customer name lives on `customers`, not on every order.
+
+**Denormalise on purpose, with a rule for keeping it correct.** Copying data is legitimate when a hot read would otherwise need a join or an aggregate, but every copy needs an owner.
+
+| Deliberate copy | Buys | Costs | Keep it correct by |
+| --- | --- | --- | --- |
+| `order_count` on `customers` | Profile page without a `count(*)` | Every order insert updates one customer row; a busy customer becomes a lock hotspot | Updating it in the same transaction as the insert |
+| Shipping address copied onto the order | The order shows the address it shipped to | Storage | Nothing: it is a historical fact, not a copy that must track changes |
+| Product name in a search document | Search without a join | A pipeline to maintain | Change data capture, see [search and CDC](/learn/data/search-analytics-cdc) |
+
+## Choosing a primary key
+
+The primary key is in every lookup, every foreign key and, in InnoDB, every secondary index entry, because InnoDB secondary indexes point at rows by primary key. Its type and its order both matter.
+
+| Key | Size | Where new rows land in the index | What it reveals | Generated |
+| --- | --- | --- | --- | --- |
+| `bigint` identity | 8 bytes | Right edge, always | Row count and order | By the database |
+| UUIDv4 | 16 bytes | A random leaf page | Nothing | Anywhere |
+| UUIDv7 | 16 bytes | Near the right edge, by millisecond | Creation time | Anywhere |
+
+Insert order is the part teams miss. As the [storage engines lesson](/learn/data/storage-engines) shows, a B-tree index that receives keys in order keeps its pages nearly full and its hot pages (the right edge) in memory. Random UUIDv4 keys put each insert on an arbitrary leaf. Once the index is larger than memory, most inserts read a page from disk and leave a dirty page behind.
+
+UUIDv7, standardised in RFC 9562 in May 2024, puts a Unix timestamp in milliseconds in its most significant bits and random bits after it. You keep the property that any service can generate ids without asking the database, and inserts land near the right edge. Postgres 18 added a built-in `uuidv7()` function:
+
+```sql
+CREATE TABLE orders (
+  id          uuid PRIMARY KEY DEFAULT uuidv7(),
+  customer_id bigint NOT NULL REFERENCES customers (id),
+  status      text NOT NULL,
+  total_cents bigint NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+```
+
+<Callout kind="decision">
+Use `bigint` identity when only the database creates rows and the id never leaves your systems. Use UUIDv7 when clients or several services generate ids, or ids appear in URLs. Use UUIDv4 only when revealing creation time is unacceptable, and accept the insert cost. Whatever you choose, never sort or paginate by a UUIDv7 as if it were a reliable timestamp: use `created_at`.
+</Callout>
+
+## How a B-tree index answers a query
+
+A B-tree index on `(customer_id, created_at)` is a list of entries sorted by `customer_id`, then by `created_at` within each customer, plus a pointer to the row. Everything about which queries it serves follows from that sort order.
+
+<ArchDiagram
+  title="Three ways one query can reach the rows"
+  nodes={[
+    { id: "q", label: "Query", kind: "client", col: 1, row: 2 },
+    { id: "root", label: "Root page", kind: "storage", col: 2, row: 2, note: "cached" },
+    { id: "inner", label: "Internal page", kind: "storage", col: 3, row: 2, note: "cached" },
+    { id: "leaf", label: "Leaf pages", kind: "storage", col: 4, row: 2, note: "sorted by key" },
+    { id: "vm", label: "Visibility map", kind: "cache", col: 5, row: 3, note: "all-visible bits" },
+    { id: "heap", label: "Table heap", kind: "database", col: 4, row: 4, note: "rows, insert order" },
+  ]}
+  edges={[
+    { from: "q", to: "root", label: "seek" },
+    { from: "root", to: "inner", label: "child" },
+    { from: "inner", to: "leaf", label: "child" },
+    { from: "leaf", to: "heap", label: "row pointer" },
+    { from: "leaf", to: "vm", label: "all visible?" },
+    { from: "q", to: "heap", label: "seq scan", via: "v" },
+  ]}
+  steps={[
+    { title: "Index scan", text: "The leading column is constrained, so the engine descends three pages to the first matching entry and walks the sorted leaves. Each match costs one heap page visit for the rest of the row.", path: ["q", "root", "inner", "leaf", "heap"] },
+    { title: "Index-only scan", text: "Every column the query needs is in the index. Postgres checks the visibility map instead of the heap and skips the row fetch for pages marked all-visible.", path: ["q", "root", "inner", "leaf", "vm"] },
+    { title: "Leading column missing", text: "The query filters only on a later column. The sorted order is no help, so the planner usually reads the whole table instead.", path: ["q", "heap"] },
+  ]}
+  caption="The index is useful only where the query matches its sort order from the left. The heap visit per row is what an index-only scan removes."
+/>
+
+### Column order and the leftmost-prefix rule
+
+The Postgres documentation states the rule exactly: equality conditions on leading columns, plus an inequality on the first column without an equality, limit the part of the index scanned. Conditions on later columns are checked inside the index but do not narrow the scan.
+
+For an index on `(customer_id, status, created_at)`:
+
+| Query filters on | Narrows the scan by |
+| --- | --- |
+| `customer_id = 7` | customer |
+| `customer_id = 7 AND status = 'paid'` | customer and status |
+| `customer_id = 7 AND status = 'paid' AND created_at > now() - interval '30 days'` | all three |
+| `customer_id = 7 AND created_at > ...` | customer only; dates checked entry by entry |
+| `status = 'paid'` | usually nothing |
+
+So the ordering rule for a composite index is: **equality columns first, then the one range or sort column**. If the query also has `ORDER BY created_at DESC LIMIT 20`, an index ending in `created_at` returns rows already sorted, and the scan stops after 20 entries. That is the fix for the slow order history page:
+
+```sql
+CREATE INDEX CONCURRENTLY orders_customer_created_idx
+  ON orders (customer_id, created_at DESC, id DESC);
+```
+
+Postgres 18 added skip scan, which can use a multicolumn B-tree index when the leading column is unconstrained. The documentation says the planner generally takes it only when the leading column has few distinct values. Treat it as a bonus for low-cardinality prefixes, not a reason to ignore column order.
+
+### Covering, partial and expression indexes
+
+- **Covering index.** `INCLUDE` adds columns to the leaf entries without making them part of the key. `CREATE INDEX ON orders (customer_id, created_at DESC) INCLUDE (status, total_cents)` lets the order list run as an index-only scan. It only pays off on tables where most pages are all-visible, which means mostly-static rows and a healthy vacuum.
+- **Partial index.** `CREATE INDEX ON orders (created_at) WHERE status = 'pending'` indexes only the pending orders. If 0.1% of 40 million rows are pending, that is 40,000 entries instead of 40 million, and inserts of non-pending rows skip it entirely.
+- **Expression index.** `CREATE UNIQUE INDEX ON customers (lower(email))` serves `WHERE lower(email) = lower($1)` and enforces case-insensitive uniqueness. The query must use the same expression; a plain index on `email` cannot serve `lower(email)`.
+
+## What each index costs on write
+
+Every index is a second sorted copy of some columns that the database maintains on every write. An insert into a table with six indexes is one heap write plus six index insertions, each possibly on a leaf page that is not in memory, and each logged to the WAL. In Postgres an update that changes any indexed column also loses the heap-only tuple optimisation, so every index gets a new entry, not only the one whose column changed.
+
+Indexes that are never read are pure cost, and they accumulate. Postgres counts index scans per index since statistics were last reset:
+
+```sql
+SELECT s.relname AS table_name,
+       s.indexrelname AS index_name,
+       s.idx_scan,
+       pg_size_pretty(pg_relation_size(s.indexrelid)) AS size
+FROM pg_stat_user_indexes AS s
+JOIN pg_index AS i ON i.indexrelid = s.indexrelid
+WHERE s.idx_scan = 0
+  AND NOT i.indisunique
+ORDER BY pg_relation_size(s.indexrelid) DESC;
+```
+
+Check replicas too before dropping anything: the counters are per server, and an index unused on the primary may serve read traffic on a replica.
+
+<Callout kind="rule">
+Every index should name the query it serves. If nobody can say which query that is, check its scan count, and drop it if the count stays at zero across a full business cycle, including month-end jobs.
+</Callout>
+
+## Reading EXPLAIN (ANALYZE, BUFFERS)
+
+`EXPLAIN` shows the plan the database chose. `ANALYZE` runs the query and adds actual times and row counts. `BUFFERS` adds how many 8 KB pages each step touched; since Postgres 18, `ANALYZE` includes it automatically. Run it on a production-sized copy of the data: a plan on a small table tells you nothing about a large one.
+
+Here is the order history query before the composite index existed:
+
+```text
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, status, total_cents, created_at FROM orders
+WHERE customer_id = 4417 ORDER BY created_at DESC LIMIT 20;
+
+Limit  (cost=48211.37..48211.42 rows=20 width=40) (actual time=1184.502..1184.509 rows=20.00 loops=1)
+  Buffers: shared hit=1204 read=38411
+  ->  Sort  (cost=48211.37..48318.51 rows=42857 width=40) (actual time=1184.500..1184.504 rows=20.00 loops=1)
+        Sort Key: created_at DESC
+        Sort Method: top-N heapsort  Memory: 27kB
+        Buffers: shared hit=1204 read=38411
+        ->  Bitmap Heap Scan on orders  (cost=812.63..47070.95 rows=42857 width=40) (actual time=21.344..1161.870 rows=41760.00 loops=1)
+              Recheck Cond: (customer_id = 4417)
+              Heap Blocks: exact=39412
+              Buffers: shared hit=1204 read=38411
+              ->  Bitmap Index Scan on orders_customer_id_idx  (cost=0.00..801.92 rows=42857 width=0) (actual time=14.101..14.101 rows=41760.00 loops=1)
+                    Index Cond: (customer_id = 4417)
+                    Index Searches: 1
+                    Buffers: shared hit=3 read=200
+Planning Time: 0.214 ms
+Execution Time: 1184.611 ms
+```
+
+Read it from the innermost node outwards, and check four things:
+
+1. **Estimated against actual rows.** The planner expected 42,857 rows and got 41,760. The estimate is good, so the plan is not wrong because of bad statistics. When these differ by ten times or more, run `ANALYZE orders` and look again before anything else.
+2. **Where the rows collapse.** The scan produced 41,760 rows and the `Limit` kept 20. Work thrown away at the top of a plan means the index does not match the `ORDER BY`.
+3. **Buffers.** 39,412 heap blocks for 41,760 rows: nearly one 8 KB page per order, because one customer's orders are scattered through a table in insert order. `read=38411` means those pages came from outside Postgres's shared buffers, from the OS cache or disk. That is where the 1.2 seconds went.
+4. **Inclusive times.** Each node's time includes its children. The bitmap index scan took 14 ms; the heap scan above it took until 1,161 ms. The heap visits are the cost, not the index.
+
+After creating `orders_customer_created_idx`:
+
+```text
+Limit  (cost=0.56..21.87 rows=20 width=40) (actual time=0.041..0.093 rows=20.00 loops=1)
+  Buffers: shared hit=24
+  ->  Index Scan using orders_customer_created_idx on orders  (cost=0.56..45642.12 rows=42857 width=40) (actual time=0.040..0.089 rows=20.00 loops=1)
+        Index Cond: (customer_id = 4417)
+        Index Searches: 1
+        Buffers: shared hit=24
+Planning Time: 0.190 ms
+Execution Time: 0.112 ms
+```
+
+No sort node: the index delivers rows in order. 24 buffers: about 4 index pages for the descent and the leaf, and 20 heap pages for 20 rows. Adding `INCLUDE (status, total_cents)` would turn this into an index-only scan and remove most of the 20 heap visits.
+
+## Paginate with keys, not offsets
+
+`OFFSET 10000 LIMIT 20` makes the database produce 10,020 rows and discard 10,000. Page 500 is 500 times the work of page 1, and rows inserted between requests shift the pages so users see duplicates or gaps.
+
+Keyset pagination remembers where the last page ended and seeks straight to it. With the index on `(customer_id, created_at DESC, id DESC)`, the client sends back the `created_at` and `id` of the last row it saw:
+
+```sql
+SELECT id, status, total_cents, created_at
+FROM orders
+WHERE customer_id = $1
+  AND (created_at, id) < ($2, $3)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+```
+
+`id` breaks ties between orders with the same timestamp, so no row is skipped or repeated. The row comparison matches the index order, so every page is one index descent and 20 entries, whatever the page number. The cost is that users cannot jump to page 500; for feeds, histories and API cursors they never need to. The API side of this is in [API design](/learn/foundations/api-design).
+
+## Failure modes
+
+**The function that hides the column.** `WHERE date(created_at) = '2026-12-01'` or `WHERE lower(email) = $1` cannot use a plain index on the column. The plan shows a sequential scan and a `Filter` line. Rewrite as a range (`created_at >= '2026-12-01' AND created_at < '2026-12-02'`) or add an expression index that matches exactly.
+
+**The index that blocks writes while it builds.** A plain `CREATE INDEX` blocks inserts, updates and deletes on the table until it finishes, which on a large table is minutes of failed writes. Use `CREATE INDEX CONCURRENTLY`, and check for an `INVALID` index if it fails part way. See [zero-downtime migrations](/learn/reliability/zero-downtime-migrations).
+
+**Index pile-up.** Each feature adds an index and nobody removes one. Writes slow, WAL volume and replica lag grow, and the cause is spread across a dozen small costs. Review unused indexes each quarter with the query above.
+
+**Bad estimates after a bulk load.** A table loaded or deleted in bulk has stale statistics until autovacuum analyses it, and the planner picks a nested loop for a million rows. Run `ANALYZE` after bulk changes.
+
+**Deep offsets.** An export job or a crawler pages through with `OFFSET`, each request slower than the last, until it times out near the end. Switch to keyset pagination.
+
+<Callout kind="production">
+Turn on `pg_stat_statements` and sort by total execution time, not mean time. The query that hurts most is usually a 3 ms query run 2,000 times a second, not the 4-second report everyone complains about.
+</Callout>
+
+## Checklist
+
+- [ ] Every table's top queries are written down with an expected rate.
+- [ ] Every index names the query it serves, and unique constraints are enforced by unique indexes.
+- [ ] Composite indexes put equality columns first and the range or sort column last.
+- [ ] Primary keys insert in order: `bigint` identity or UUIDv7, unless there is a written reason for UUIDv4.
+- [ ] Each deliberate denormalisation has a named mechanism that keeps it correct.
+- [ ] Hot queries have been checked with `EXPLAIN (ANALYZE, BUFFERS)` on production-sized data.
+- [ ] No endpoint paginates with a large `OFFSET`.
+- [ ] Indexes on live tables are built with `CONCURRENTLY`.
+- [ ] Unused indexes are reviewed on the primary and every replica.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The hottest query is WHERE tenant_id = $1 AND created_at > $2 ORDER BY created_at DESC LIMIT 50. Which index serves it best?",
+      options: [
+        "(created_at, tenant_id)",
+        "(tenant_id, created_at)",
+        "Two separate indexes, one on tenant_id and one on created_at",
+        "(tenant_id) INCLUDE (created_at)",
+      ],
+      answer: 1,
+      why: "Equality column first, then the range and sort column: one descent finds the tenant's newest qualifying entry and the scan stops after 50. Leading with created_at scans every tenant's recent rows, and INCLUDE columns are not sorted, so the query still needs a sort.",
+    },
+    {
+      q: "A plan shows: Bitmap Heap Scan, rows=38000, Heap Blocks: exact=37100, Buffers: shared read=37000, under a Limit of 20. What is the main cost and the fix?",
+      options: [
+        "Stale statistics; run ANALYZE",
+        "Too little work_mem for the sort; raise it",
+        "Fetching tens of thousands of scattered heap pages to keep 20 rows; add an index whose order matches the ORDER BY",
+        "The index is bloated; REINDEX it",
+      ],
+      answer: 2,
+      why: "Nearly one heap page per row, read from outside shared buffers, then all but 20 discarded. An index ending in the sort column lets the scan stop after 20 rows. Statistics are not the issue unless estimated and actual rows disagree.",
+    },
+    {
+      q: "Your API generates order ids in several services and puts them in URLs. Inserts into the orders table have slowed as the table grew past memory. Which key type fixes the slowdown and keeps the generation model?",
+      options: [
+        "UUIDv7",
+        "bigint identity",
+        "UUIDv4 with a hash index",
+        "A composite key of service name and UUIDv4",
+      ],
+      answer: 0,
+      why: "UUIDv7 can be generated anywhere and starts with a millisecond timestamp, so new keys land near the right edge of the index that stays in memory. A bigint identity would force every service to ask the database for ids.",
+    },
+    {
+      q: "An export job pages through 2 million rows with ORDER BY id LIMIT 1000 OFFSET n. It gets slower every page and times out around page 1,800. What should change?",
+      options: [
+        "Add an index on id",
+        "Raise the statement timeout for the job",
+        "Use WHERE id > last_seen_id ORDER BY id LIMIT 1000",
+        "Run the export on a replica",
+      ],
+      answer: 2,
+      why: "With OFFSET, page n reads and discards n times 1,000 rows, so the cost grows with every page. Keyset pagination seeks to the last id with one index descent, making every page the same cost. The primary key index already exists.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Multicolumn indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html), PostgreSQL documentation. The leftmost-column rule and skip scan, stated precisely.
+- [Index-only scans and covering indexes](https://www.postgresql.org/docs/current/indexes-index-only-scans.html), PostgreSQL documentation. Why the visibility map decides whether `INCLUDE` pays off.
+- [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html), PostgreSQL documentation. Every field in a plan, with worked examples.
+- [RFC 9562: Universally Unique IDentifiers](https://www.rfc-editor.org/rfc/rfc9562.html). The UUIDv7 layout and the reasoning for time-ordered ids.
+- [Use The Index, Luke](https://use-the-index-luke.com/) by Markus Winand. Index design from the query side, including the page on paginating without `OFFSET`.

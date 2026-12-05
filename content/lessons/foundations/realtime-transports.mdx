@@ -1,0 +1,211 @@
+export const reviewed = "2026-12";
+
+A delivery-tracking page polls `GET /orders/981/status` every 2 seconds. At the evening peak 50,000 tracking pages are open, so the status endpoint serves 25,000 requests a second. Assume an order's status changes about once every 5 minutes. Then only about 167 of those requests a second carry news (50,000 divided by 300 s), roughly one poll in 150. The rest are full HTTP requests, with authentication and a database read, that answer "nothing changed".
+
+Pushing updates instead flips the cost. The server sends about 167 messages a second, but it now holds 50,000 open connections, and every load balancer, proxy and deploy between you and the browser has opinions about connections that stay open for an hour. This lesson shows what each transport costs to run, how to fan messages out across many servers, and how to pick the cheapest one that meets the requirement.
+
+## Five ways to hear from the server
+
+| Transport | How it works | Direction | Runs over |
+| --- | --- | --- | --- |
+| Short polling | The client asks on a timer; the server answers at once | Client pulls | Any HTTP |
+| Long polling | The server holds the request open until there is news or a timeout, then the client asks again | Server push, emulated | Any HTTP |
+| Server-Sent Events (SSE) | One long HTTP response of `text/event-stream`; the browser's `EventSource` parses events and reconnects by itself | Server to client | HTTP/1.1, HTTP/2, HTTP/3 |
+| WebSockets | An HTTP request upgrades to a framed, full-duplex connection (RFC 6455) | Both ways | Its own protocol after the upgrade |
+| WebTransport | Many streams and unreliable datagrams over one HTTP/3 (QUIC) session | Both ways | HTTP/3 only |
+
+**Short polling** is the cheapest to build and the costliest at scale, as the opening arithmetic shows. Its latency is half the interval on average. It is the right answer when updates are rare, a few seconds of delay is fine and the number of clients is small.
+
+**Long polling** removes most empty responses, but each message costs a full request cycle, and a message published between one poll ending and the next arriving must be buffered on the server. It still holds one connection per waiting client. Today it is mostly a fallback for networks that break the other options.
+
+**SSE** is plain HTTP, so it passes through proxies, works with your existing authentication and is easy to debug with `curl`. The browser reconnects automatically and, if events carry an `id`, sends the last one back in a `Last-Event-ID` header so the server can resume. It is one-way: the client sends anything else with ordinary requests. Over HTTP/1.1, browsers allow only six connections per domain, and MDN notes that this applies to SSE across all tabs; over HTTP/2 the streams share one connection, so serve SSE over HTTP/2 or later.
+
+**WebSockets** give low-latency traffic in both directions with small frame overhead. You pay with a protocol that is not HTTP after the handshake: no automatic reconnection, no resume, no HTTP caching or status codes, and middleboxes that must explicitly support the upgrade.
+
+**WebTransport** adds multiple independent streams without head-of-line blocking, and unreliable datagrams for data where a late packet is worthless, such as game state or live media. MDN marks it Baseline 2026, after Safari shipped it in March 2026. It needs an HTTP/3 server, which most application stacks and load balancers do not yet treat as routine, so as of late 2026 it is a choice for media and gaming specialists, not a default.
+
+<Callout kind="ai">
+Streamed LLM responses are commonly delivered over SSE. Anthropic's Messages API, for example, streams the response as server-sent events when `stream` is true. If your service relays that stream to a browser, SSE from your service is the natural fit: it is one-way, HTTP-native and resumable. Turn off proxy buffering on that route, or the user sees the whole answer arrive at once.
+</Callout>
+
+## What a held connection costs
+
+A request-response server's cost scales with requests per second. A push server's cost scales with concurrent connections, and that changes what you size and what breaks.
+
+**Memory and file descriptors.** Each connection holds a socket, kernel buffers, TLS state and whatever your framework allocates per client. Measure it rather than guessing: open 10,000 idle connections against one instance in a load test and divide the memory growth by 10,000. If, say, that shows 20 KB each, 100,000 connections cost about 2 GB before any application state. Raise the process's open-file limit, since each connection is a file descriptor.
+
+**Idle timeouts on the path.** Every hop closes connections that go quiet. nginx's `proxy_read_timeout` defaults to 60 seconds between reads, and an AWS Application Load Balancer's idle timeout defaults to 60 seconds (configurable from 1 to 4,000). Send a heartbeat more often than the shortest timeout on the path. The SSE specification suggests a comment line about every 15 seconds; WebSocket servers can send ping control frames, which browsers answer with pongs automatically. Browser code cannot send pings itself, so a client that wants to detect a dead connection sends a small application message instead.
+
+**Proxy buffering.** nginx buffers proxied responses by default, which holds SSE events until the buffer fills. Disable it for streaming routes, or send `X-Accel-Buffering: no` from the application.
+
+**Routing.** A single WebSocket or SSE stream stays on one server for its life, so it needs no sticky sessions while it lasts. Protocols whose session spans several HTTP requests, which is what long-polling fallbacks do, need sticky routing so each request reaches the server holding that session. After any reconnect the client can land anywhere, so per-connection state must be recoverable from a shared store, not from the server's memory.
+
+**Deploys and reconnection.** Restarting a server holding 20,000 connections sends 20,000 clients to reconnect at once, plus their resume queries. Drain gradually: stop accepting new connections, then close existing ones over a minute or two. Clients must reconnect with exponential backoff and random jitter, or every deploy becomes a self-inflicted spike. SSE's `retry:` field sets the browser's reconnect delay; WebSocket clients have to implement it themselves.
+
+Resume is the part teams forget. A minimal SSE endpoint that resumes correctly:
+
+```ts
+res.writeHead(200, {
+  "Content-Type": "text/event-stream",
+  "Cache-Control": "no-cache",
+  "X-Accel-Buffering": "no",
+});
+let lastSent = Number(req.headers["last-event-id"] ?? 0);
+const send = (e: OrderEvent) => {
+  if (e.id <= lastSent) return; // drop anything already delivered
+  lastSent = e.id;
+  res.write(`id: ${e.id}\nevent: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
+};
+
+// Subscribe before replaying, buffering live events, so nothing falls in the gap.
+const early: OrderEvent[] = [];
+let live = false;
+const unsubscribe = bus.subscribe(`order:${orderId}`, (e) => (live ? send(e) : early.push(e)));
+for (const e of await eventLog.since(orderId, lastSent)) send(e);
+early.forEach(send);
+live = true;
+
+const heartbeat = setInterval(() => res.write(": ping\n\n"), 15_000);
+req.on("close", () => { unsubscribe(); clearInterval(heartbeat); });
+```
+
+The event ids must be ordered per stream, and the log behind `eventLog.since` must keep events at least as long as a client might be disconnected. With WebSockets you build the same thing by hand: sequence numbers in messages, and a resume message from the client after it reconnects.
+
+## Fan out across many servers with a backplane
+
+One server cannot hold every connection, so connections spread across a fleet. The order service that changes order 981 does not know which connection server holds the customer watching it. A publish-subscribe backplane solves this: every connection server subscribes to the topics its clients care about, and producers publish without knowing who is listening.
+
+<ArchDiagram
+  title="Connection servers behind a pub/sub backplane"
+  nodes={[
+    { id: "alice", label: "Browser A", kind: "client", col: 1, row: 1 },
+    { id: "bob", label: "Browser B", kind: "client", col: 1, row: 3 },
+    { id: "lb", label: "Load balancer", kind: "balancer", col: 2, row: 2, note: "idle timeout 60 s" },
+    { id: "c1", label: "Connection server 1", kind: "service", col: 3, row: 1 },
+    { id: "c2", label: "Connection server 2", kind: "service", col: 3, row: 3 },
+    { id: "bus", label: "Pub/sub backplane", kind: "queue", col: 4, row: 2 },
+    { id: "orders", label: "Order service", kind: "service", col: 5, row: 2 },
+    { id: "log", label: "Event log", kind: "database", col: 4, row: 4, note: "kept 24 h" },
+  ]}
+  edges={[
+    { from: "alice", to: "lb", label: "SSE", via: "v" },
+    { from: "bob", to: "lb", label: "SSE", via: "v" },
+    { from: "lb", to: "c1", label: "stream", via: "v" },
+    { from: "lb", to: "c2", label: "stream", via: "v" },
+    { from: "c1", to: "bus", label: "subscribe" },
+    { from: "c2", to: "bus", label: "subscribe" },
+    { from: "orders", to: "bus", label: "publish" },
+    { from: "orders", to: "log", label: "append", via: "v" },
+    { from: "c2", to: "log", label: "replay since id", via: "v" },
+  ]}
+  steps={[
+    { title: "Publish and fan out", text: "The order service appends the event to the log and publishes it. Server 1 holds a subscriber for order 981 and writes the event down Browser A's open stream.", path: ["orders", "bus", "c1", "lb", "alice"] },
+    { title: "Reconnect elsewhere", text: "Browser B's server was restarted. It reconnects through the balancer, lands on server 2 and sends Last-Event-ID. Server 2 replays the missed events from the log, then continues live.", path: ["bob", "lb", "c2", "log"] },
+    { title: "Lost in the backplane", text: "A message published while server 2 was briefly disconnected from the backplane is gone: plain pub/sub keeps nothing. Only the log lets the client recover it.", path: ["orders", "bus", "c2"] },
+  ]}
+  caption="The backplane routes live messages; the log makes them recoverable. You need both."
+/>
+
+The choice of backplane decides your delivery guarantee. Redis Pub/Sub is at-most-once by its own documentation: a subscriber that is disconnected when a message is published never sees it. Redis Streams, Kafka or NATS JetStream persist messages and can serve replays, at the cost of retention to manage. A common split is a cheap pub/sub for live fan-out plus a durable log, or the system of record, for resume.
+
+Subscribe per topic, not per message. A connection server should subscribe once to `order:981` however many tabs watch it, and unsubscribe when the last one leaves; otherwise subscription churn on the backplane tracks connection churn. And bound every per-connection send buffer: one client on a slow mobile link must not grow server memory without limit. Drop it, and let it reconnect and resume.
+
+## Choose by requirement
+
+| Requirement | Choose | Why |
+| --- | --- | --- |
+| Updates every minute or rarer, few clients, delay of seconds acceptable | Short polling | No connection state anywhere; any infrastructure works |
+| Server to client only: notifications, progress, dashboards, LLM token streams | SSE | Plain HTTP, built-in reconnect and resume, simplest to operate |
+| Both directions, frequent and low latency: chat typing, collaborative cursors, multiplayer | WebSockets | Full duplex with small frames; you build resume and heartbeats |
+| Network or proxies that break streaming responses | Long polling as a fallback | Every response completes, so buffering middleboxes cannot stall it |
+| Media or game state where stale data is worthless, with HTTP/3 in place | WebTransport | Unreliable datagrams and independent streams |
+
+<Callout kind="decision">
+Start with SSE for anything one-way, which is most "real-time" features. Move to WebSockets when the client sends frequent messages that need sub-second delivery, and budget the extra work of heartbeats, reconnection and resume. Keep short polling for low-frequency updates; it is the only option with nothing to operate.
+</Callout>
+
+## Failure modes
+
+**Silent buffering.** SSE works locally and arrives in one lump in production because a proxy buffers the response. Disable buffering on streaming routes and test through the real path.
+
+**Idle disconnects.** Connections die every 60 seconds during quiet periods. Send heartbeats more often than the shortest idle timeout between client and server.
+
+**Reconnect storm.** A deploy or a backplane blip drops every connection, and clients reconnect in the same second, overloading authentication and resume queries. Drain slowly, and reconnect with jittered exponential backoff.
+
+**Gap on reconnect.** Messages published while a client was reconnecting are lost because nothing replays them. Give events ordered ids, keep a log, and resume from the last id.
+
+**Slow consumer.** One client on a bad network stops reading and its send buffer grows until the server runs out of memory. Bound the buffer and disconnect clients that fall behind.
+
+**Six-connection limit.** Users with several tabs open on HTTP/1.1 find later tabs hang. Serve SSE over HTTP/2, or share one connection between tabs.
+
+## Checklist
+
+- [ ] The transport is chosen from direction, update frequency and latency need, and the reason is written down.
+- [ ] Memory per idle connection is measured, and the fleet is sized for peak concurrent connections.
+- [ ] Heartbeats are more frequent than every idle timeout on the path, which is listed hop by hop.
+- [ ] Proxy buffering is off for streaming routes.
+- [ ] Events carry ordered ids and clients can resume from the last one they saw.
+- [ ] Clients reconnect with exponential backoff and jitter.
+- [ ] Deploys drain connections gradually instead of closing them all at once.
+- [ ] Per-connection send buffers are bounded.
+- [ ] The backplane's delivery guarantee is known, and a durable log covers what it can lose.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A build dashboard shows job progress. Updates flow only from server to browser, a few per second per job. The team proposes WebSockets. What do you recommend?",
+      options: [
+        "WebSockets, because they have the lowest latency",
+        "SSE, because the traffic is one-way and it brings reconnect and resume for free",
+        "Short polling every 100 ms",
+        "WebTransport, because it is the newest option",
+      ],
+      answer: 1,
+      why: "The requirement is one-way push, which SSE does over plain HTTP with automatic reconnection and Last-Event-ID resume. WebSockets would work, but you would rebuild those features yourself for no gain.",
+    },
+    {
+      q: "Your SSE stream works on a laptop but in production users see nothing for minutes, then many events at once. What is the most likely cause?",
+      options: [
+        "The browser's six-connection limit",
+        "A proxy is buffering the response",
+        "The pub/sub backplane is at-most-once",
+        "The retry field is set too high",
+      ],
+      answer: 1,
+      why: "Events arriving in a lump is the signature of buffering: nginx, for example, buffers proxied responses by default. The connection limit would make streams hang entirely, not arrive in batches.",
+    },
+    {
+      q: "Chat messages are published through Redis Pub/Sub to 40 WebSocket servers. After a network blip on one server, its users are missing a few messages that never reappear. What fixes the cause?",
+      options: [
+        "Add more Redis replicas",
+        "Make the clients reconnect faster",
+        "Write messages to a durable log and have clients resume from their last sequence number",
+        "Switch the clients from WebSockets to SSE",
+      ],
+      answer: 2,
+      why: "Redis Pub/Sub delivers at most once: a subscriber that is disconnected when a message is published never sees it. Recovery needs a store that keeps messages and a resume protocol. Faster reconnection only shrinks the gap.",
+    },
+    {
+      q: "Each instance holds 25,000 WebSocket connections. A rolling deploy restarts instances one at a time, and each restart causes a spike of 401s and slow responses from the auth service. What is the best first fix?",
+      options: [
+        "Add jittered backoff to client reconnects and drain connections over a couple of minutes",
+        "Scale the auth service to handle 25,000 requests per second",
+        "Switch to long polling, which has no persistent connections",
+        "Turn on sticky sessions at the load balancer",
+      ],
+      answer: 0,
+      why: "The spike comes from 25,000 clients reconnecting in the same second. Spreading reconnects in time removes it. Long polling still holds a connection per client and reconnects constantly, and stickiness cannot route to a server that was just restarted.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), WHATWG HTML Living Standard. The event stream format, reconnection, `Last-Event-ID` and the advice on keep-alive comments.
+- [Using server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events), MDN. A practical guide, including the HTTP/1.1 connection limit.
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455). The handshake, framing, and ping and pong control frames.
+- [WebTransport API](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API), MDN. What WebTransport offers, its HTTP/3 requirement and current browser support.
+- [Redis Pub/Sub](https://redis.io/docs/latest/develop/pubsub/), Redis documentation. At-most-once delivery semantics, and sharded pub/sub for clusters.
+- [Streaming messages](https://platform.claude.com/docs/en/build-with-claude/streaming), Claude API documentation. A production LLM API streaming its responses as server-sent events.

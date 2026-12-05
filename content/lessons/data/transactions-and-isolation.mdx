@@ -1,0 +1,282 @@
+export const reviewed = "2026-12";
+
+A flash sale sells 1,000 units of a jacket. The warehouse ships 1,037. Every order went through a transaction that read the stock, checked it was above zero and wrote back the stock minus one. Each transaction was correct on its own. Under load, pairs of them read the same stock value, both decided there was enough, and both wrote, so one decrement vanished.
+
+The database did exactly what it was configured to do. Postgres and MySQL both default to isolation levels that allow this, and most teams never change the default or know what it permits. The bug only appears under concurrency, so it passes every test and shows up as a stock count that does not reconcile.
+
+This lesson names the anomalies precisely, shows which ones each level prevents in Postgres and in MySQL InnoDB, and gives you the tools (atomic updates, locks, version columns, constraints and serializable with retries) to choose the cheapest one that keeps your invariant.
+
+## What ACID actually promises
+
+The four letters are often recited and rarely read closely. Each promises less than it sounds.
+
+- **Atomicity** is about failure, not concurrency: if a transaction aborts, none of its writes remain. It is what makes "debit one account, credit another" safe to retry after a crash.
+- **Consistency** means your invariants hold: stock is never negative, every order has a customer. The database enforces the ones you declare as constraints. The rest are the application's job, and the other three letters are the tools for it.
+- **Isolation** is the degree to which concurrent transactions cannot see each other's effects. Full isolation (serializable) means the result equals some one-at-a-time order. Every weaker level allows specific anomalies, and that is the subject of this lesson.
+- **Durability** means a committed transaction survives a crash, to the extent your `fsync` and commit settings allow. See [storage engines](/learn/data/storage-engines) for what each setting can lose.
+
+## The five anomalies, with two transactions each
+
+Each anomaly is a specific interleaving of two transactions. Knowing them by shape is what lets you spot one in a code review.
+
+**Dirty read.** T1 sets a balance to 0 but has not committed. T2 reads 0 and refuses a payment. T1 rolls back. T2 acted on a value that never existed. Neither Postgres nor InnoDB allows this at their default levels.
+
+**Non-repeatable read.** T1 reads account A's balance and gets 100. T2 withdraws 50 from A and commits. T1 reads A again in the same transaction and gets 50. The multi-row version is called read skew: accounts A and B hold 100 each, a report in T1 reads A (100), T2 moves 50 from A to B and commits, T1 reads B (150) and reports a total of 250 for money that totals 200. Each read was of committed data, but from different moments.
+
+**Phantom.** T1 counts bookings for room 4 at 10:00 and gets 0. T2 inserts a booking for that slot and commits. T1 runs the same query again and gets 1. No existing row changed; a new row appeared inside a condition T1 already evaluated.
+
+**Lost update.** Two transactions read the same value, compute a new one, and write it back. The second write overwrites the first without seeing it. This is the jacket.
+
+<SequenceDiagram
+  title="A lost update on stock"
+  actors={["Order A", "Order B", "Database"]}
+  messages={[
+    { from: "Order A", to: "Database", label: "SELECT stock FROM items WHERE id=9" },
+    { from: "Database", to: "Order A", label: "stock = 5", kind: "reply" },
+    { from: "Order B", to: "Database", label: "SELECT stock FROM items WHERE id=9" },
+    { from: "Database", to: "Order B", label: "stock = 5", kind: "reply" },
+    { from: "Order A", to: "Database", label: "UPDATE items SET stock = 4" },
+    { from: "Order A", to: "Database", label: "COMMIT" },
+    { from: "Order B", to: "Database", label: "UPDATE items SET stock = 4" },
+    { from: "Order B", to: "Database", label: "COMMIT" },
+    { note: "Two units sold, stock went down by one. Read committed allows this." },
+  ]}
+  caption="Both orders computed from the same snapshot. The second write silently replaced the first."
+/>
+
+**Write skew.** Two transactions read the same data, each checks an invariant, and each then writes a *different* row. Neither overwrote the other, so nothing looks like a conflict, but together they break the invariant.
+
+<SequenceDiagram
+  title="Write skew: nobody left on call"
+  actors={["Alice", "Bob", "Database"]}
+  messages={[
+    { note: "Invariant: at least one engineer is on call. Alice and Bob both are." },
+    { from: "Alice", to: "Database", label: "count on call" },
+    { from: "Database", to: "Alice", label: "2", kind: "reply" },
+    { from: "Bob", to: "Database", label: "count on call" },
+    { from: "Database", to: "Bob", label: "2", kind: "reply" },
+    { from: "Alice", to: "Database", label: "set Alice off call, COMMIT" },
+    { from: "Bob", to: "Database", label: "set Bob off call, COMMIT" },
+    { note: "Both commits succeed under snapshot isolation. Nobody is on call." },
+  ]}
+  caption="Each transaction was valid against its snapshot. They wrote different rows, so no write conflict was detected."
+/>
+
+Write skew is the one that survives repeatable read in both databases. When the check is about rows that do not exist yet (no booking overlaps this slot, no user has this username), it is write skew through a phantom, and locking existing rows cannot prevent it.
+
+## What each level really prevents
+
+The SQL standard defines levels by which anomalies they forbid, but databases implement them differently. Postgres's default is **read committed**; InnoDB's default is **repeatable read**, and the two databases' repeatable read are not the same thing.
+
+| Anomaly | Postgres read committed (default) | Postgres repeatable read | InnoDB read committed | InnoDB repeatable read (default) | Serializable (both) |
+| --- | --- | --- | --- | --- | --- |
+| Dirty read | Prevented | Prevented | Prevented | Prevented | Prevented |
+| Non-repeatable read | Possible | Prevented | Possible | Prevented for plain reads | Prevented |
+| Phantom | Possible | Prevented | Possible | Plain reads see a snapshot; locking reads take gap locks | Prevented |
+| Lost update | Possible | Prevented: the second writer aborts | Possible | Possible | Prevented |
+| Write skew | Possible | Possible | Possible | Possible | Prevented |
+
+The sources: the Postgres transaction isolation chapter for Postgres (current as of versions 18 and 19), the MySQL reference manual for InnoDB's locking behaviour, and the Hermitage test suite by Martin Kleppmann for lost update and write skew in InnoDB. Hermitage predates current releases, so if your design depends on a row, run its test cases against your version.
+
+The differences that bite:
+
+- **Postgres repeatable read is snapshot isolation.** A transaction that tries to update a row changed by a concurrent transaction since its snapshot fails with `could not serialize access due to concurrent update` (SQLSTATE `40001`). Your code must retry it.
+- **InnoDB repeatable read does not detect lost updates.** Plain `SELECT`s read a snapshot taken at the first read, but `UPDATE`, `DELETE` and locking reads act on the latest committed row. A read-modify-write in application code silently loses an update unless the read was `SELECT ... FOR UPDATE`.
+- **InnoDB serializable** converts plain `SELECT`s to `SELECT ... FOR SHARE` when autocommit is off, so readers block writers and deadlocks become more common.
+- **Postgres read uncommitted** behaves exactly like read committed.
+
+### MVCC: why readers do not block writers
+
+Both engines use multi-version concurrency control. A write creates a new version of the row tagged with the writing transaction's id; old versions stay until no transaction can see them. A snapshot is the set of transactions that had committed when it was taken, and a read returns the newest version visible to it.
+
+In Postgres read committed, each statement takes a fresh snapshot, which is why two `SELECT`s in one transaction can disagree. In repeatable read, the snapshot is taken at the first statement and kept. InnoDB keeps old versions in its undo log and builds the snapshot at the first consistent read.
+
+The cost is the old versions. A transaction left open for an hour (an idle connection that ran `BEGIN`, a long analytics query on the primary) pins every version created since it started. Postgres cannot vacuum them; InnoDB's history list grows. Tables bloat and every scan slows down.
+
+## Locks, versions and constraints
+
+You rarely need a stronger isolation level. Usually you need one of four targeted tools at read committed.
+
+**Let the database do the arithmetic.** An atomic update reads and writes the row under its row lock, so the jacket cannot oversell:
+
+```sql
+UPDATE items
+SET stock = stock - 1
+WHERE id = $1 AND stock >= 1
+RETURNING stock;
+-- zero rows returned means sold out
+```
+
+**Pessimistic locking.** When the decision needs application logic between read and write, lock the rows you read. `SELECT ... FOR UPDATE` makes a second transaction wait at its own `FOR UPDATE` until the first commits, then read the new value:
+
+```sql
+BEGIN;
+SELECT balance FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE;
+-- application checks the balance and computes the transfer
+UPDATE accounts SET balance = balance - $3 WHERE id = $1;
+UPDATE accounts SET balance = balance + $3 WHERE id = $2;
+COMMIT;
+```
+
+Lock in a consistent order (here, by id) so two transfers in opposite directions cannot deadlock. Locking the two on-call rows the same way also fixes the write skew above, because the rows being checked exist.
+
+**Optimistic locking with a version column.** When conflicts are rare and the read happens in a different request (a form loaded, then submitted), hold no lock. Carry the version and make the write conditional:
+
+```sql
+UPDATE documents
+SET body = $2, version = version + 1
+WHERE id = $1 AND version = $3;
+-- zero rows updated: someone else saved first; reload and show the conflict
+```
+
+**Constraints for invariants about absence.** "No two bookings for a room overlap" cannot be protected by locking rows that do not exist yet. In Postgres, an exclusion constraint makes the database reject the second booking whatever the isolation level:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+ALTER TABLE bookings
+  ADD CONSTRAINT bookings_no_overlap
+  EXCLUDE USING gist (room_id WITH =, during WITH &&);
+```
+
+A unique index does the same for "this username is not taken".
+
+| Approach | Holds a lock while | Fails how | Best for |
+| --- | --- | --- | --- |
+| Atomic `UPDATE ... WHERE` | One statement | Zero rows affected | Counters, stock, balances with a floor |
+| `SELECT ... FOR UPDATE` | The whole transaction | Waits; deadlock if order varies | Short transactions with logic between read and write |
+| Version column | Never | Zero rows updated, user retries | Edits across requests, low contention |
+| Constraint | One statement | Constraint violation error | Uniqueness, non-overlap, foreign keys |
+| Serializable | No extra blocking in Postgres | Serialization failure, retry | Complex invariants across many rows |
+
+## Serializable, and retrying properly
+
+Postgres implements serializable with serializable snapshot isolation (SSI), described by Ports and Grittner at VLDB 2012. Transactions run on snapshots as in repeatable read, while Postgres tracks which transaction read what the other wrote. When a pattern could produce a non-serializable result, one transaction is aborted with SQLSTATE `40001`. It does not add blocking, but it does add aborts, and the Postgres documentation is explicit that applications must be prepared to retry.
+
+The retry must repeat the **whole** transaction, including the reads, because the decision was made on data that is now stale:
+
+```ts
+const RETRYABLE = new Set(["40001", "40P01"]); // serialization failure, deadlock
+
+async function inSerializable<T>(work: (tx: Client) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const tx = await pool.connect();
+    try {
+      await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      const result = await work(tx);
+      await tx.query("COMMIT");
+      return result;
+    } catch (err: any) {
+      await tx.query("ROLLBACK").catch(() => {});
+      if (!RETRYABLE.has(err.code) || attempt === 5) throw err;
+      await sleep(Math.random() * 20 * 2 ** attempt); // jittered backoff
+    } finally {
+      tx.release();
+    }
+  }
+}
+```
+
+Note that `COMMIT` can itself fail with `40001`, which is why it sits inside the `try`. Keep side effects such as sending an email or calling a payment provider out of `work`, or they run once per attempt. The [outbox pattern](/learn/distributed/outbox-and-sagas) is the usual way to do that.
+
+## Choosing the weakest level that keeps your invariant
+
+Start from the invariant, not the level. Write it as a sentence, find the anomaly that would break it, and pick the cheapest tool that prevents that anomaly.
+
+| Invariant | Anomaly that breaks it | Weakest thing that holds |
+| --- | --- | --- |
+| Stock never goes below zero | Lost update | Atomic `UPDATE ... WHERE stock >= 1` at read committed |
+| A saved edit never silently overwrites another | Lost update across requests | Version column at read committed |
+| A report's totals add up | Non-repeatable read | Repeatable read, read-only transaction |
+| At least one engineer on call | Write skew on existing rows | `FOR UPDATE` on the rows checked, or serializable |
+| No overlapping bookings | Write skew through a phantom | Exclusion constraint, or serializable |
+| A transfer debits and credits exactly once | Lost update, partial failure | `FOR UPDATE` in id order, or atomic updates with a `CHECK (balance >= 0)` |
+
+<Callout kind="decision">
+Default to read committed with atomic updates and constraints. Reach for `FOR UPDATE` when there is logic between the read and the write. Use serializable for the few transactions whose invariant spans rows you cannot name in advance, and only with a retry loop in place. In MySQL, do not assume the default repeatable read protects a read-modify-write: it does not.
+</Callout>
+
+## Failure modes
+
+**Oversell under load.** Read-modify-write in application code at the default level. Tests pass because they are sequential. Look for any `SELECT` followed by an `UPDATE` of the same row in one code path; replace with an atomic update, `FOR UPDATE` or a version check.
+
+**Serialization failures surfacing as 500s.** Someone raised the isolation level to repeatable read or serializable without adding retries. Errors appear only under concurrency. Wrap the transaction in a retry for `40001` and `40P01`, and alert on the retry rate.
+
+**Deadlocks from inconsistent lock order.** Two transactions lock the same rows in opposite orders and one is killed. Lock rows in a fixed order, and keep transactions short.
+
+**Lock queues behind a slow transaction.** A transaction holds `FOR UPDATE` while it calls an external API. Every other request for that row waits, and connection pools drain. Never hold row locks across network calls; set `lock_timeout` so waiters fail fast.
+
+**Bloat from long transactions.** An idle-in-transaction connection holds a snapshot for hours, and vacuum cannot reclaim dead rows. Set `idle_in_transaction_session_timeout` in Postgres, and alert on the age of the oldest open transaction.
+
+<Callout kind="production">
+In Spring, `@Transactional` uses the database default isolation unless you set it, and a retry must wrap the transactional method from outside, not run inside it. [Transactions in Spring](/learn/spring-data/transactions-in-spring) covers the proxy rules that make this easy to get wrong.
+</Callout>
+
+## Checklist
+
+- [ ] Every business invariant that concurrent requests could break is written down as a sentence.
+- [ ] You know the default isolation level of each database in use, and whether the code relies on it.
+- [ ] No read-modify-write of the same row happens without an atomic update, a row lock or a version check.
+- [ ] Invariants about absence (uniqueness, non-overlap) are enforced by constraints.
+- [ ] Row locks are taken in a consistent order, and no transaction holds them across a network call.
+- [ ] Every transaction at repeatable read or serializable sits in a retry loop for `40001` and `40P01` that reruns the reads.
+- [ ] Side effects outside the database are kept out of retried code.
+- [ ] Idle-in-transaction and lock timeouts are set, and the oldest open transaction is monitored.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A MySQL service at the default isolation reads a wallet balance with a plain SELECT, adds a bonus in code and writes it back. Two bonuses for the same user arrive together. What happens?",
+      options: [
+        "The second transaction fails with a serialization error",
+        "Repeatable read prevents it, so both bonuses apply",
+        "One bonus can be lost, because InnoDB repeatable read does not detect lost updates",
+        "The second transaction blocks on the first SELECT until the first commits",
+      ],
+      answer: 2,
+      why: "InnoDB repeatable read gives plain reads a snapshot but does not abort a write that overwrites a concurrent change, so the second write replaces the first. Postgres repeatable read would abort the second writer; InnoDB needs SELECT ... FOR UPDATE or an atomic update.",
+    },
+    {
+      q: "A booking service checks that no booking overlaps the requested slot, then inserts. It runs at Postgres repeatable read and still produces double bookings. What fixes it most directly?",
+      options: [
+        "An exclusion constraint on room and time range",
+        "SELECT ... FOR UPDATE on the overlapping bookings before inserting",
+        "Switching to read committed",
+        "Adding a version column to the bookings table",
+      ],
+      answer: 0,
+      why: "This is write skew through a phantom: the conflicting row does not exist when checked, so there is nothing to lock or version. An exclusion constraint makes the database reject the second overlapping insert. Serializable with retries would also work.",
+    },
+    {
+      q: "After moving a transaction to SERIALIZABLE in Postgres, the service logs occasional 'could not serialize access' errors and users see 500s. What is the right fix?",
+      options: [
+        "Drop back to read committed, since serializable is unreliable",
+        "Retry the whole transaction, including its reads, on SQLSTATE 40001",
+        "Retry only the statement that failed",
+        "Add FOR UPDATE to every SELECT in the transaction",
+      ],
+      answer: 1,
+      why: "Serialization failures are the mechanism working, and the documentation requires retrying. The whole transaction must rerun because its decisions were based on reads that are now stale; retrying one statement would commit a decision made on old data.",
+    },
+    {
+      q: "A nightly report sums balances across 50 queries in one transaction at Postgres read committed, and the totals sometimes do not reconcile. What is the cheapest correct change?",
+      options: [
+        "Run it at repeatable read so every query sees one snapshot",
+        "Lock every account with FOR UPDATE",
+        "Run it at serializable with retries",
+        "Run each query in its own transaction",
+      ],
+      answer: 0,
+      why: "Read committed takes a new snapshot per statement, so transfers committing between queries skew the totals. Repeatable read keeps one snapshot for the whole transaction, and a read-only transaction there never gets a serialization failure. Locking every account would block all writes for the report's duration.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html), PostgreSQL documentation. Each level's exact behaviour in Postgres, the serialization error and the retry requirement.
+- [Transaction isolation levels](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html), MySQL reference manual. Consistent reads, locking reads and gap locks in InnoDB.
+- [A Critique of ANSI SQL Isolation Levels](https://arxiv.org/abs/cs/0701157) (Berenson et al., SIGMOD 1995). Where the standard's definitions fall short, and the paper that defined snapshot isolation and write skew.
+- [Serializable Snapshot Isolation in PostgreSQL](https://vldb.org/pvldb/vol5/p1850_danrkports_vldb2012.pdf) (Ports and Grittner, VLDB 2012). How Postgres detects dangerous structures without adding locks.
+- [Hermitage](https://github.com/ept/hermitage), Martin Kleppmann. Runnable two-session tests for each anomaly across databases.

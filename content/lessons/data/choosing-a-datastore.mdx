@@ -1,0 +1,244 @@
+export const reviewed = "2026-12";
+
+A team of six is building a marketplace for second-hand furniture. The design review proposes a document store for listings, a wide-column store for the activity feed, a graph database for "people who viewed this also viewed", a search cluster and Redis. The whole dataset is about 40 GB. Five stores means five backup procedures, five upgrade calendars, five sets of dashboards and five things that can page someone at 3 a.m., for data that fits on one laptop.
+
+The opposite mistake is just as common: a team that puts everything in one Postgres table until a clickstream of thousands of events a second turns vacuum into a full-time job and analytics queries start timing out checkout.
+
+This lesson gives you a way to choose that starts from the workload, a map of what each family of datastore buys and costs, the concrete signals that you have outgrown Postgres, and a worked decision for three features of one product.
+
+## Start from the questions, not the product
+
+Pick the datastore last. Before you name one, write down four things.
+
+1. **Access patterns.** Every query the feature will run, with its shape (by key, by range, by text, by graph hop, by similarity, full scan), how often, and the latency target. A store that answers your top three queries cheaply is a candidate; one that needs a scan for any of them is not.
+2. **Consistency per operation.** Which writes protect an invariant (money, stock, uniqueness) and which reads can be seconds stale. See [consistency models](/learn/data/consistency-models).
+3. **Scale, with arithmetic.** Rows, bytes and writes per second now and in two years.
+4. **Operational budget.** Who runs it, who is on call for it, and how much of their week it may take.
+
+The arithmetic is quick and usually decisive. For the marketplace, with assumed figures:
+
+```text
+Listings: 2 M active, ~4 KB each with attributes      ->  ~8 GB
+Orders:   20,000 a day x 365 x 2 years x 2 KB         ->  ~29 GB
+Peak writes for listings and orders: well under 100 a second
+
+View events: 2,000 a second at peak, ~200 bytes each
+  per day at that rate: 2,000 x 86,400 x 200 B        ->  ~35 GB a day
+  per year if sustained:                              ->  ~12.6 TB
+```
+
+Two features fit comfortably on one relational primary for years. The third is a different kind of data, append-only, high volume and read in aggregates, and it is the one that justifies a second store.
+
+<Callout kind="rule">
+Design the questions before the schema. DynamoDB's own design guide says you should not start designing a schema until you know the questions it will need to answer. That advice holds for every store; relational databases are simply more forgiving when you get it wrong.
+</Callout>
+
+## What each family is good at, and the failure you sign up for
+
+Every store is a set of trade-offs frozen into an engine. The useful column is the last one: the failure that comes with the choice. Operational stores first.
+
+| Family (examples) | Good at | Gives up | Failure mode you sign up for |
+| --- | --- | --- | --- |
+| Relational (Postgres, MySQL) | Joins, transactions, constraints, ad hoc queries | Horizontal write scale without sharding | One primary becomes the ceiling for writes and the blast radius for bad queries |
+| Document (MongoDB) | Nested records read and written as a unit | Cheap joins across documents | Duplicated data drifts out of sync; unbounded arrays grow documents without limit |
+| Key-value (DynamoDB, Redis) | Predictable lookups by key at high rates | Queries you did not design the key for | A new access pattern means a new index or a data migration; hot keys throttle |
+| Wide-column (Cassandra) | High write rates, large datasets, time-ordered rows per partition | Joins, ad hoc queries, cheap deletes | Deletes leave tombstones that slow reads; a bad partition key creates hot or huge partitions |
+
+The specialised stores answer one shape of question very well and are rarely the system of record.
+
+| Family (examples) | Good at | Gives up | Failure mode you sign up for |
+| --- | --- | --- | --- |
+| Graph (Neo4j) | Multi-hop traversals: friends of friends, fraud rings | Whole-graph scans and aggregates | Supernodes with millions of edges make traversals explode |
+| Time-series (Prometheus, TimescaleDB, InfluxDB) | Append-only points, downsampling, retention by age | Updates and arbitrary joins | High label cardinality multiplies series and memory |
+| Search (Elasticsearch, OpenSearch) | Relevance ranking, typo tolerance, facets | Transactions; it is a derived copy | Index drifts from the source; mapping changes need a reindex |
+| Vector (pgvector, dedicated stores) | Approximate nearest-neighbour search on embeddings | Exact answers; recall is traded for speed | Filters applied after the index scan return fewer results than asked |
+
+The search and vector rows connect to their own lessons: [search, analytics and change data capture](/learn/data/search-analytics-cdc) and [embeddings and vector search](/learn/ai-systems/vector-search). The pgvector failure in the last row is documented in its README: with approximate indexes, filtering happens after the index scan, so a selective `WHERE` clause can return fewer rows than the `LIMIT`.
+
+## Postgres until proven otherwise
+
+For a new product, the default answer is a managed relational database, usually Postgres. That is not loyalty: with its built-in types and common extensions, one well-run Postgres covers a surprising share of the tables above.
+
+- **Documents:** `jsonb` columns with GIN indexes hold flexible attributes next to relational columns.
+- **Search:** built-in full-text search (`tsvector`, `tsquery`) with GIN indexes handles stemming and ranking for a catalogue search box.
+- **Vectors:** the pgvector extension adds HNSW and IVFFlat indexes.
+- **Time-ordered data:** declarative partitioning by time lets you drop a month of data by dropping a partition, not deleting rows.
+
+Stonebraker and Pavlo's 2024 survey of twenty years of data models reaches a similar conclusion from the other direction: the relational model has repeatedly absorbed the useful ideas of its challengers.
+
+"Until proven otherwise" means you name the proof. These are the signals worth acting on, each with the check that confirms it:
+
+| Signal | How you confirm it | First fix before a new store |
+| --- | --- | --- |
+| Write throughput is the ceiling | Primary CPU or WAL write rate saturated after indexes and batching are tuned | Batch writes, drop unused indexes, move append-only data out |
+| One table dominates and grows without bound | A single table is most of the database and vacuum cannot keep up | Partition by time and drop old partitions |
+| Restore time breaks the recovery objective | Timed restore of the largest database | Split by tenant or domain |
+| Analytical scans hurt transactions | Long reporting queries in the slow log during peak | Read replica for reports, then a columnar store |
+| Search quality needs exceed full-text search | Product asks for typo tolerance, synonyms, facets on many fields | Dedicated search fed by CDC |
+| Writes must be accepted in several regions at once | A product requirement, not a preference | A store built for multi-region writes |
+
+Restore time is the signal teams discover last. With an assumed restore throughput of 500 MB/s, a 2 TB database takes 2,000,000 MB / 500 MB/s = 4,000 s, about 67 minutes, before replaying any WAL. If your recovery time objective is 30 minutes, the database is already too big as one unit, whatever its query latency says. Time a real restore; the assumed figure is only for the arithmetic. [Scaling the database, in order](/learn/scaling/scaling-the-database) covers the steps to take before any of these.
+
+<Callout kind="decision">
+Add a second store when a specific access pattern cannot be served by the first at the required latency or cost, and you can name it in one sentence. "Listing search needs typo tolerance and facets on 30 attributes" is a reason. "MongoDB is more scalable" is not.
+</Callout>
+
+## Polyglot persistence and what it costs
+
+Using several stores, each for what it does best, is called polyglot persistence. It is often the right end state. It is rarely the right starting point, because every store has a fixed cost that does not shrink with the data in it.
+
+| Cost of each additional store | What it looks like in practice |
+| --- | --- |
+| Expertise on call | Someone must be able to diagnose it at 3 a.m. |
+| Backups and restores | A separate procedure, tested separately |
+| Upgrades and security patches | Its own calendar and breaking changes |
+| Access control and audit | Another set of credentials and permissions to review |
+| A synchronisation pipeline | CDC or an outbox, its lag and its failure modes |
+| Cross-store consistency | No transaction spans two stores |
+
+The last two rows are where correctness bugs live. The moment search or analytics hold a copy of data from the system of record, you have a pipeline to build and a lag to monitor. Writing to both from application code (a dual write) will eventually leave them disagreeing; feed derived stores from the database's change log instead, as described in [search, analytics and change data capture](/learn/data/search-analytics-cdc).
+
+## Managed or self-run
+
+Managed services remove the work of running machines. They do not remove the work of using a database well.
+
+| Concern | Managed service (RDS, Cloud SQL, Atlas and similar) | Self-run on VMs or Kubernetes |
+| --- | --- | --- |
+| Provisioning, patching, failover | The provider | You |
+| Backups | Automated, but you must test restores | You build and test them |
+| Schema, indexes, query performance | You | You |
+| Capacity and cost choices | You choose instance sizes; the bill is visible | You choose everything; much of the cost is engineers' time |
+| Version upgrades | Scheduled by you within the provider's support window | Entirely yours |
+| Tuning knobs and extensions | Only those the provider exposes | All of them |
+
+Self-running is justified when you need an extension or configuration the provider will not offer, when the data cannot leave your infrastructure, or when the managed price at your scale exceeds the cost of a team that can run it. That third case needs arithmetic with real engineer salaries, not instance prices alone. See [cost as a design constraint](/learn/reliability/cost-engineering) and, for a database on Kubernetes, [storage and stateful workloads](/learn/kubernetes/storage-and-stateful-workloads).
+
+## A worked decision: three features of one marketplace
+
+Back to the marketplace. Each feature gets its own answer, and only one of them gets a new store on day one.
+
+**Orders and payments.** Access is by order id and by buyer, both indexed. A payment must never be recorded twice, so it needs a unique constraint and a transaction that writes the order and its payment rows together. Volume is tiny. Postgres, on the primary, with the idempotency key as a unique column.
+
+**Listing search.** Buyers type "oak tabel" and expect oak tables, filtered by price, city and condition. On day one, Postgres full-text search with a GIN index is a reasonable start; measure its latency on the 2 million listings before deciding otherwise. When the product asks for typo tolerance and facets across many attributes, add a search cluster fed from Postgres by change data capture, and keep Postgres as the system of record. The search index is disposable: you can rebuild it from the source.
+
+**Seller analytics.** Sellers want views per listing per day. That is the 2,000 events a second from the estimate, about 35 GB a day, read only as aggregates. It goes to an event stream and then to a column-oriented store or warehouse, where a scan over one column of billions of rows is cheap. Putting it in the Postgres primary would make the largest table the least important one, and every vacuum and backup would pay for it.
+
+<ArchDiagram
+  title="Three features, two stores of record, one derived index"
+  nodes={[
+    { id: "client", label: "Buyer app", kind: "client", col: 1, row: 2 },
+    { id: "api", label: "Marketplace API", kind: "service", col: 2, row: 2 },
+    { id: "pg", label: "Postgres", kind: "database", col: 2, row: 1, note: "orders, listings" },
+    { id: "cdc", label: "CDC connector", kind: "worker", col: 3, row: 1 },
+    { id: "search", label: "Search index", kind: "storage", col: 4, row: 1, note: "derived, rebuildable" },
+    { id: "stream", label: "Event stream", kind: "queue", col: 2, row: 3 },
+    { id: "loader", label: "Loader", kind: "worker", col: 3, row: 3 },
+    { id: "olap", label: "Columnar store", kind: "database", col: 4, row: 3, note: "~35 GB a day" },
+    { id: "reports", label: "Seller reports", kind: "service", col: 5, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "api", label: "request", both: true },
+    { from: "api", to: "pg", label: "SQL", both: true },
+    { from: "pg", to: "cdc", label: "WAL", style: "async" },
+    { from: "cdc", to: "search", label: "upsert", style: "async" },
+    { from: "api", to: "search", label: "search query", both: true },
+    { from: "api", to: "stream", label: "events", style: "async" },
+    { from: "stream", to: "loader", label: "consume", style: "async" },
+    { from: "loader", to: "olap", label: "insert", style: "async" },
+    { from: "reports", to: "olap", label: "SQL", both: true },
+  ]}
+  steps={[
+    { title: "Place an order", text: "The order and payment rows commit in one Postgres transaction, with a unique constraint on the idempotency key. No other store is involved.", path: ["client", "api", "pg"] },
+    { title: "Edit a listing", text: "The API writes Postgres only. The CDC connector reads the change from the write-ahead log and updates the search index a moment later, so the API never dual-writes.", path: ["client", "api", "pg", "cdc", "search"] },
+    { title: "Search listings", text: "Queries go to the search index, which can lag Postgres by seconds. Prices are re-read from Postgres at checkout.", path: ["client", "api", "search"] },
+    { title: "Search is down", text: "The API falls back to Postgres full-text search with fewer features. Because the index is derived, recovery is a rebuild, not a restore.", path: ["client", "api", "pg"] },
+    { title: "Seller analytics", text: "View events go to a stream and are loaded in batches into a columnar store. Reports scan aggregates there and never touch the primary.", path: ["client", "api", "stream", "loader", "olap", "reports"] },
+  ]}
+  caption="Postgres stays the system of record for everything a user can change; the other stores hold copies or append-only events."
+/>
+
+## Failure modes
+
+**Résumé-driven selection.** A store is chosen because it is interesting, and the access patterns are fitted to it afterwards. It shows up as application-side joins and scans in a store built for key lookups. Write the access patterns first and make the choice defend itself against them.
+
+**The derived store becomes a system of record.** Someone writes directly to the search index or the cache because it was convenient, and now the data exists nowhere else. Make derived stores rebuildable by policy, and test the rebuild.
+
+**Key design that cannot answer the next question.** A key-value or wide-column table is keyed for today's query; next quarter's feature needs a different one, and the answer is a full-table migration. Before committing, list the queries you expect in a year and check each has a path.
+
+**Unbounded growth in the wrong place.** Logs, events or audit rows pile up in the transactional database, and vacuum, backups and restores slow down for everyone. Partition by time with a retention policy, or move append-only data to a store built for it.
+
+**Too many stores for the team.** Each one is adequately run by nobody. Count stores against people who can operate them; if the ratio is worse than one person per store with a backup, consolidate.
+
+<Callout kind="production">
+Before adopting any new datastore, perform a restore from backup into a fresh environment and time it. Teams that skip this learn their real recovery time during the incident that needs it.
+</Callout>
+
+## Checklist
+
+- [ ] Every access pattern is listed with its shape, frequency and latency target before a store is named.
+- [ ] Data size and write rate are estimated with the arithmetic written down, now and in two years.
+- [ ] Each operation's consistency need is stated, and invariants live in a store that can enforce them.
+- [ ] Each additional store has a one-sentence reason naming the access pattern the first could not serve.
+- [ ] Derived stores (search, analytics, caches) are fed from the change log or an outbox, never by dual writes.
+- [ ] Every derived store can be rebuilt from the system of record, and the rebuild has been run.
+- [ ] Restore time for each store has been measured and meets the recovery time objective.
+- [ ] Each store has a named owner, on-call coverage and an upgrade plan.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A team stores 30 GB of user profiles and orders in Postgres. A new feature needs profile search with typo tolerance. A colleague proposes moving all data to a search engine to avoid two stores. What is the better plan?",
+      options: [
+        "Move everything to the search engine; it can store documents too",
+        "Keep Postgres as the system of record and feed a search index from it by change data capture",
+        "Write to Postgres and the search engine from the API in the same request",
+        "Move to a document database, which handles search natively",
+      ],
+      answer: 1,
+      why: "The search engine is good at relevance but has no transactions and is not built to be the only copy. Feeding it from Postgres keeps one source of truth and makes the index rebuildable. Writing to both from the API is a dual write and will drift.",
+    },
+    {
+      q: "A product ingests 5,000 sensor readings a second, about 100 bytes each, kept for a year, read only as hourly averages. Which store fits best?",
+      options: [
+        "The main Postgres primary, in one table",
+        "A graph database",
+        "A time-series or columnar store with retention and downsampling",
+        "A key-value store keyed by reading id",
+      ],
+      answer: 2,
+      why: "That is about 43 GB a day and roughly 16 TB a year, append-only and read in aggregates, which is what time-series and columnar stores are built for. In the primary it would dominate vacuum, backups and restore time; keyed by reading id it cannot answer range aggregates.",
+    },
+    {
+      q: "Postgres restores at an assumed 400 MB/s. The database is 1.6 TB and the recovery time objective is 45 minutes. Queries are fast. What do you conclude?",
+      options: [
+        "Nothing; query latency is the only signal that matters",
+        "The restore alone takes about 67 minutes, so the recovery objective is already missed",
+        "Add a read replica to make restores faster",
+        "Switch to a key-value store, which has no restore time",
+      ],
+      answer: 1,
+      why: "1,600,000 MB divided by 400 MB/s is 4,000 seconds, about 67 minutes, before WAL replay. The database is too large as one recovery unit even though it is fast. A replica helps failover, not restore from backup.",
+    },
+    {
+      q: "A team designs a DynamoDB table keyed by user id for a profile page. Six months later they need all users in a city sorted by sign-up date. What did they skip?",
+      options: [
+        "Listing future access patterns before designing the key",
+        "Enabling strongly consistent reads",
+        "Choosing a larger instance size",
+        "Adding a cache in front of the table",
+      ],
+      answer: 0,
+      why: "Key-value and wide-column stores answer the queries their keys were designed for and little else. The new query needs a secondary index or a new table and a backfill. Consistency settings and caching do not create a new access path.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [NoSQL design for DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html), AWS documentation. Why access patterns come before schema, and how that differs from relational design.
+- [What Goes Around Comes Around... And Around...](https://db.cs.cmu.edu/papers/2024/whatgoesaround-sigmodrec2024.pdf) (Stonebraker and Pavlo, SIGMOD Record 2024). Twenty years of alternative data models and what the relational model absorbed from each.
+- [Designing Data-Intensive Applications](https://dataintensive.net/) (Kleppmann). The standard book on storage, replication and derived data, and the best single reference for this track.
+- [JSON types](https://www.postgresql.org/docs/current/datatype-json.html), PostgreSQL documentation. How `jsonb` is stored and indexed, and when it beats a separate document store.
+- [pgvector](https://github.com/pgvector/pgvector). Index types, distance operators and the filtering caveat for vector search inside Postgres.
