@@ -1,0 +1,224 @@
+export const reviewed = "2026-12";
+
+At 14:07 checkout starts returning errors to 8% of requests. Four engineers join a call. Two of them start reading logs, one restarts pods to see if it helps, and someone from support asks in three different channels whether it is fixed. At 14:40 nobody can say what has been tried, the restarts have made the graphs harder to read, and customers have heard nothing. The bug turns out to be in a deploy from 13:55 that a rollback would have undone in five minutes.
+
+Most of the time lost in incidents goes to coordination, not to hard technical problems. This lesson gives you the structure that fixes that: when to declare an incident, who does what, the order of work (mitigate first, diagnose later), the mitigations to have ready before you need them, and a postmortem format that changes the system.
+
+## What counts as an incident
+
+An incident is an unplanned event that degrades a service for users, or threatens to, and needs a coordinated response. The Google SRE book offers a practical test: declare one if you need a second team, if the problem is visible to customers, or if it is still unsolved after an hour of focused work. It also argues for declaring early, because standing down a small incident is cheap and starting the process an hour late is not.
+
+Severity sets how many people join and how fast. Define levels by user impact so the on-call engineer can classify in a minute without debate. A typical scale, adapted from PagerDuty's public incident response guide:
+
+| Severity | Criteria | Response |
+| --- | --- | --- |
+| SEV-1 | Most customers cannot use a core function, data loss or exposure, or a sustained SLA breach | Incident commander, all roles, executive and public updates |
+| SEV-2 | A core function is unavailable or badly degraded for many customers | Incident commander, roles as needed, public status updates |
+| SEV-3 | Partial loss of a feature, few customers affected, or a risk of escalating | Owning team during working hours, watch for escalation |
+| SEV-4 | No customer impact yet: one node failed, a batch job is late | A ticket for the owning team |
+
+PagerDuty's guide treats SEV-1 and SEV-2 as major incidents, says to pick the higher level when in doubt, and says that the middle of an incident is not the time to argue about severity. Review it in the postmortem instead.
+
+## Roles: one person coordinates, one person changes production
+
+The structure comes from emergency services' incident command systems and is described in both the Google SRE book's chapter on managing incidents and PagerDuty's guide. The names differ slightly; the separation of duties is the same.
+
+| Role | Owns | Does not |
+| --- | --- | --- |
+| Incident commander (IC) | The overall state, decisions, assigning work, calling for help | Debug or type commands |
+| Operations lead | All changes to production during the incident, and the people making them | Talk to customers |
+| Communications lead | Updates to stakeholders and customers on a fixed cadence | Investigate |
+| Scribe | A timestamped record of observations, decisions and actions | Make decisions |
+
+PagerDuty's guide states plainly that the incident commander is not a resolver: the IC collects proposals and delegates them. The SRE book makes the operations role the only one allowed to change the system, which is what stops the uncoordinated pod restarts in the opening. It also adds a planning role for longer incidents (filing follow-ups, arranging handoffs, tracking temporary changes that must be reverted).
+
+In a small team the first responder is IC until someone else takes over, and one person may hold several roles. The IC holds every role not yet handed out. Handovers are explicit: "you are now IC", acknowledged, and announced in the channel.
+
+<Callout kind="rule">
+The person who knows the system best should usually be operations lead, not IC. Expertise is most useful at the keyboard, and an IC who starts debugging stops coordinating.
+</Callout>
+
+## The flow: detect, triage, mitigate, communicate, resolve
+
+<SequenceDiagram
+  title="A SEV-2 checkout incident, first 45 minutes"
+  actors={["Alerting", "Incident commander", "Ops lead", "Comms lead", "Scribe"]}
+  messages={[
+    { from: "Alerting", to: "Incident commander", label: "page: checkout 5xx at 8%" },
+    { from: "Incident commander", to: "Incident commander", label: "declare SEV-2, open channel" },
+    { from: "Incident commander", to: "Ops lead", label: "you own all prod changes" },
+    { from: "Incident commander", to: "Comms lead", label: "status update every 30 min" },
+    { from: "Incident commander", to: "Scribe", label: "start the timeline" },
+    { from: "Ops lead", to: "Incident commander", label: "deploy at 13:55 matches onset", kind: "reply" },
+    { from: "Incident commander", to: "Ops lead", label: "roll back now, diagnose later" },
+    { from: "Comms lead", to: "Incident commander", label: "first public update posted", kind: "reply" },
+    { from: "Ops lead", to: "Ops lead", label: "rollback to previous build" },
+    { from: "Ops lead", to: "Incident commander", label: "5xx back under 0.1%", kind: "reply" },
+    { note: "Mitigated. Users are served; the root cause is still unknown, and that is fine." },
+    { from: "Incident commander", to: "Comms lead", label: "post monitoring update" },
+    { from: "Scribe", to: "Incident commander", label: "timeline ready", kind: "reply" },
+    { from: "Incident commander", to: "Incident commander", label: "resolve, assign postmortem owner" },
+  ]}
+  caption="The rollback happens before anyone knows why the deploy broke. Diagnosis continues after users stop hurting."
+/>
+
+**Detect.** Ideally an alert on a symptom users feel (error rate, latency against the SLO), not a customer email. How you got paged goes in the postmortem.
+
+**Triage.** Confirm the impact, set the severity, assign roles, open one channel and one incident document. The SRE book calls this the living incident document: messy is fine, but current state goes at the top.
+
+**Mitigate before diagnosing.** The question is "what is the fastest safe action that reduces user impact?", not "what is wrong?". If something changed shortly before the onset, undo it. You can investigate a rolled-back deploy at leisure in staging; you cannot investigate calmly while 8% of checkouts fail.
+
+**Communicate on a cadence.** Every 30 minutes for a SEV-2, even if the update is "no change, next update at 15:15". Silence makes stakeholders open side channels to the responders, which slows the response.
+
+**Resolve.** Impact is over and the system is stable. Temporary changes (a disabled feature, a traffic shift) are listed as follow-ups so they are not forgotten.
+
+**Follow up.** A postmortem, with owners and dates on its actions.
+
+## Mitigations every service should have ready
+
+Each of these is only fast if it was built and rehearsed in advance.
+
+| Mitigation | Use when | Must exist beforehand |
+| --- | --- | --- |
+| Roll back | Onset follows a deploy or config change | One-command rollback; schema changes that tolerate the old code ([expand and contract](/learn/reliability/zero-downtime-migrations)) |
+| Kill switch | One feature or dependency is the cause | A feature flag around it with a tested degraded path |
+| Traffic shift | One zone, region or cell is bad | Capacity elsewhere and a tested way to drain |
+| Load shed | Overload: demand exceeds capacity | Priority classes and a shedding rule at the edge ([load shedding](/learn/distributed/rate-limiting-and-backpressure)) |
+| Scale up | A resource is saturated and more of it helps | Headroom in quotas, a known-good larger size |
+
+Rollback is the most valuable of these, which is why [safe deploys](/learn/reliability/safe-deploys) matter so much to incident response. Note what scaling up cannot fix: if the database is saturated, adding application instances makes it worse.
+
+<Callout kind="production">
+Keep a short "first five minutes" section at the top of every service's runbook: the dashboard, how to roll back, the kill switches and what each one turns off. A runbook nobody can find at 3 a.m. does not exist.
+</Callout>
+
+## The blameless postmortem
+
+A postmortem exists to change the system so this incident, and its whole class, becomes less likely or less harmful. The SRE book recommends writing one after any user-visible outage beyond a threshold, any data loss, any on-call intervention such as a rollback, a long time to resolve, or a monitoring failure. Blameless means it assumes everyone acted reasonably on the information they had, and asks why the system made the mistake easy. "Engineer deployed a bad change" leads to "be more careful". "Nothing between merge and 100% of traffic could catch a config typo" leads to a canary.
+
+Every postmortem needs the same parts. Here is a complete short one:
+
+```text
+Postmortem: checkout errors, 2026-11-18 (SEV-2)          Owner: R. Okafor
+
+Impact     14:07-14:52 UTC (45 min). 8% of checkout requests returned 500.
+           About 2,900 failed checkouts; 61% succeeded on retry. No data lost.
+Detection  SLO burn-rate alert at 14:09, 2 min after onset.
+
+Timeline   13:55 Deploy 4812 reaches 100% (tax rounding refactor)
+           14:07 5xx rises on POST /checkout for carts with discounts
+           14:09 Page; on-call declares SEV-2 at 14:12, becomes IC
+           14:31 Ops lead correlates onset with deploy 4812
+           14:38 Rollback started   14:52 Error rate back to baseline
+
+Contributing factors
+  - Discounted carts hit an unhandled null in the new rounding code.
+  - Tests covered discounts only with fixed-amount coupons.
+  - The deploy went to 100% at once; the canary stage was skipped for
+    "low-risk refactors", which had no definition.
+  - Nobody checked recent deploys until 22 min into the incident.
+
+What went well
+  - Alert fired within 2 minutes. Rollback took 14 minutes, as rehearsed.
+
+Action items
+  1. Remove the canary skip option from the pipeline    J. Diaz  2026-12-02
+  2. Add property tests for discount types in tax code  M. Chen  2026-12-09
+  3. Show the last 3 deploys on the checkout dashboard  R. Okafor 2026-12-02
+  4. Add "check recent changes" to the triage runbook   R. Okafor 2026-11-25
+```
+
+The figures in the example are invented for illustration. Note what it does: impact in numbers, a timeline that shows where the 45 minutes went (22 of them before anyone looked at deploys), several contributing factors rather than one root cause, and actions that change tools and processes, each with one owner and a date. Track action items like any other work. A postmortem whose actions are never done is a story, not a fix.
+
+## Healthy on-call
+
+On-call quality decides incident quality, because a tired engineer paged for the fifth time tonight triages badly.
+
+- **Every page is actionable and urgent.** Page on symptoms tied to SLOs; send everything else to a ticket queue. Review every page weekly and delete or fix alerts that did not need a human. The details are in [SLOs and error budgets](/learn/reliability/slos-and-error-budgets).
+- **Bounded load.** The SRE book estimates an incident takes about 6 hours of work including follow-up, so it sets a ceiling of two incidents per 12-hour shift, and caps on-call at 25% of an engineer's time. It puts the minimum rotation at eight engineers for one site or six per site for two.
+- **Runbooks linked from the alert.** Each alert names its runbook, and the runbook starts with mitigation.
+- **Handoffs.** At shift change, the outgoing engineer writes what is open, what was changed and what to watch. Open incidents are handed over explicitly, never by leaving the call.
+
+## Failure modes
+
+**Everyone debugging, nobody coordinating.** Several people change production at once and nobody knows the state. Fix: an IC who does not type commands, and one operations lead.
+
+**Diagnosis before mitigation.** The team hunts for the root cause while users fail. Fix: ask "what changed?" in the first five minutes and roll it back.
+
+**Communication vacuum.** Stakeholders interrupt responders for updates. Fix: a communications lead and a stated update cadence.
+
+**Severity debates.** Ten minutes spent arguing SEV-2 against SEV-3. Fix: criteria in a table, pick the higher one, settle it in the postmortem.
+
+**Postmortem as blame.** People hide mistakes next time, and the real contributing factors disappear. Fix: blameless language enforced by the reviewer, and actions aimed at systems.
+
+**Action items that rot.** The same incident happens again in six months. Fix: owners, dates and a review of open actions in a regular meeting.
+
+## Checklist
+
+- [ ] Severity levels are defined by user impact, written down and linked from the paging tool.
+- [ ] Every engineer on the rotation knows how to declare an incident and who becomes IC.
+- [ ] Roles are assigned in the first minutes of a SEV-1 or SEV-2, and the IC does not make production changes.
+- [ ] Each service has a tested one-command rollback, kill switches for risky features and a traffic shift procedure.
+- [ ] Every alert that pages is tied to user impact and links to a runbook that starts with mitigation.
+- [ ] Public and internal updates have a stated cadence and an owner.
+- [ ] Postmortems are written for every qualifying incident, and each action has one owner and a date.
+- [ ] Pages per shift are tracked, and noisy alerts are fixed or deleted each week.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Fifteen minutes into an incident, the most senior engineer on the call, who is IC, starts reading stack traces because nobody else knows the payment module. What should happen?",
+      options: [
+        "Let them continue; the expertise matters more than coordination",
+        "Hand IC to someone else and make the senior engineer operations lead",
+        "Escalate the severity so more senior people join",
+        "Pause the incident until the module owner is available",
+      ],
+      answer: 1,
+      why: "The expert is most useful debugging, and an IC who debugs stops tracking state, delegating and communicating. An explicit handover keeps both jobs done. Raising severity adds people without fixing the gap.",
+    },
+    {
+      q: "Error rates jumped 10 minutes after a deploy. The team has a plausible theory and thinks a fix-forward patch could be ready in 20 minutes. What is the better first move?",
+      options: [
+        "Write the patch, since it addresses the cause",
+        "Roll back the deploy now and write the patch afterwards",
+        "Scale up the service to absorb the errors",
+        "Wait for more data to confirm the theory",
+      ],
+      answer: 1,
+      why: "Mitigate before diagnosing: a rehearsed rollback ends user impact in minutes regardless of whether the theory is right. A patch written under pressure may be wrong, and scaling up does not fix a code bug.",
+    },
+    {
+      q: "A postmortem lists one root cause: 'engineer ran the migration against production instead of staging'. One action: 'engineers will double-check the target'. What is wrong with it?",
+      options: [
+        "Nothing; it is concise and names the cause",
+        "It should name the engineer so the team learns from it",
+        "It blames a person and produces an action that changes nothing; it should ask why the tooling made the wrong target easy",
+        "It should be rated a higher severity",
+      ],
+      answer: 2,
+      why: "A blameless postmortem asks why the system allowed the mistake: same credentials for both environments, no confirmation for production targets. Actions like 'be careful' do not change the system, so the incident will recur.",
+    },
+    {
+      q: "Your on-call engineer was paged 14 times last week; 11 pages needed no action. What do you change first?",
+      options: [
+        "Add a second on-call engineer to share the pages",
+        "Raise every alert threshold by 50%",
+        "Review each non-actionable alert, then delete it, move it to a ticket queue or tie it to user impact",
+        "Require acknowledgement within 5 minutes",
+      ],
+      answer: 2,
+      why: "Pages that need no action train people to ignore pages. Fixing each one against user impact removes the noise without hiding real problems. Blanket threshold changes can silence real alerts, and a second person only shares the noise.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Managing Incidents](https://sre.google/sre-book/managing-incidents/), Google SRE book, chapter 14. The incident roles, the living incident document and when to declare.
+- [Postmortem Culture: Learning from Failure](https://sre.google/sre-book/postmortem-culture/), Google SRE book, chapter 15. Triggers for a postmortem and what blameless means in practice.
+- [Being On-Call](https://sre.google/sre-book/being-on-call/), Google SRE book, chapter 11. Load limits, rotation sizes and the case for actionable alerts.
+- [Incident Response guide: different roles](https://docs.pagerduty.com/ops-guides/incident-response-guide/different-roles), PagerDuty. The IC, deputy, scribe, subject matter expert and liaison roles, with what each one does and does not do.
+- [Incident Response guide: severity levels](https://docs.pagerduty.com/ops-guides/incident-response-guide/severity-levels), PagerDuty. A worked severity scale with criteria and examples.

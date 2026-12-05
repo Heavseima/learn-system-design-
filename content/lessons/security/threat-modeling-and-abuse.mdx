@@ -1,0 +1,241 @@
+export const reviewed = "2026-12";
+
+Picture a small invoicing product about to launch. Customers create invoices, upload a logo by pasting its URL, and get paid through a payment provider that calls back with a webhook. A background worker renders each invoice to PDF. The design review covered schema, queue and latency targets. Nobody asked what the logo fetcher can reach, who else can call the webhook, or what happens when someone signs up 5,000 accounts to claim the free tier 5,000 times.
+
+Those questions take about an hour to ask, and the answers change the design while it is still cheap to change. This lesson gives you that hour as a repeatable activity, a worked example on the system above, and the controls for the abuse that is not a classic security bug at all: bots, scrapers, fraud and attackers who use your API exactly as designed.
+
+## Threat modelling is a one-hour design activity
+
+Threat modelling is answering four questions about a design, in the form Adam Shostack set out in *Threat Modeling: Designing for Security* (2014) and that the Threat Modeling Manifesto (2020) adopted:
+
+1. **What are we working on?**
+2. **What can go wrong?**
+3. **What are we going to do about it?**
+4. **Did we do a good enough job?** (the Manifesto's wording adds "enough"; Shostack's own framework repository keeps "a good job")
+
+It needs no special tool and no security team in the room, though inviting one helps. It needs the engineers who know the design, a whiteboard and a time box.
+
+| Minutes | Question | Output |
+| --- | --- | --- |
+| 0 to 15 | What are we working on? | A data-flow diagram with trust boundaries drawn on it |
+| 15 to 40 | What can go wrong? | A list of threats, found by walking STRIDE across each boundary |
+| 40 to 55 | What are we going to do about it? | Each threat ranked, with a mitigation, an owner or an explicit acceptance |
+| 55 to 60 | Did we do a good enough job? | Threats turned into tickets and tests; a date to revisit when the design changes |
+
+The output is not a document for a compliance folder. It is a short table of threats and tickets that lands in the same backlog as the rest of the design.
+
+## Draw the data flow, then walk STRIDE across each boundary
+
+A **trust boundary** is any line where data or control passes between parties that trust each other differently: the internet and your edge, your service and a third party, your application and the cloud control plane, one tenant and another. Most real vulnerabilities sit on a boundary, because that is where one side has to check what the other side sent.
+
+<ArchDiagram
+  title="The invoicing app with its trust boundaries"
+  nodes={[
+    { id: "user", label: "Customer browser", kind: "client", col: 1, row: 2 },
+    { id: "edge", label: "CDN and WAF", kind: "balancer", col: 2, row: 2 },
+    { id: "api", label: "Invoice API", kind: "service", col: 3, row: 2 },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 2 },
+    { id: "queue", label: "Job queue", kind: "queue", col: 3, row: 3 },
+    { id: "worker", label: "PDF worker", kind: "worker", col: 3, row: 4 },
+    { id: "store", label: "Object storage", kind: "storage", col: 4, row: 4 },
+    { id: "meta", label: "Cloud metadata endpoint", kind: "service", col: 4, row: 5, note: "169.254.169.254" },
+    { id: "logo", label: "Any URL on the internet", kind: "external", col: 1, row: 4 },
+    { id: "pay", label: "Payment provider", kind: "external", col: 5, row: 1 },
+  ]}
+  edges={[
+    { from: "user", to: "edge", label: "HTTPS", both: true },
+    { from: "edge", to: "api", label: "HTTPS", both: true },
+    { from: "api", to: "db", label: "SQL", both: true },
+    { from: "api", to: "queue", label: "enqueue", style: "async" },
+    { from: "queue", to: "worker", label: "consume", style: "async" },
+    { from: "worker", to: "store", label: "put PDF" },
+    { from: "worker", to: "logo", label: "fetch logo URL" },
+    { from: "worker", to: "meta", label: "GET", via: "v" },
+    { from: "pay", to: "api", label: "webhook" },
+  ]}
+  groups={[
+    { label: "Internet", col: 1, row: 1, cols: 1, rows: 5 },
+    { label: "Edge", col: 2, row: 1, cols: 1, rows: 5 },
+    { label: "Private network", col: 3, row: 1, cols: 2, rows: 5 },
+    { label: "Third party", col: 5, row: 1, cols: 1, rows: 5 },
+  ]}
+  steps={[
+    { title: "Create an invoice", text: "The request crosses two boundaries, internet to edge and edge to API, before it reaches data. The API authorises the caller against the invoice's owner, then queues a render job.", path: ["user", "edge", "api", "db", "api", "queue", "worker", "store"] },
+    { title: "Payment webhook", text: "A call from outside marks invoices as paid. If the API trusts the body without checking the provider's signature, anyone who learns the URL can mark any invoice paid.", path: ["pay", "api", "db"] },
+    { title: "Logo fetch", text: "The worker fetches a URL the customer typed. That makes a customer-controlled string the destination of a request sent from inside the private network.", path: ["user", "edge", "api", "queue", "worker", "logo"] },
+    { title: "SSRF attempt", text: "The customer pastes the cloud metadata address as the logo URL. A worker that can reach it may hand back credentials for its own cloud role. This is server-side request forgery.", path: ["user", "edge", "api", "queue", "worker", "meta"] },
+  ]}
+  caption="Every arrow that crosses a dashed boundary is a place where one side must check what the other sent."
+/>
+
+Now walk **STRIDE**, the mnemonic introduced at Microsoft by Loren Kohnfelder and Praerit Garg in 1999, across each boundary crossing. Each letter is the violation of one property.
+
+| Threat | Property violated | Question to ask at the boundary |
+| --- | --- | --- |
+| Spoofing | Authenticity | Can a caller claim to be someone it is not? |
+| Tampering | Integrity | Can data be changed in transit or at rest without detection? |
+| Repudiation | Accountability | Could someone deny an action, and could we prove otherwise? |
+| Information disclosure | Confidentiality | Can data reach someone it should not? |
+| Denial of service | Availability | Can one caller exhaust something others need? |
+| Elevation of privilege | Authorisation | Can a caller do something its role does not allow? |
+
+### Rank by likelihood and impact, not by count
+
+Listing every conceivable threat produces a document nobody acts on. Score each one from 1 to 3 for likelihood and for impact and multiply. Fix scores of 6 or more before launch, give 3 and 4 an owner and a date, and record 1 and 2 as accepted. The scores below are the team's judgement for this example, which is the point: the discussion is the value.
+
+| Threat | STRIDE | Boundary | Mitigation | L x I |
+| --- | --- | --- | --- | --- |
+| Logo URL points at the metadata endpoint or an internal admin port | I, E | Internet to worker | Fetch through an egress proxy that blocks private and link-local ranges; minimal worker role | 3 x 3 = 9 |
+| Customer changes the invoice ID in the URL and reads another's invoice | I | Internet to API | Object-level authorisation check on every read and write | 3 x 3 = 9 |
+| Forged webhook marks an invoice paid | S | Third party to API | Verify the provider's HMAC signature and timestamp; confirm the event with the provider's API | 2 x 3 = 6 |
+| Customer disputes a deletion | R | Internet to API | Audit log of state changes with actor and request ID | 2 x 2 = 4 |
+| 1,000-page invoices exhaust the workers | D | Queue to worker | Per-account job quota, page cap, render timeout | 2 x 2 = 4 |
+| PDF altered in storage | T | Worker to storage | Private bucket, write only by the worker role, short-lived signed URLs | 1 x 3 = 3 |
+
+<Callout kind="rule">
+A threat model is finished when every high-ranked threat has a ticket or a test, not when the list is long. Revisit it when a new boundary appears: a new third party, a new user-supplied URL, a new tenant-facing API.
+</Callout>
+
+## Abuse is not a bug, so design for it
+
+STRIDE finds broken checks. Abuse uses working features at a scale or with an intent you did not plan for. OWASP's Automated Threats to Web Applications project catalogues these; the five that hit most products are below, each with the design-level control that limits it.
+
+| Abuse | What it looks like | Design-level control |
+| --- | --- | --- |
+| Credential stuffing and account takeover | Login attempts with username and password pairs from other sites' breaches, spread across many IPs | Rate limit failures per account as well as per IP; check new passwords against breached-password lists (NIST SP 800-63B-4 requires a blocklist); offer passkeys or MFA; notify on new-device sign-in |
+| Scraping and enumeration | Walking sequential IDs; sign-up or password-reset responses that reveal whether an email exists | Unguessable IDs plus authorisation; identical responses for "exists" and "does not exist"; per-identity read quotas and page-size caps |
+| Fake sign-ups and spam | Thousands of accounts from disposable email domains claiming a free tier or posting links | Grant value only after verification; tie free-tier value to something costly to fake (a verified phone or payment method); limits per signal such as email domain and device |
+| Payment and promotion fraud | Card testing with many small authorisations; one person redeeming a first-order promo many times | Limit payment attempts per account, card and IP; use the provider's risk scoring; one promotion per verified identity or payment fingerprint |
+| API abuse and cost attacks | A valid key calling the most expensive endpoint (search, export, an LLM call) as fast as allowed | Quotas measured in cost, not requests; per-key budgets with hard stops; bounded page sizes and timeouts; per-tenant concurrency limits on expensive jobs |
+
+Notice that almost none of these controls are "add a WAF". They are product decisions: when does a new account get something of value, and what does it have to prove first.
+
+## Controls in three layers
+
+No single layer stops abuse. Edge controls are cheap per request but see little context; application controls see identity; detection sees patterns over time.
+
+| Layer | Controls | Stops well | Misses |
+| --- | --- | --- | --- |
+| Edge | WAF managed rules; bot management; volumetric DDoS absorbed by a CDN or scrubbing provider with enough capacity | Floods at the network and transport layers, known attack signatures, crude bots | A logged-in attacker using the API as designed |
+| Application | Rate limits keyed by account, API key and tenant as well as IP; challenges or proof-of-work; progressive friction | Distributed credential stuffing, per-account cost abuse, sign-up bursts | Slow, patient abuse under every limit |
+| Detection | Signals (failed-login ratio, declines per card, cost per account), anomaly thresholds, a human review queue, kill switches | Patterns no single request reveals | Anything you do not log |
+
+**Rate limit by identity, not only by IP.** An attacker with a residential proxy network has thousands of IPs, but each targeted account is one key. Limiting failed logins per account, and per IP as a second key, catches both the distributed attack and the single noisy source. The mechanics of token buckets and where to enforce them are in [rate limiting and backpressure](/learn/distributed/rate-limiting-and-backpressure).
+
+<Lab id="rate-limiter">Fire bursts at the limiter, then imagine each key is an account instead of an IP and see which bursts would get through.</Lab>
+
+**Progressive friction** scales the cost to the risk: allow, then slow down, then challenge (a CAPTCHA or a proof-of-work puzzle), then step up (MFA, verify an email or card), then block. A legitimate user on a new device sees one extra step; a bot running a million attempts sees a wall. Proof-of-work raises the cost of bulk requests while costing one human almost nothing, but it is one layer, never the whole defence.
+
+<Callout kind="production">
+Build kill switches before launch: a flag that turns off the free tier, pauses a promotion or forces a challenge on every sign-up. During an abuse incident the fastest fix is usually switching a feature off, and that is only fast if the switch already exists.
+</Callout>
+
+## The web risks an architect must design against
+
+For the full list of common web application risks, use the current OWASP Top 10. As of late 2026 that is the 2025 edition: A01 Broken Access Control, A02 Security Misconfiguration, A03 Software Supply Chain Failures, A04 Cryptographic Failures, A05 Injection, A06 Insecure Design, A07 Authentication Failures, A08 Software or Data Integrity Failures, A09 Security Logging and Alerting Failures, A10 Mishandling of Exceptional Conditions. In the 2025 edition SSRF no longer has its own entry; it is mapped under A01.
+
+Two of these are shaped by architecture more than by code review.
+
+**Server-side request forgery.** Any feature that fetches a user-supplied URL (logo import, webhooks you send to customer endpoints, link previews, PDF rendering of HTML) lets an attacker choose a destination inside your network. Validating the URL string is not enough, because DNS can resolve to a private address after you checked it. Design it out: send all such fetches through an egress proxy that resolves the name and refuses private, loopback and link-local ranges; run the fetcher in a network segment with no route to internal services; give its role no permissions it does not need; and on AWS require IMDSv2, whose session-token handshake a simple forged GET cannot complete.
+
+**Injection.** SQL, shell, template and LDAP injection all happen where data is concatenated into something that gets interpreted. The design control is to never build interpreted strings from input: parameterised queries everywhere, no shell invocation with user data, and output encoding for the context. The same rule covers text going into an LLM that can call tools; see [prompt injection and data boundaries](/learn/ai-systems/llm-security).
+
+## Security logging that helps an investigation
+
+The first question in any security incident is "what did this identity do, and when?" If the logs cannot answer it, the investigation is guesswork, which is why the 2025 Top 10 names logging and alerting failures as a category.
+
+Record these as structured events, centrally, with synchronised clocks:
+
+- **Authentication:** successes, failures, MFA challenges, password and MFA changes, new-device sign-ins.
+- **Authorisation failures:** every denied access, with the resource and the rule that denied it.
+- **Privileged and administrative actions:** role changes, impersonation, data exports, configuration and feature-flag changes.
+- **Abuse controls firing:** rate limits hit, challenges served, accounts blocked.
+
+Each event carries who (user, service and tenant), what (action and resource), when, from where (IP, device, user agent), the outcome, and a request ID that joins it to traces. It never carries passwords, tokens, session cookies or full card numbers. Ship security events to a store the application cannot modify or delete, and keep them long enough to cover how long breaches take to find, not just your debugging horizon.
+
+## Failure modes
+
+**Threat model as a one-off document.** It was written for the launch review and never updated, so the new webhook integration and the CSV import were never modelled. Tie a threat-model refresh to the design-review template, triggered by any new boundary.
+
+**Rate limits only by IP.** Credential stuffing from a proxy network sends two attempts per IP and never trips a limit. Add per-account and per-credential keys, and alert on the fleet-wide failed-login ratio.
+
+**Account enumeration through helpful messages.** "No account with that email" on login or password reset hands a scraper a membership oracle. Return the same response and timing either way.
+
+**Free value before verification.** Credits or trials granted at sign-up are farmed by scripts. Grant value after the step that is expensive to fake.
+
+**URL validation instead of network control.** An allowlist check on the hostname passes, then DNS rebinding or a redirect sends the fetch to an internal address. Enforce the rule at the egress proxy, after resolution and on every redirect.
+
+**Logs that cannot answer "who".** Events record an internal user ID that rotates, or omit the tenant, or the application can delete its own audit trail. Fix the schema and the storage before you need them.
+
+## Checklist
+
+- [ ] The design has a data-flow diagram with trust boundaries marked, kept with the design doc.
+- [ ] Each boundary crossing has been walked with STRIDE and threats are ranked by likelihood and impact.
+- [ ] Every threat scoring 6 or more has a ticket or a test before launch.
+- [ ] Login, sign-up and password reset are rate limited per account and per IP, and give identical responses whether or not the account exists.
+- [ ] New and changed passwords are checked against a breached-password list.
+- [ ] Free-tier value and promotions are granted only after a verification step.
+- [ ] Expensive endpoints have cost-based quotas and per-tenant concurrency limits.
+- [ ] Every fetch of a user-supplied URL goes through an egress proxy that blocks private and link-local addresses.
+- [ ] Kill switches exist for the free tier, promotions and forced challenges.
+- [ ] Security events are structured, centrally stored outside the application's control, and free of secrets.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Failed logins rise from 2,000 to 400,000 an hour. Each source IP makes about three attempts, and the per-IP limit is 20 a minute. What change most directly limits the attack?",
+      options: [
+        "Lower the per-IP limit to 2 a minute",
+        "Add a failed-attempt limit per targeted account and alert on the fleet-wide failure ratio",
+        "Block the countries the traffic comes from",
+        "Increase the password hashing cost so each attempt is slower",
+      ],
+      answer: 1,
+      why: "The attack is spread across many IPs, so per-IP limits will never trip without also blocking real users. Each targeted account is a stable key, and the global failure ratio exposes the attack as a whole. Geo-blocking is easily evaded by proxies in any country.",
+    },
+    {
+      q: "A feature lets users import a profile picture from a URL. The developer validates that the hostname is not an IP literal and not 'localhost'. What is the remaining risk?",
+      options: [
+        "None, the obvious internal targets are blocked",
+        "Only denial of service from very large images",
+        "A hostname can resolve, or redirect, to a private or metadata address after the check",
+        "Cross-site scripting through the image file name",
+      ],
+      answer: 2,
+      why: "SSRF defences on the string miss DNS names that resolve to internal addresses and redirects to them. The control belongs at an egress proxy that checks the resolved address on every hop.",
+    },
+    {
+      q: "In the threat-model session the team has 40 threats. Time is nearly up. What should leave the room?",
+      options: [
+        "The full list of 40, attached to the design doc for the security team",
+        "Tickets for the handful ranked highest by likelihood and impact, and the rest recorded as accepted or deferred with an owner",
+        "A request for a penetration test before launch",
+        "Mitigations for all 40, so nothing is missed",
+      ],
+      answer: 1,
+      why: "The value is a ranked, owned set of actions. A long unranked list gets no action, and a pen test finds implementation bugs late rather than shaping the design now.",
+    },
+    {
+      q: "A new public API offers 10,000 free calls per day per key. Keys are issued instantly on sign-up with an email address. Within a week, most traffic comes from new keys created in bulk. Which design change addresses the cause?",
+      options: [
+        "Lower the free quota to 1,000 calls",
+        "Put a WAF in front of the API",
+        "Rate limit the API per IP address",
+        "Issue the free quota only after a verification that is costly to fake, and cap keys per verified identity",
+      ],
+      answer: 3,
+      why: "The abuse is the free value granted for nothing, so attackers mint identities. Tying the quota to a costly verification changes their economics. A smaller quota just means more keys, and the WAF sees well-formed requests.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Threat Modeling Manifesto](https://www.threatmodelingmanifesto.org/). The four questions, the values and the patterns and anti-patterns of good threat modelling.
+- [The Four Question Framework](https://shostack.org/files/papers/The_Four_Question_Framework.pdf) (Adam Shostack). Why the framework is four questions and how each one is meant to be answered.
+- [OWASP Top 10:2025](https://top10.owasp.org/2025/). The current list of common web application risks, with mapped weaknesses and prevention advice.
+- [OWASP Automated Threats to Web Applications](https://owasp.org/www-project-automated-threats-to-web-applications/). A taxonomy of bot-driven abuse such as credential stuffing, scraping and card testing.
+- [OWASP Server-Side Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html). Network and application controls for URL-fetching features.
+- [OWASP Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html). Which security events to record, which fields to include and what to keep out.

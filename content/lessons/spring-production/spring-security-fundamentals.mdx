@@ -263,7 +263,7 @@ Start from the order service in [Building REST APIs with Spring MVC](/learn/spri
 
 ```bash
 curl -i localhost:8080/orders/1
-curl -s -u alice:wrong localhost:8080/orders/1
+curl -s -u alice:wrong localhost:8080/orders/1 -w ' %{http_code}\n'
 ```
 
 ```text
@@ -280,25 +280,25 @@ Expires: 0
 X-Frame-Options: DENY
 Content-Type: application/json
 Transfer-Encoding: chunked
-Date: Sat, 05 Dec 2026 17:44:30 GMT
+Date: Sat, 05 Dec 2026 17:49:42 GMT
 
-{"timestamp":"2026-12-05T17:44:30.159Z","status":401,"error":"Unauthorized","path":"/orders/1"}
-{"timestamp":"2026-12-05T17:44:30.377Z","status":401,"error":"Unauthorized","path":"/orders/1"}
+{"timestamp":"2026-12-05T17:49:42.882Z","status":401,"error":"Unauthorized","path":"/orders/1"}
+{"timestamp":"2026-12-05T17:49:43.067Z","status":401,"error":"Unauthorized","path":"/orders/1"} 401
 ```
 
 5. Create an order and read it as alice, then try to delete it as alice and as bob. `-w` prints the status after the body:
 
 ```bash
-curl -s -u alice:alice-pw -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}'
+curl -s -u alice:alice-pw -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}' -w '\n'
 curl -s -u alice:alice-pw localhost:8080/orders/1 -w ' %{http_code}\n'
 curl -s -u alice:alice-pw -X DELETE localhost:8080/orders/1 -w ' %{http_code}\n'
 curl -s -u bob:bob-pw -X DELETE localhost:8080/orders/1 -w ' %{http_code}\n'
 ```
 
 ```text
-{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:44:30.525194907Z"}
-{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:44:30.525194907Z"} 200
-{"timestamp":"2026-12-05T17:44:30.702Z","status":403,"error":"Forbidden","path":"/orders/1"} 403
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:49:43.206166388Z"}
+{"id":1,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"NEW","total":25.00,"createdAt":"2026-12-05T17:49:43.206166388Z"} 200
+{"timestamp":"2026-12-05T17:49:43.379Z","status":403,"error":"Forbidden","path":"/orders/1"} 403
  204
 ```
 

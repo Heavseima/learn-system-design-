@@ -116,10 +116,10 @@ Stability differs by signal and language, so check before you commit. As of Dece
     { id: "app", label: "Checkout + OTel SDK", kind: "service", col: 1, row: 3 },
     { id: "collector", label: "OTel Collector", kind: "worker", col: 2, row: 3, note: "batch, tail sample" },
     { id: "metrics", label: "Metrics store", kind: "database", col: 4, row: 1 },
+    { id: "alerting", label: "Alerting", kind: "service", col: 4, row: 2, note: "burn-rate rules" },
     { id: "traces", label: "Trace store", kind: "database", col: 4, row: 3 },
     { id: "logs", label: "Log store", kind: "storage", col: 4, row: 5 },
-    { id: "alerting", label: "Alerting", kind: "service", col: 5, row: 1, note: "burn-rate rules" },
-    { id: "dash", label: "Dashboards", kind: "client", col: 5, row: 2 },
+    { id: "dash", label: "Dashboards", kind: "client", col: 5, row: 3 },
   ]}
   edges={[
     { from: "app", to: "collector", label: "OTLP" },
@@ -127,7 +127,7 @@ Stability differs by signal and language, so check before you commit. As of Dece
     { from: "collector", to: "traces", label: "spans" },
     { from: "collector", to: "logs", label: "logs", via: "v" },
     { from: "metrics", to: "alerting", label: "rules" },
-    { from: "metrics", to: "dash", label: "query", via: "v", both: true },
+    { from: "metrics", to: "dash", label: "query", both: true },
     { from: "traces", to: "dash", label: "query", both: true },
     { from: "logs", to: "dash", label: "query by trace id", both: true },
   ]}
@@ -225,12 +225,12 @@ Every page should be actionable, urgent and visible to users. If the right respo
     {
       q: "Ten pods each export a p99 latency from a summary. The dashboard averages them and shows 180 ms. One pod with 40% of the traffic has a p99 of 900 ms. What is true of the fleet-wide p99?",
       options: [
-        "It is 180 ms, the average",
         "It cannot be computed from these numbers; export histograms and compute it from summed buckets",
+        "It is 180 ms, the average",
         "It is 900 ms, the maximum",
         "It is the median of the ten values",
       ],
-      answer: 1,
+      answer: 0,
       why: "Percentiles do not average or combine from per-instance values. The true p99 depends on the full distribution, which summed histogram buckets preserve. The maximum is an upper bound, not the answer.",
     },
     {
@@ -248,22 +248,22 @@ Every page should be actionable, urgent and visible to users. If the right respo
       q: "Errors affect 0.05% of requests and you head-sample traces at 1%. Engineers complain they never find a failing trace. What fixes it with the least extra cost?",
       options: [
         "Raise head sampling to 100%",
-        "Tail-sample in the Collector, keeping every trace with an error plus 1% of the rest",
         "Add more log lines to the error path",
+        "Tail-sample in the Collector, keeping every trace with an error plus 1% of the rest",
         "Lower sampling to 0.1% to reduce noise",
       ],
-      answer: 1,
+      answer: 2,
       why: "Tail sampling decides after the outcome is known, so every error trace is kept while successes stay at 1%. Sampling everything works but multiplies storage by 100 for traces you mostly do not need.",
     },
     {
       q: "Which alert should page the on-call engineer?",
       options: [
         "CPU above 85% on any pod for 5 minutes",
-        "The checkout error budget burning at 14.4 times over both the last hour and the last 5 minutes",
         "A pod restarted",
         "Disk usage above 70% on the log store",
+        "The checkout error budget burning at 14.4 times over both the last hour and the last 5 minutes",
       ],
-      answer: 1,
+      answer: 3,
       why: "Only the burn-rate alert says users are being hurt fast enough to matter. The others are causes that may never affect a user; they belong on dashboards or in tickets.",
     },
   ]}

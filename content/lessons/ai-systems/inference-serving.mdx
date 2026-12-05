@@ -1,0 +1,284 @@
+export const reviewed = "2026-12";
+
+Your contract-review feature sends every uploaded contract to a hosted model API. A new customer, a bank, signs on the condition that documents never leave your cloud account. At the same time finance notices that the feature's token bill has grown every month for a year, with traffic that is flat across the working day. Someone proposes running an open-weights model on your own GPUs.
+
+That can be the right call, and it can also turn a line item into a team. A GPU inference fleet behaves unlike your other services: memory, not CPU, sets its capacity; it slows down under load before it fails; and a new replica can take minutes to become useful.
+
+This lesson gives you the sizing arithmetic, the levers that actually move throughput, and how to admit, scale and roll out a self-hosted model.
+
+## Decide whether to host at all
+
+There are four honest reasons to self-host, and cost is only one of them.
+
+| Reason | Self-hosting helps when | Calling an API still wins when |
+| --- | --- | --- |
+| Data constraints | Contracts or regulation require data to stay in your account or region | The provider offers a deployment in your account or region that satisfies the same terms |
+| Latency control | You need a predictable time to first token next to your service, with no shared queue | Your latency budget is seconds, not tens of milliseconds |
+| Customisation | You serve fine-tuned weights, many adapters or a model nobody hosts | Prompting and retrieval already meet your quality bar |
+| Sustained volume | Traffic is high and flat, so GPUs stay busy | Traffic is spiky or small, so you pay for idle GPUs |
+
+For cost, compare the API price with your own cost per million tokens. The formula is the one to keep; the numbers below are illustrative assumptions, not quotes:
+
+```text
+self-hosted cost per million tokens
+  = hourly GPU node price / (tokens per second * 3,600 * utilisation) * 1,000,000
+
+Assume a node at $4.00 an hour that sustains 3,000 tokens per second
+(prompt plus output) at your latency target, measured in your own load test.
+
+At 40% average utilisation: 4 / (3,000 * 3,600 * 0.40) * 1e6 = $0.93 per million
+At 70% average utilisation: 4 / (3,000 * 3,600 * 0.70) * 1e6 = $0.53 per million
+```
+
+Against an assumed API price of $1.00 per million tokens for a comparable model, the GPUs win only when they stay busy. Then add the costs the formula hides: at least two nodes for redundancy even at night (2 x $4 x 720 hours = $5,760 a month under these assumptions), engineers to run them, evaluation work for every model upgrade, and capacity bought for peak. Utilisation is the variable that decides the answer, and it is the one teams most often guess.
+
+<Callout kind="decision">
+If cost is the only reason, measure tokens per second for your own prompts on one rented node before committing, and plug your real traffic curve into the utilisation term. If data residency is the reason, check first whether a provider deployment inside your account meets it; that is usually cheaper than owning a fleet.
+</Callout>
+
+## Memory sets your capacity
+
+A GPU running a model holds two things in memory: the weights, and the key-value (KV) cache, which stores attention keys and values for every token of every sequence in flight so they are not recomputed at each step.
+
+Weights are parameters times bytes per parameter. The KV cache grows with every token of every concurrent sequence:
+
+```text
+KV bytes per token = 2 (key and value) * layers * KV heads * head dim * bytes per value
+
+Assume a model of about 8 billion parameters with grouped-query attention:
+  32 layers, 8 KV heads, head dim 128, 16-bit values (2 bytes)
+  (read the real values from the model's config file)
+
+KV per token   = 2 * 32 * 8 * 128 * 2       = 131,072 bytes = 128 KiB
+Weights        = 8e9 * 2 bytes              = 16 GB
+
+Assume an 80 GB GPU and about 6 GB for activations and runtime overhead:
+KV budget      = 80 - 16 - 6                = 58 GB, about 59,000 MiB
+
+One 8,192-token sequence = 8,192 * 128 KiB  = 1 GiB   -> about 58 sequences
+One 2,000-token sequence = 2,000 * 128 KiB  = 250 MiB -> about 237 sequences
+```
+
+Two lessons fall out. Concurrency depends on how long your sequences really are, so measure the distribution of prompt plus output length. And a model of about 70 billion parameters at 16 bits is 140 GB of weights, which does not fit on one 80 GB GPU at all: you either split it across GPUs with tensor parallelism or quantise it.
+
+### Why generation is memory-bandwidth-bound
+
+Producing one token means reading every weight from GPU memory once. Assume memory bandwidth of 3 TB/s:
+
+```text
+16 GB of weights / 3 TB/s = about 5.3 ms per decode step
+                          -> at most about 190 tokens per second for one sequence
+```
+
+The arithmetic units are mostly idle during that step. Batching is what fills them: one read of the weights serves every sequence in the batch, so a batch of 64 produces about 64 tokens per step for a modest increase in step time. That holds until the KV cache reads, which grow with the batch, or compute become the limit. This one fact explains most of serving: throughput comes from concurrency, and concurrency is bounded by KV cache memory.
+
+## Two phases and the metrics they produce
+
+Every request runs in two phases.
+
+- **Prefill** processes the whole prompt in parallel and writes its KV cache. It is compute-bound, and its length sets the **time to first token** (TTFT).
+- **Decode** generates one token per step per sequence. It is memory-bandwidth-bound, and it sets the **inter-token latency**, the gap between streamed tokens.
+
+A long prompt arriving on a busy server competes with every in-flight decode, which is why one 30,000-token document can make everyone else's stream stutter.
+
+| Metric | What it tells you | vLLM metric (late 2026 docs) |
+| --- | --- | --- |
+| Time to first token | Queueing plus prefill; what users feel as "is it working" | `vllm:time_to_first_token_seconds` |
+| Inter-token latency | Decode speed under the current batch | `vllm:inter_token_latency_seconds` |
+| Output tokens per second, fleet-wide | Throughput, the number your cost depends on | derived from token counters |
+| Requests waiting | Demand the server cannot yet admit | `vllm:num_requests_waiting` |
+| KV cache usage | How close you are to preemption | `vllm:kv_cache_usage_perc` |
+
+Throughput and per-request speed trade against each other. A bigger batch raises fleet tokens per second and slows each stream. Set targets for both, for example a p95 TTFT and a p95 inter-token latency, and find the concurrency at which you still meet them. That concurrency, not peak throughput, is your capacity per replica.
+
+## Continuous batching is the main lever
+
+Static batching collects requests, runs them together and returns when the longest one finishes. Short requests wait for long ones and freed slots sit empty.
+
+Continuous batching schedules at each model step instead. The Orca paper (Yu et al., OSDI 2022) introduced this iteration-level scheduling: after every step, finished sequences leave the batch and waiting ones join. The open-source servers you are likely to evaluate, such as vLLM and SGLang, all do it.
+
+vLLM, as described in its documentation in late 2026, combines this with three mechanisms worth knowing by name:
+
+- **PagedAttention** (Kwon et al., SOSP 2023) stores the KV cache in fixed-size blocks allocated as a sequence grows, like virtual memory pages, so the server does not reserve memory for the maximum length of every request.
+- **Chunked prefill** is on by default where supported. The scheduler places pending decodes first, then fills the remaining token budget (`max_num_batched_tokens`) with prompt chunks. A smaller budget favours inter-token latency, a larger one favours TTFT. `max_num_seqs` caps concurrent sequences.
+- **Preemption.** When the KV cache runs out, vLLM evicts sequences and recomputes them later. The documentation's advice for frequent preemption is fewer concurrent sequences or more GPUs. Alert on preemptions: they mean latency is about to degrade.
+
+Hugging Face's Text Generation Inference also implements continuous batching, but its documentation states it is in maintenance mode as of late 2026, so weigh that for a new deployment.
+
+### The other levers
+
+| Lever | Effect | Cost |
+| --- | --- | --- |
+| Continuous batching | Several times the throughput of static batching | Nothing extra; use a server that has it |
+| Higher concurrency per replica | More tokens per second per GPU | Slower streams; preemption when KV runs out |
+| Quantisation (8-bit, 4-bit weights; quantised KV cache) | Smaller weights and KV, more concurrency, faster decode | Possible quality loss that varies by model and task; must be evaluated |
+| Prefix caching | Skips prefill for a shared prompt prefix | Memory for cached blocks; only exact prefixes hit |
+| Tensor parallelism | Fits larger models, lowers per-token latency | GPU-to-GPU traffic; a fault takes out the whole group |
+| More replicas | Linear capacity and redundancy | Linear GPU cost; slow to add |
+
+Quantisation deserves a warning. vLLM supports several schemes, including AWQ, GPTQ and 8-bit floating point through its quantisation integrations. Published results for one model do not transfer to your task: run your own [evals](/learn/ai-systems/evals-and-llm-observability) before and after, especially on long inputs and structured output.
+
+Prefix caching works on full KV blocks: vLLM hashes each block together with every token before it, so a single changed token early in the prompt invalidates everything after it. Put stable content (system prompt, tool definitions, shared documents) first and per-request content last. In multi-tenant serving, vLLM documents a per-request `cache_salt` that limits cache reuse to requests with the same salt, which keeps tenants from sharing cached prefixes with each other. The API-side equivalent is covered in [cost and latency](/learn/ai-systems/llm-cost-and-latency).
+
+## Admit, route and scale on tokens
+
+Requests to a model differ in cost by a factor of hundreds. A rate limit of 100 requests per second means nothing when one request is 200 tokens and the next is 50,000. Admission control and scaling must count tokens.
+
+<ArchDiagram
+  title="An inference fleet absorbing a burst"
+  nodes={[
+    { id: "apps", label: "Product services", kind: "client", col: 1, row: 2 },
+    { id: "gw", label: "Model gateway", kind: "gateway", col: 2, row: 2, note: "token budgets" },
+    { id: "router", label: "Router and queue", kind: "queue", col: 3, row: 2, note: "deadline-aware" },
+    { id: "a", label: "Model server A", kind: "model", col: 4, row: 1 },
+    { id: "b", label: "Model server B", kind: "model", col: 4, row: 2 },
+    { id: "c", label: "Model server C", kind: "model", col: 4, row: 3, note: "starting" },
+    { id: "weights", label: "Weight cache", kind: "storage", col: 5, row: 3, note: "local NVMe" },
+    { id: "scaler", label: "Autoscaler", kind: "worker", col: 3, row: 4 },
+  ]}
+  edges={[
+    { from: "apps", to: "gw", label: "request", both: true },
+    { from: "gw", to: "router", label: "admit", both: true },
+    { from: "router", to: "a", label: "least loaded", via: "v", both: true },
+    { from: "router", to: "b", label: "route", both: true },
+    { from: "router", to: "c", label: "after ready", via: "v", both: true },
+    { from: "router", to: "scaler", label: "queue depth", style: "async" },
+    { from: "scaler", to: "c", label: "add replica" },
+    { from: "c", to: "weights", label: "load" },
+  ]}
+  steps={[
+    { title: "Steady state", text: "The gateway charges each request's input plus max_tokens against the tenant's budget. The router sends it to the server with the most free KV cache.", path: ["apps", "gw", "router", "b"] },
+    { title: "Over budget", text: "A batch job submits ten times its usual volume. The gateway rejects it with 429 and Retry-After before it reaches a GPU, so interactive traffic keeps its latency.", path: ["apps", "gw"] },
+    { title: "Burst scales out", text: "Waiting requests and in-flight tokens rise past target. The autoscaler adds a replica long before CPU would have moved.", path: ["router", "scaler", "c"] },
+    { title: "Cold start", text: "The new server loads weights from a local cache, warms up and only then passes readiness. Until it does, the queue and the existing replicas carry the burst.", path: ["c", "weights"] },
+  ]}
+  caption="Capacity is added in minutes, so the gateway and queue must hold the line in the meantime."
+/>
+
+**Admission.** Estimate each request as input tokens plus `max_tokens`, charge it against per-tenant token budgets at the [model gateway](/learn/ai-systems/model-gateway), and give each request a deadline. If the projected wait in the queue exceeds the deadline, reject it now with a 429 rather than serve it late. Separate interactive and batch traffic into different priorities or different pools.
+
+**Routing.** Route by load the server reports (waiting requests, KV cache usage), not round robin, because request costs vary so widely. Routing requests that share a prefix to the same replica raises prefix cache hits, at the price of less even load.
+
+**Autoscaling.** CPU is the wrong signal: the process is GPU-bound and CPU stays low while the queue grows. GPU utilisation is also weak, because it reads high long before you run out of headroom. Scale on requests waiting or tokens in flight per replica, which lead latency instead of lagging it, as covered in [autoscaling](/learn/scaling/autoscaling-and-serverless).
+
+### Cold starts make scale to zero expensive
+
+A new replica has to get a GPU node, pull a container image, load the weights into GPU memory, and warm up. The weight load alone is size over bandwidth:
+
+```text
+Assume weights are read at 1 GB/s from network storage.
+16 GB model   -> 16 s
+140 GB model  -> 140 s, before node provisioning, image pull and warm-up
+```
+
+Add the time to provision a GPU node if none is idle, which you should measure in your own cloud account, and a cold replica takes minutes. Scale to zero is fine for internal tools and batch work that can wait. For interactive traffic keep a warm floor of replicas, cache weights on local disk, and scale early on queue depth rather than late on latency.
+
+<Callout kind="production">
+Test a cold start end to end before launch: delete a replica under load and time it from scheduling to first successful request. Teams that skip this find out during their first traffic spike that their scaling policy reacts in seconds and their capacity arrives in minutes.
+</Callout>
+
+## Many models, adapters and new versions
+
+**Several full models** each need their own weights and KV memory, so a fleet of five models is five fleets. Consolidate rarely used ones, or send their traffic to an API.
+
+**LoRA adapters** are the cheap form of many models: small low-rank weight deltas on top of one shared base model. vLLM serves them with `--enable-lora` and `--lora-modules`, and a request picks an adapter by naming it in the `model` field. Requests for different adapters can share a batch. Each loaded adapter costs memory, `--max-lora-rank` should match your largest adapter, and adapters only work with the exact base model they were trained on.
+
+**Rolling out a new model version** is a deploy with a quality dimension that error rates will not show.
+
+1. Run the offline eval suite, plus a load test to confirm TTFT, inter-token latency and tokens per second at your target concurrency.
+2. Shadow: copy a sample of production requests to the new version and discard its responses. Compare latency and score sampled outputs with your evals. This doubles GPU cost for the sampled traffic.
+3. Canary: send a small percentage of real traffic through the router, watch latency, error rate, output-format failures and user signals, and widen in steps.
+4. Keep the old version warm until the new one has carried full traffic for a while. Rollback is a router weight change, but only if the old replicas are still loaded.
+
+The mechanics match [progressive delivery](/learn/reliability/safe-deploys); the difference is that the canary metric must include a quality check.
+
+## Failure modes
+
+**Preemption storm.** Concurrency is set from average sequence length, then a batch of long documents arrives and the KV cache fills. Symptom: rising preemption counts and latency spikes for everyone. Fix: cap `max_num_seqs` from long-tail lengths, cap input size, and alert on KV cache usage.
+
+**Scaling on CPU.** The autoscaler never fires because CPU sits at 15%. Symptom: queue time grows to tens of seconds with no new replicas. Fix: scale on waiting requests or in-flight tokens.
+
+**Head-of-line prefill.** One huge prompt stalls decodes on its server. Symptom: streams pause mid-response. Fix: chunked prefill with a sensible token budget, input caps, or a separate pool for long documents.
+
+**Silent quality regression from quantisation.** Throughput improves, and two weeks later a customer reports broken JSON. Fix: evals on structured output and long inputs as a gate for any precision change.
+
+**Cold start under burst.** Scale-out takes minutes and requests time out meanwhile. Fix: warm floor, local weight cache, queue deadlines and shedding at the gateway.
+
+**Adapter and base mismatch.** A base model upgrade ships and every adapter produces nonsense. Fix: version adapters against their base and retrain or re-evaluate them before the base changes.
+
+## Checklist
+
+- [ ] The reason to self-host is written down, and the cost comparison uses measured tokens per second and a real utilisation curve.
+- [ ] Weights plus KV cache per concurrent sequence are sized from the model's config and your length distribution.
+- [ ] TTFT and inter-token latency targets are set, and per-replica capacity is the concurrency that meets both.
+- [ ] Admission counts tokens per tenant at the gateway, with deadlines and 429 plus Retry-After.
+- [ ] Autoscaling uses waiting requests or in-flight tokens, with a warm minimum for interactive traffic.
+- [ ] A cold start has been timed end to end, and weights load from a local cache.
+- [ ] Preemptions, KV cache usage and queue time are on a dashboard with alerts.
+- [ ] Any quantisation or model change passes the eval suite, including structured-output cases.
+- [ ] New versions go through shadow and canary with a quality metric, and the old version stays warm for rollback.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "An 8B model at 16 bits uses 128 KiB of KV cache per token. After weights and overhead, 40 GiB is left for KV cache. Requests average 4,000 tokens of prompt plus output. About how many can run concurrently?",
+      options: ["About 20", "About 80", "About 320", "About 1,250"],
+      answer: 1,
+      why: "4,000 tokens times 128 KiB is about 500 MiB per sequence; 40 GiB divided by 500 MiB is about 80. Sizing for the prompt alone, or for an average much shorter than the real one, gives the larger wrong answers and preemption in production.",
+    },
+    {
+      q: "Your inference fleet's queue time climbs to 20 seconds during a launch, but the autoscaler adds nothing. Its target is 70% CPU, and CPU reads 18%. What do you change?",
+      options: [
+        "Lower the CPU target to 15%",
+        "Scale on waiting requests or in-flight tokens per replica",
+        "Scale on GPU utilisation at 50%",
+        "Increase max_num_seqs so each replica takes more requests",
+      ],
+      answer: 1,
+      why: "The servers are GPU-bound, so CPU does not track load. GPU utilisation reads high well before headroom runs out, so it scales too early or flaps. Raising max_num_seqs trades the queue for preemption.",
+    },
+    {
+      q: "After enabling 4-bit weight quantisation, throughput per GPU rises and latency falls. What must happen before it reaches all traffic?",
+      options: [
+        "Nothing, because published benchmarks show small quality loss for this model",
+        "Run your task evals, including structured-output and long-input cases, and canary with a quality metric",
+        "Check that GPU memory use fell",
+        "Increase the temperature to compensate",
+      ],
+      answer: 1,
+      why: "Quality loss from quantisation depends on the model and the task, and it often shows in format adherence and long contexts first. Memory and latency improving tell you nothing about correctness.",
+    },
+    {
+      q: "Interactive chat traffic needs a p95 time to first token under 2 seconds. Someone proposes scale to zero overnight to save GPU cost. Loading weights takes 140 seconds on a new node. What is the sound decision?",
+      options: [
+        "Scale to zero; the first user each morning waits a little",
+        "Keep a warm minimum for the interactive pool and scale batch pools to zero",
+        "Scale to zero but set a 3-minute client timeout",
+        "Move interactive traffic to CPU at night",
+      ],
+      answer: 1,
+      why: "Every request that arrives while capacity is zero waits minutes, far beyond the 2-second target. Batch work can tolerate that wait, so it can scale to zero.",
+    },
+    {
+      q: "Your system prompt and tool definitions are 6,000 tokens, followed by the user's message. A teammate adds the current timestamp to the first line of the system prompt. What happens to prefix caching?",
+      options: [
+        "Nothing, because the timestamp is short",
+        "Only the first block misses",
+        "Every request misses the cache for the whole prompt, so prefill cost returns",
+        "The cache hit rate improves because prompts are more unique",
+      ],
+      answer: 2,
+      why: "Each cached block's hash includes every token before it, so a change at the start invalidates every block after it. Put changing content at the end.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180) (Kwon et al., SOSP 2023). Why KV cache fragmentation limits batch size and how block-based allocation fixes it; the paper behind vLLM.
+- [Orca: A Distributed Serving System for Transformer-Based Generative Models](https://www.usenix.org/conference/osdi22/presentation/yu) (Yu et al., OSDI 2022). The origin of iteration-level scheduling, the idea behind continuous batching.
+- [Optimization and tuning](https://docs.vllm.ai/en/latest/configuration/optimization.html), vLLM documentation. Preemption, chunked prefill, `max_num_batched_tokens` and parallelism settings.
+- [Automatic prefix caching](https://docs.vllm.ai/en/latest/design/prefix_caching.html), vLLM documentation. How block hashing decides cache hits, and cache isolation with `cache_salt`.
+- [LoRA adapters](https://docs.vllm.ai/en/latest/features/lora.html), vLLM documentation. Serving many adapters on one base model, and selecting them per request.

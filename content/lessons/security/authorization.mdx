@@ -1,0 +1,247 @@
+export const reviewed = "2026-12";
+
+A support ticket arrives on a Friday: a customer opened `/invoices/48213`, changed the last digit, and was looking at another company's invoice. Every request in the log carried a valid session. The login system worked perfectly. The handler loaded the invoice by id and never asked whether it belonged to the caller.
+
+That bug is not exotic. Broken access control is A01 in the OWASP Top 10 for 2025, and OWASP reports that 100% of the applications in its dataset had some form of it. This lesson gives you the question every request must answer, the three models for answering it, where to put the checks so one missed line does not leak data, and how to prove with tests that it holds.
+
+## The question every request must answer
+
+Authorization is one function: **may this principal perform this action on this resource**, given the context? The principal comes from [authentication](/learn/security/authentication). The action is what the endpoint does (`invoice.read`, `invoice.refund`). The resource is the specific object, invoice 48214 owned by tenant B, not the type "invoices".
+
+The common failure is answering a smaller question. "Is the user signed in?" and "does the user have the billing role?" are both about the principal only. The insecure direct object reference (IDOR) is what happens when nobody asks about the resource.
+
+<SequenceDiagram
+  title="An insecure direct object reference, and the fix"
+  actors={["Alice (tenant A)", "Invoice API", "Database"]}
+  messages={[
+    { from: "Alice (tenant A)", to: "Invoice API", label: "GET /invoices/48213" },
+    { from: "Invoice API", to: "Database", label: "select where id = 48213" },
+    { from: "Database", to: "Invoice API", label: "invoice of tenant A", kind: "reply" },
+    { from: "Invoice API", to: "Alice (tenant A)", label: "200 her own invoice", kind: "reply" },
+    { note: "Alice edits the id in the URL. Her session is still valid." },
+    { from: "Alice (tenant A)", to: "Invoice API", label: "GET /invoices/48214" },
+    { from: "Invoice API", to: "Database", label: "select where id = 48214" },
+    { from: "Database", to: "Invoice API", label: "invoice of tenant B", kind: "reply" },
+    { from: "Invoice API", to: "Alice (tenant A)", label: "200 tenant B's invoice", kind: "fail" },
+    { note: "Fix: scope the lookup to the caller's tenant and check the action." },
+    { from: "Invoice API", to: "Database", label: "where id = 48214 and tenant = A" },
+    { from: "Database", to: "Invoice API", label: "no rows", kind: "reply" },
+    { from: "Invoice API", to: "Alice (tenant A)", label: "404 not found", kind: "reply" },
+  ]}
+  caption="Authenticated is not authorized. The id in the URL is input, and input says nothing about ownership."
+/>
+
+Random ids such as UUIDs make guessing harder but fix nothing: ids leak through shared links, logs and exports. The OWASP IDOR Prevention Cheat Sheet is clear that the defence is an access check on every object, not an unguessable name. Returning 404 rather than 403 for an object the caller cannot see is a reasonable choice, because it does not confirm the id exists.
+
+## Choosing a model: roles, attributes or relationships
+
+The check needs data to decide with. Three models dominate, and real systems mix them.
+
+| Model | Decides with | Fits when | Where it strains |
+| --- | --- | --- | --- |
+| Role-based (RBAC) | User has role, role has permissions | A few stable job functions per tenant: admin, billing, viewer | Per-object sharing; roles multiply into "billing-viewer-EU" |
+| Attribute-based (ABAC) | Rules over attributes of user, resource and context | Policies like "same department, during business hours, amount under limit" | Hard to answer "who can see this?"; rules sprawl without tooling |
+| Relationship-based (ReBAC) | A graph of who relates to what | Documents, folders, teams and sharing, as in a drive or a design tool | Needs a store and a consistency story for the graph |
+
+**RBAC** is the right start for most B2B products: a role per user per tenant, a fixed map from role to permissions in code. **ABAC** earns its place when decisions depend on properties of the resource or the request (region, classification, amount). **ReBAC** fits when users share individual objects and permissions inherit through containment: a viewer of a folder can view the documents in it.
+
+Google's Zanzibar paper (Pang et al., USENIX ATC 2019) is the reference design for ReBAC. Permissions are stored as relation tuples of the form `object#relation@user`, for example `doc:readme#viewer@user:alice`, where the user may itself be a set such as `group:eng#member`. A per-namespace configuration holds rewrite rules, so that every editor is also a viewer and a document's viewers include its parent folder's viewers, without storing those tuples. The paper also names the "new enemy" problem: if Alice removes Bob from a document and then adds new content, a check evaluated against the old permissions must not show Bob the new content. Zanzibar solves it with consistency tokens it calls zookies, which clients store with the content and pass back on checks. The paper reports trillions of access control lists, millions of authorization requests per second, 95th-percentile latency under 10 ms and availability above 99.999% over three years.
+
+<Callout kind="decision">
+Start with RBAC per tenant and a single authorization function. Add attribute conditions to that function when a rule needs resource properties. Move to a relationship store only when per-object sharing and inheritance are a product feature, because then the graph is the permission model and deserves its own system.
+</Callout>
+
+## Enforce in layers, with the data layer as the backstop
+
+One check in one place is necessary. It is not sufficient, because a new endpoint written in a hurry will forget to call it. Put checks at three depths, each doing what it is positioned to do.
+
+<ArchDiagram
+  title="Authorization at three depths"
+  nodes={[
+    { id: "client", label: "Client", kind: "client", col: 1, row: 2 },
+    { id: "gw", label: "API gateway", kind: "gateway", col: 2, row: 2, note: "token, scope" },
+    { id: "svc", label: "Invoice service", kind: "service", col: 3, row: 2 },
+    { id: "pdp", label: "Policy decision point", kind: "service", col: 3, row: 1, note: "default deny" },
+    { id: "db", label: "Postgres", kind: "database", col: 4, row: 2, note: "row-level security" },
+    { id: "audit", label: "Decision log", kind: "storage", col: 3, row: 3 },
+  ]}
+  edges={[
+    { from: "client", to: "gw", label: "request", both: true },
+    { from: "gw", to: "svc", label: "forward", both: true },
+    { from: "svc", to: "pdp", label: "may I?", both: true },
+    { from: "svc", to: "db", label: "query", both: true },
+    { from: "svc", to: "audit", label: "decision", style: "async" },
+  ]}
+  steps={[
+    { title: "Allowed", text: "The gateway checks the token is valid and carries the invoices:read scope. The service asks the policy point whether this user may read invoice 48213, gets allow, runs a tenant-scoped query and logs the decision.", path: ["client", "gw", "svc", "pdp", "svc", "db", "svc", "audit"] },
+    { title: "Denied by policy", text: "Bob has a valid token and the right scope, but he is a viewer and asked to refund. The policy point returns deny, the service answers 403 and logs who was refused what.", path: ["client", "gw", "svc", "pdp", "svc", "audit"] },
+    { title: "Cross-tenant, stopped", text: "A new handler forgot the policy call and queried by id alone. The connection carries tenant A from the token, so row-level security filters tenant B's row out and the handler returns 404.", path: ["client", "gw", "svc", "db"] },
+  ]}
+  caption="The gateway rejects the obviously wrong cheaply, the service makes the real decision, and the database makes a forgotten check fail closed."
+/>
+
+| Layer | What it checks | What it cannot know |
+| --- | --- | --- |
+| Gateway | Token validity, audience, scope for the route, coarse role | Who owns invoice 48214 |
+| Service | The full question: principal, action, this resource, context | Nothing it cannot load; this is where the decision lives |
+| Data layer | The row belongs to the caller's tenant (query scoping, row-level security) | Roles and actions within the tenant |
+
+The data layer check is narrow on purpose. It enforces one invariant, tenant isolation, that must never fail, and turns a missed check in code into an empty result instead of a leak. The [multi-tenancy lesson](/learn/security/multi-tenancy) shows the Postgres policy and how to set the tenant per transaction.
+
+## One decision point instead of checks in every handler
+
+Scattered checks (`if user.role == "admin"` in forty handlers) drift. One handler checks the role, another checks ownership, a third checks neither, and nobody can answer an auditor's "who can refund an invoice?" without reading all forty.
+
+Centralise the decision in a **policy decision point** (PDP) and keep each handler as a thin **policy enforcement point** that asks and obeys. The PDP can be a module in your service or a separate engine. In code the shape is one call before any side effect:
+
+```ts
+async function refundInvoice(ctx: RequestContext, invoiceId: string) {
+  const invoice = await invoices.findInTenant(ctx.tenantId, invoiceId);
+  if (!invoice) throw new NotFound();
+
+  const decision = await authz.check({
+    principal: ctx.principal,            // from the verified token, never the body
+    action: "invoice.refund",
+    resource: { type: "invoice", id: invoice.id, tenantId: invoice.tenantId,
+                amountCents: invoice.amountCents },
+  });
+  audit.record(ctx, "invoice.refund", invoice.id, decision);
+  if (!decision.allowed) throw new Forbidden();
+
+  return payments.refund(invoice);
+}
+```
+
+Policy-as-code engines make the PDP a separate, testable artefact. The Open Policy Agent documentation describes OPA as decoupling policy decisions from enforcement: your service sends structured input as JSON, a policy written in OPA's Rego language evaluates it, and OPA returns a decision. Cedar, a policy language whose documentation is at cedarpolicy.com, writes rules as `permit` and `forbid` statements over principal, action, resource and context; a request is denied unless some `permit` matches, and any matching `forbid` overrides every `permit`. With either, policies live in version control, get reviewed like code and can be unit tested apart from the service.
+
+<Callout kind="production">
+A separate engine adds a network hop to every request. Run it as a sidecar or library next to the service, keep the data it needs (roles, relationships) close to it, and decide whether it fails open or closed when it is unreachable. For authorization the answer is closed.
+</Callout>
+
+## What belongs in a token
+
+Three words get confused in design reviews, and the confusion ends up in tokens.
+
+| Term | Means | Who grants it | Belongs in the token? |
+| --- | --- | --- | --- |
+| Scope | What the user let this client do on their behalf (`invoices:read`) | The user, at OAuth consent | Yes; it caps the client |
+| Role | A named bundle of permissions for a user in a tenant | A tenant admin | Coarse roles only, if they change rarely |
+| Permission | A specific action on a specific resource | Derived at request time from roles, attributes and relationships | No |
+
+A scope is a ceiling on the client, not a grant to the user: a token with `invoices:write` held by a viewer still cannot write, because the user lacks the permission. The effective right is the intersection.
+
+Keep fine-grained, fast-changing state out of tokens for two reasons. Size: a user who can see 5,000 projects with 36-character UUIDs would carry 180,000 characters of ids before any encoding, far more than belongs in a request header. Staleness: claims are frozen until the token expires, so a removed permission keeps working for the token's lifetime. Put identity, tenant, scopes and at most a coarse role in the token, and look up the rest at decision time.
+
+## Deny by default, audit decisions, test the negatives
+
+**Deny by default.** The PDP returns deny when no rule matches, when data is missing and when it errors. New endpoints start inaccessible until a policy names them. The OWASP Authorization Cheat Sheet lists deny by default and validating permissions on every request among its core recommendations.
+
+**Audit decisions, including allows on sensitive actions.** Record principal, action, resource, decision and the policy version. That log answers "who looked at this record" during an incident and shows probing: one principal collecting hundreds of 404s on sequential ids is an IDOR scan.
+
+**Test the negatives.** Most test suites prove that the owner can read their invoice. The tests that catch IDOR prove that everybody else cannot. Write them as a matrix: for each endpoint, a user from another tenant, a user in the same tenant without the permission, and an unauthenticated caller, each expecting 404, 403 or 401.
+
+```ts
+test.each(endpoints)("%s rejects a caller from another tenant", async (ep) => {
+  const res = await ep.call({ as: tenantB.admin, resourceId: tenantA.invoiceId });
+  expect([403, 404]).toContain(res.status);
+});
+```
+
+Generate the endpoint list from the router so a new route without a negative test fails the build.
+
+## Failure modes
+
+**Insecure direct object reference.** A handler loads by id without checking ownership. Scope every lookup to the caller's tenant, check the action through the PDP, and back it with row-level security.
+
+**Function-level gaps.** The UI hides the admin button, but the admin endpoint checks only that the caller is signed in. Authorize the action on the server for every route; hiding controls is not access control.
+
+**Trusting client-supplied identity.** A `tenantId` or `role` field in the request body or a header that the gateway does not strip is taken at face value. Derive principal and tenant only from the verified token or session.
+
+**Stale permissions in tokens.** A removed role keeps working for hours because it is a claim in a long-lived token. Keep permissions out of tokens and look them up at decision time.
+
+**Fail-open on PDP errors.** A timeout to the policy engine is treated as allow to protect availability. Fail closed, and give the PDP the redundancy of any tier-one dependency.
+
+**Role explosion.** Every customer exception becomes a new role until there are more roles than users. Add attribute conditions or relationships instead of roles named after customers.
+
+## Checklist
+
+- [ ] Every endpoint passes principal, action and the specific resource to one authorization function.
+- [ ] The decision point denies when no rule matches, when data is missing and on error.
+- [ ] Principal and tenant come only from the verified token or session, never from request parameters.
+- [ ] Every lookup by id is scoped to the caller's tenant, with row-level security as a backstop.
+- [ ] Tokens carry identity, tenant, scopes and at most a coarse role, never per-object permissions.
+- [ ] The gateway enforces scope per route; the service enforces resource-level policy.
+- [ ] Decisions on sensitive actions are logged with principal, action, resource and policy version.
+- [ ] Each endpoint has negative tests for another tenant, a same-tenant user without permission and no credentials.
+- [ ] Policies are in version control, reviewed and unit tested.
+
+## Check yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A team proposes switching invoice ids from sequential integers to UUIDs to close an IDOR report. What do you tell them?",
+      options: [
+        "That fixes it, because UUIDs cannot be guessed",
+        "Do it, and also add an ownership check on every lookup, because ids leak through links, logs and exports",
+        "Use base64-encoded integers instead, which are shorter",
+        "Rate-limit the endpoint so enumeration is too slow to matter",
+      ],
+      answer: 1,
+      why: "Unguessable ids reduce enumeration but any id a user obtains another way still works. The fix is checking that the caller may access that object; rate limits only slow the scan.",
+    },
+    {
+      q: "A user's access token carries the scope invoices:write. The user's role in their tenant is viewer. They call PUT /invoices/9. What should happen?",
+      options: [
+        "Allow, because the token's scope covers writes",
+        "Allow if the gateway approves the scope",
+        "Deny, because the effective right is the intersection of the client's scope and the user's permissions",
+        "Ask the user to re-consent with a narrower scope",
+      ],
+      answer: 2,
+      why: "Scopes cap what the client may do on the user's behalf; they do not grant the user anything. The service must still check the user's permission on invoice 9, which a viewer lacks.",
+    },
+    {
+      q: "Your product lets users share individual folders with people outside their team, and documents inherit the folder's sharing. Which model fits best?",
+      options: [
+        "RBAC with a role per folder",
+        "Relationship-based access control with inheritance from folder to document",
+        "ABAC with a department attribute",
+        "Scopes in the access token listing every shared folder",
+      ],
+      answer: 1,
+      why: "Per-object sharing with inheritance through containment is what relationship tuples and rewrite rules model directly. A role per folder explodes, and listing folders in tokens grows without bound and goes stale.",
+    },
+    {
+      q: "A new endpoint shipped without a call to the authorization function. Postgres row-level security keyed on the session's tenant is enabled on the table. A user from tenant A requests a tenant B record by id. What happens?",
+      options: [
+        "The record is returned, because the application skipped the check",
+        "The query errors and the user gets a 500",
+        "Row-level security filters the row out, so the handler finds nothing and returns 404",
+        "The gateway blocks the request because it sees a cross-tenant id",
+      ],
+      answer: 2,
+      why: "The data-layer policy enforces the tenant invariant regardless of application code, so the missing check fails closed. The gateway cannot know which tenant owns a record id.",
+    },
+    {
+      q: "During a latency incident the policy engine times out on 2% of checks. An engineer suggests treating timeouts as allow until it recovers. What is the right call?",
+      options: [
+        "Agree for read endpoints only",
+        "Agree, since 98% of checks still run",
+        "Refuse: fail closed, and fix the engine's capacity and placement",
+        "Cache every decision for 24 hours instead",
+      ],
+      answer: 2,
+      why: "Fail-open turns an availability incident into a data exposure for whatever those 2% of requests touched. Fail closed and treat the engine as a tier-one dependency. Long decision caches recreate the stale-permission problem.",
+    },
+  ]}
+/>
+
+## Further reading
+
+- [OWASP Top 10:2025, A01 Broken Access Control](https://top10.owasp.org/2025/A01_2025-Broken_Access_Control/). Why it ranks first, the mapped weaknesses and the prevention list.
+- [Zanzibar: Google's Consistent, Global Authorization System](https://www.usenix.org/conference/atc19/presentation/pang) (Pang et al., USENIX ATC 2019). Relation tuples, rewrite rules, zookies and the new enemy problem.
+- [OWASP Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html). Deny by default, checks on every request and testing advice.
+- [OWASP Insecure Direct Object Reference Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html). Why unguessable ids are not a fix and what is.
+- [Open Policy Agent documentation](https://www.openpolicyagent.org/docs). Decoupling decisions from enforcement with Rego policies.
+- [Cedar documentation](https://docs.cedarpolicy.com/). Permit and forbid semantics, schemas and policy validation.

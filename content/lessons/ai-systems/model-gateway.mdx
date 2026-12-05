@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Six product teams call two model providers. Each team has its own API key in its own environment variables, its own retry loop and its own idea of a timeout. Then three things happen in one month. Finance asks which feature spent most of the bill, and nobody can say. A provider has a bad hour, and each team discovers it separately, two of them by retrying so hard that they exhaust the organisation's shared rate limit for everyone. And a debug log line ships a full prompt, customer email included, to a logging vendor nobody approved for that data.
 
-Each fix on its own is small. Done six times in six codebases, none of them gets done well. A model gateway is the one service every model call passes through, so these decisions are made once and enforced everywhere. This lesson covers what belongs in it, how it routes and falls back, how it enforces limits measured in tokens, and how to decide between building one and running an existing one.
+Each fix is small, but done six times in six codebases, none gets done well. A model gateway is the one service every model call passes through, so these decisions are made once and enforced everywhere. This lesson covers what belongs in it, how it routes, falls back and enforces limits in tokens, and whether to build or run one.
 
 ## What the gateway owns
 
@@ -44,7 +44,7 @@ The gateway is a reverse proxy with opinions about model traffic. Callers send a
   caption="Callers never hold a provider key and never pick a provider; the quota check happens before any provider sees the request."
 />
 
-The gateway is now on the path of every model call, so it is a tier-one service. Run several stateless instances behind a load balancer, keep its own added latency to a few milliseconds by keeping quota checks in an in-memory store, and decide in advance whether it fails open or closed when the quota store is unreachable.
+The gateway is now on the path of every model call, so it is a tier-one service: several stateless instances across zones, quota checks in an in-memory store so it adds milliseconds rather than seconds, and a decided behaviour for when that store is unreachable.
 
 ## Routing strategies and what each needs from evals
 
@@ -56,7 +56,6 @@ Routing decides which model serves a request. Every strategy other than the firs
 | Cheap-first cascade | Try a small model; escalate to a large one when a check fails (low confidence, failed validation) | Evidence that the escalation check catches the bad answers, not just that average quality holds | The small model's confident wrong answers pass the check and are never escalated |
 | Classifier routing | A cheap classifier labels the request as simple or hard and picks the model | The classifier's accuracy measured on labelled traffic | Misrouted hard requests get a weak answer with no second chance |
 | Latency-based | Send to whichever eligible deployment or provider is currently fastest | That every model in the pool passes the same task evals | Quality varies with load; a fast model that fails evals should never be in the pool |
-| Weighted split | Send a percentage to a new model or prompt version | Online metrics and evals sliced by route, to compare | Small slices take days to show a difference |
 
 <Callout kind="decision">
 Start with static routing per task. Add a cascade only when you can show, on labelled data, how often the escalation check misses a bad small-model answer. A cascade that saves 60% of cost and silently degrades 5% of answers is a decision someone should make knowingly, not a side effect of a config change.
@@ -116,9 +115,9 @@ An overloaded provider plus aggressive retries is a self-inflicted outage. Every
 
 **Key isolation.** Provider keys live in a secret store and are loaded only by the gateway. Each calling service gets its own internal key, mapped to a tenant, a feature, the routes it may use and its quotas. Revoking one service's key does not touch any other, and a leaked internal key is useless outside your network. Rotate provider keys on a schedule; with one holder, rotation is a config change, not a six-team project.
 
-**Audit logging.** Write one structured record per call: caller key, tenant, feature, route, provider, model version, prompt template version, input and output token counts, cached tokens, cost, latency to first token and total, status and fallback taken. That record answers the finance question and most incident questions, and it contains no user content.
+**Audit logging.** Write one structured record per call: caller key, tenant, feature, route, provider, model version, prompt version, input, output and cached token counts, cost, latency to first token and total, status and fallback taken. That record answers the finance question and most incident questions, and holds no user content.
 
-**Content logging is a separate decision.** Prompts and responses are what you need to debug quality, and they contain whatever your users typed. Store them separately from the metadata, with redaction of known patterns (emails, card numbers, tokens) applied before storage, a short retention period, access limited and itself logged, and deletion that follows your [privacy and retention rules](/learn/security/privacy-and-data-lifecycle). Sample if you do not need everything. Redaction is pattern matching and will miss things, so treat the content store as sensitive even after it.
+**Content logging is a separate decision.** Prompts and responses are what you need to debug quality, and they contain whatever your users typed. Store them apart from the metadata, redact known patterns (emails, card numbers, credentials) before storage, keep them briefly, restrict and log access, and delete them under your [privacy and retention rules](/learn/security/privacy-and-data-lifecycle). Redaction is pattern matching and will miss things, so the content store stays sensitive even after it.
 
 ## Build or run one
 
@@ -134,11 +133,9 @@ Gateways come in a handful of categories. As of late 2026 the feature lists move
 
 Two documented examples show the shape. LiteLLM's proxy documents per-caller virtual keys with budgets, spend tracking per key and team, and load balancing, fallbacks and retries. Envoy AI Gateway documents token-based rate limiting keyed on user and model, and provider fallback by backend priority. Neither is a recommendation; both show that the core features are commodity.
 
-Build your own only when the policy is the product: unusual tenant hierarchies, routing tied to your own eval results, or data-residency rules no product supports. Even then, start from an existing proxy and extend it. For a full design of a multi-tenant gateway, see the [LLM gateway case study](/case-studies/llm-gateway).
+Build your own only when the policy is the product, such as unusual tenant hierarchies or residency rules no product supports, and even then start from an existing proxy. For a full design of a multi-tenant gateway, see the [LLM gateway case study](/case-studies/llm-gateway).
 
 ## Failure modes
-
-**Gateway as single point of failure.** Every model feature goes down with it. Run it stateless with several instances across zones, and keep the hot path free of slow dependencies.
 
 **Quota store outage.** The counters are unreachable. Decide fail-open (allow, with local per-instance limits as a backstop) or fail-closed (reject) per route before it happens, and alert on it.
 
