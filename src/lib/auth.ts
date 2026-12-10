@@ -33,10 +33,24 @@ function baseURL(): BetterAuthOptions["baseURL"] {
   return undefined;
 }
 
+/*
+ * On Vercel, also trust the origin of the host the request arrived on. Vercel
+ * only routes this project's own domains to the app, and a page on another
+ * site cannot change the Host a browser sends, so "Origin equals Host" is the
+ * same-origin check. This covers every domain attached to the project,
+ * whichever one VERCEL_PROJECT_PRODUCTION_URL happens to name.
+ */
+function sameHostOrigin(request?: Request): string[] {
+  if (!process.env.VERCEL || !request) return [];
+  const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
+  return host ? [`https://${host}`] : [];
+}
+
 function createAuth() {
   return betterAuth({
     appName: site.name,
     baseURL: baseURL(),
+    trustedOrigins: async (request) => sameHostOrigin(request),
     secret: process.env.BETTER_AUTH_SECRET,
     // transaction: true so user + credential account are written atomically.
     database: drizzleAdapter(getNodeDb(), { provider: "pg", schema: authSchema, transaction: true }),
