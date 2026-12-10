@@ -9,9 +9,8 @@
 
 .fleetScroll { overflow-x: auto; }
 .fleetScroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+/* Drawn at full size up to 520px wide; a wider fleet shrinks to that and then scrolls inside its own box on a phone. */
 .fleet { display: block; max-width: 100%; height: auto; }
-/* A wide fleet keeps legible boxes and scrolls inside its own box on a phone. */
-.fleet[data-wide="true"] { min-width: 520px; }
 .box { fill: var(--color-paper-2); stroke: var(--color-rule-strong); stroke-width: 1; }
 .used { fill: var(--series-1); }
 .target { fill: none; stroke: var(--color-warning); stroke-width: 1.5; stroke-dasharray: 4 3; }

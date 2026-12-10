@@ -149,10 +149,10 @@ export default function AvailabilityLab() {
                 )}
                 <div className={styles.actions}>
                   <Button size="sm" variant="quiet" disabled={i === 0} onClick={() => move(i, -1)} aria-label={`Move up: ${row.name}`}>
-                    Move up
+                    Up
                   </Button>
                   <Button size="sm" variant="quiet" disabled={i === rows.length - 1} onClick={() => move(i, 1)} aria-label={`Move down: ${row.name}`}>
-                    Move down
+                    Down
                   </Button>
                   <Button size="sm" variant="quiet" onClick={() => setRows((current) => current.filter((r) => r.id !== row.id))} aria-label={`Remove: ${row.name}`}>
                     Remove
@@ -245,7 +245,7 @@ export default function AvailabilityLab() {
                   <tr key={row.id}>
                     <td>
                       {row.name}
-                      {i === chain.weakest && <span className={styles.yes}> weakest</span>}
+                      {i === chain.weakest && <span className={styles.weak}> weakest</span>}
                     </td>
                     <td className={table.num}>{formatPercent(row.availability)}%</td>
                     <td className={table.num}>

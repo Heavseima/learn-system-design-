@@ -100,14 +100,18 @@ export function LineChart({ title, series, xLabel, yLabel, xFormat = compact, yF
             </text>
           </g>
         ))}
-        {markers.map((marker) => (
-          <g key={marker.label}>
-            <path className={styles.reference} d={`M${sx(marker.x)} ${M.top} V${H - M.bottom}`} />
-            <text className={styles.referenceLabel} x={sx(marker.x) + 5} y={M.top + 10}>
-              {marker.label}
-            </text>
-          </g>
-        ))}
+        {markers.map((marker) => {
+          // A marker near the right edge puts its label on its left, so the label is not cut off by the frame.
+          const flip = sx(marker.x) > M.left + innerW * 0.8;
+          return (
+            <g key={marker.label}>
+              <path className={styles.reference} d={`M${sx(marker.x)} ${M.top} V${H - M.bottom}`} />
+              <text className={styles.referenceLabel} x={sx(marker.x) + (flip ? -5 : 5)} y={M.top + 10} textAnchor={flip ? "end" : "start"}>
+                {marker.label}
+              </text>
+            </g>
+          );
+        })}
         {series.map((s, i) => (
           <path
             key={s.name}

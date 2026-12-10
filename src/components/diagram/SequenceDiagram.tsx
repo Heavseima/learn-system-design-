@@ -80,9 +80,9 @@ export function SequenceDiagram({ title, actors, messages, caption }: SequenceDi
             const dir = Math.sign(to - from);
             const end = kind === "fail" ? to - dir * 14 : to - dir * 2;
             return (
-              <g key={i} className={styles.edge}>
+              <g key={i} className={styles.edge} data-kind={kind}>
                 <path className={dashed} d={`M${from} ${y} H${end}`} markerEnd={kind === "fail" ? undefined : `url(#${kind === "async" ? open : solid})`} />
-                {kind === "fail" && <path d={`M${end - 5} ${y - 5} L${end + 5} ${y + 5} M${end - 5} ${y + 5} L${end + 5} ${y - 5}`} />}
+                {kind === "fail" && <path className={styles.cross} d={`M${end - 5} ${y - 5} L${end + 5} ${y + 5} M${end - 5} ${y + 5} L${end + 5} ${y - 5}`} />}
                 <text className={styles.edgeLabel} x={(from + to) / 2} y={y - 7} textAnchor="middle">
                   {message.label}
                 </text>

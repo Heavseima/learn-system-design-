@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { Reader } from "@/components/lesson";
+import { Neighbours, Reader } from "@/components/lesson";
 import { getSheet, sheets } from "@/content/catalog";
 import { loadSheet } from "@/lib/content";
 
@@ -18,6 +18,9 @@ async function SheetContent({ params }: Pick<PageProps<"/reference/[sheet]">, "p
   if (!sheet) notFound();
   const mod = loadSheet(sheet.slug);
   const Content = mod?.default;
+  const at = sheets.indexOf(sheet);
+  const prev = sheets[at - 1];
+  const next = sheets[at + 1];
   return (
     <Reader
       id={`sheet:${sheet.slug}`}
@@ -26,6 +29,12 @@ async function SheetContent({ params }: Pick<PageProps<"/reference/[sheet]">, "p
       crumbs={[{ href: "/reference", label: "Reference" }, { label: "Sheet" }]}
       facts={mod?.reviewed ? [{ label: "Last reviewed", value: mod.reviewed }] : []}
       completable={false}
+      after={
+        <Neighbours
+          prev={prev && { href: `/reference/${prev.slug}`, title: prev.title }}
+          next={next && { href: `/reference/${next.slug}`, title: next.title }}
+        />
+      }
     >
       {Content ? <Content /> : null}
     </Reader>

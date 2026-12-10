@@ -228,10 +228,16 @@ interface OutlineItem {
 /** The lesson list of the current track, with a progress mark per lesson. Collapsed behind a button on narrow screens. */
 export function Outline({ title, href, items, current }: { title: string; href: string; items: OutlineItem[]; current: string }) {
   const [open, setOpen] = useState(false);
+  const position = items.findIndex((item) => item.id === current);
   return (
     <nav className={styles.outline} aria-label={title}>
       <button type="button" className={styles.outlineToggle} aria-expanded={open} aria-controls="track-outline" onClick={() => setOpen(!open)}>
         Lessons in this track
+        {position >= 0 && (
+          <span className={styles.toggleNote}>
+            {position + 1} of {items.length}
+          </span>
+        )}
       </button>
       <div id="track-outline" className={styles.outlineBody} data-open={open}>
         {/* Not a heading: it sits before the page's h1, and the nav is already named by aria-label. */}
@@ -253,23 +259,76 @@ export function Outline({ title, href, items, current }: { title: string; href: 
   );
 }
 
-/** "On this page": built from the article's h2 headings after mount. */
+/**
+ * "On this page": built from the article's h2 headings after mount. Marks the
+ * section being read and keeps that entry in view inside the side column. On
+ * narrow screens it folds behind a button, like the outline.
+ */
 export function Toc({ target }: { target: string }) {
   const [heads, setHeads] = useState<{ id: string; text: string }[]>([]);
+  const [active, setActive] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const list = useRef<HTMLUListElement>(null);
+
   useEffect(() => {
     const nodes = document.querySelectorAll<HTMLHeadingElement>(`#${target} h2[id]`);
     // Reading the rendered headings is a one-off sync from the DOM after mount.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setHeads(Array.from(nodes, (node) => ({ id: node.id, text: node.textContent ?? "" })));
   }, [target]);
+
+  // The current section is the last heading above a line a third of the way down the screen.
+  useEffect(() => {
+    if (heads.length < 2) return;
+    const nodes = heads.map((head) => document.getElementById(head.id)).filter((node): node is HTMLElement => node !== null);
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const line = window.innerHeight / 3;
+      let current: string | null = null;
+      for (const node of nodes) {
+        if (node.getBoundingClientRect().top <= line) current = node.id;
+        else break;
+      }
+      // At the very bottom the last section is the one being read, however short it is.
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) current = nodes.at(-1)?.id ?? current;
+      setActive(current);
+    };
+    const schedule = () => {
+      if (!frame) frame = window.requestAnimationFrame(update);
+    };
+    update();
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    return () => {
+      window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [heads]);
+
+  // Keep the marked entry visible when the side column scrolls inside itself.
+  useEffect(() => {
+    const link = active ? list.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(active)}"]`) : null;
+    const box = link?.closest<HTMLElement>("[data-scrollbox]");
+    if (!link || !box || box.scrollHeight <= box.clientHeight) return;
+    const top = link.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    if (top < 0 || top + link.offsetHeight > box.clientHeight) box.scrollTop += top - box.clientHeight / 2;
+  }, [active]);
+
   if (heads.length < 2) return null;
   return (
     <nav className={styles.toc} aria-label="On this page">
+      <button type="button" className={styles.outlineToggle} aria-expanded={open} aria-controls="toc-list" onClick={() => setOpen(!open)}>
+        On this page
+      </button>
       <p className={styles.tocTitle}>On this page</p>
-      <ul className={styles.tocList}>
+      <ul id="toc-list" ref={list} className={styles.tocList} data-open={open}>
         {heads.map((head) => (
           <li key={head.id}>
-            <a href={`#${head.id}`}>{head.text}</a>
+            <a href={`#${head.id}`} data-id={head.id} aria-current={active === head.id ? "location" : undefined} onClick={() => setOpen(false)}>
+              {head.text}
+            </a>
           </li>
         ))}
       </ul>

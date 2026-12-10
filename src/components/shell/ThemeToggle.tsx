@@ -1,8 +1,8 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
-import { Button } from "@/components/ui";
-import { THEME_STORAGE_KEY, type Theme } from "./theme";
+import { useEffect, useSyncExternalStore } from "react";
+import { applySavedTheme, THEME_STORAGE_KEY, type Theme } from "./theme";
+import styles from "./shell.module.css";
 
 const listeners = new Set<() => void>();
 
@@ -25,13 +25,24 @@ function setTheme(theme: Theme) {
   listeners.forEach((listener) => listener());
 }
 
-/** Switches between the light and dark themes. */
+/**
+ * Switches between the light and dark themes: a labelled on/off switch, so the
+ * state reads at a glance. The knob's position comes from data-theme on <html>
+ * in CSS, not from React state, so it is right from first paint.
+ */
 export function ThemeToggle() {
   const theme = useSyncExternalStore<Theme>(subscribe, read, () => "light");
   const dark = theme === "dark";
+  // Normally the boot script set the theme before paint; this covers documents React rendered on the client.
+  useEffect(() => {
+    if (document.documentElement.dataset.theme) return;
+    applySavedTheme();
+    listeners.forEach((listener) => listener());
+  }, []);
   return (
-    <Button variant="quiet" size="sm" pressed={dark} onClick={() => setTheme(dark ? "light" : "dark")} title="Switch between the light and dark themes">
-      Dark mode
-    </Button>
+    <button type="button" role="switch" aria-checked={dark} className={styles.themeSwitch} onClick={() => setTheme(dark ? "light" : "dark")}>
+      Dark theme
+      <span className={styles.switchTrack} aria-hidden="true" />
+    </button>
   );
 }

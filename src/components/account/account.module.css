@@ -65,3 +65,9 @@
 .resetText { margin: 0; font-size: var(--text-sm); color: var(--color-ink-2); max-inline-size: 60ch; }
 .resetActions { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
 .skeletonStack { display: grid; gap: var(--space-md); }
+
+/* On a phone the cell strip wraps tighter so the Done column stays on screen. */
+@media (max-width: 40rem) {
+  .cells { min-inline-size: 0; max-inline-size: 6.5rem; }
+  .trackNo { display: block; margin-inline-end: 0; }
+}

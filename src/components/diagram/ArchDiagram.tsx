@@ -104,6 +104,10 @@ function NodeMark({ node, dim }: { node: DiagramNode; dim: boolean }) {
   );
 }
 
+function startUnlessReduced(element: SVGAnimationElement | null) {
+  if (element && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) element.beginElement();
+}
+
 /**
  * A declarative architecture drawing with optional step-through paths.
  * Rendered on the server as plain SVG; the steps are progressive enhancement.
@@ -216,16 +220,10 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
 
           {travel.length > 1 && (
             // One pass along the path, skipped entirely under reduced motion (see diagram.module.css).
-            <rect key={active} className={styles.packet} x={-5} y={-5} width={10} height={10}>
-              <animateMotion
-                ref={(element: SVGAnimationElement | null) => {
-                  if (element && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) element.beginElement();
-                }}
-                dur={`${Math.min(2.4, 0.5 + travel.length * 0.25)}s`}
-                begin="indefinite"
-                fill="freeze"
-                path={toPath(travel)}
-              />
+            // It fades out on arrival instead of parking on top of the last node's label.
+            <rect key={active} className={styles.packet} x={-5} y={-5} width={10} height={10} opacity={0}>
+              <animateMotion ref={startUnlessReduced} dur={`${Math.min(2.4, 0.5 + travel.length * 0.25)}s`} begin="indefinite" fill="freeze" path={toPath(travel)} />
+              <animate ref={startUnlessReduced} attributeName="opacity" values="1;1;0" keyTimes="0;0.85;1" dur={`${Math.min(2.4, 0.5 + travel.length * 0.25)}s`} begin="indefinite" fill="freeze" />
             </rect>
           )}
         </svg>

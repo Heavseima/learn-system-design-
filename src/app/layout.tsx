@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
 import { site } from "@/lib/site";
-import { themeBootScript } from "@/components/shell/theme";
+import { ThemeScript } from "@/components/shell/ThemeScript";
 import "./globals.css";
 
 const plexSans = IBM_Plex_Sans({ weight: ["400", "500", "600"], subsets: ["latin"], variable: "--ff-plex-sans", display: "swap" });
@@ -22,11 +22,11 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       className={`${plexSans.variable} ${plexMono.variable}`}
       suppressHydrationWarning
     >
-      <body>
+      <head>
         {/* Applies the theme before first paint so the page never flashes the other ground. */}
-        <script dangerouslySetInnerHTML={{ __html: themeBootScript }} />
-        {children}
-      </body>
+        <ThemeScript />
+      </head>
+      <body>{children}</body>
     </html>
   );
 }

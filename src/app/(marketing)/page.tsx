@@ -4,6 +4,7 @@ import { SequenceDiagram } from "@/components/diagram/SequenceDiagram";
 import { Quiz } from "@/components/lesson/client";
 import { ButtonLink, table } from "@/components/ui";
 import { caseStudies, exercises, labs, sheets } from "@/content/catalog";
+import type { PathId } from "@/content/types";
 import { allLessons, getLesson, lessonHref, paths, tracks, tracksIn } from "@/content/curriculum";
 import { HeroDrawing } from "./HeroDrawing";
 import { countWord, lessonChecklist, lessonFailures, lessonPolicies, lessonQuestion, lessonRef, lessonSequence } from "./landing-content";
@@ -17,10 +18,12 @@ export const metadata: Metadata = {
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-const PATH_NOTE = {
-  design: "Trade-offs and failure modes",
-  build: "Code you run",
-} as const;
+/** One line per path, so the two build paths do not repeat each other. */
+const PATH_NOTE: Record<PathId, string> = {
+  "system-design": "Trade-offs and failure modes",
+  "spring-boot": "Services you write and run",
+  devops: "Pipelines and clusters you operate",
+};
 
 export default function HomePage() {
   const sample = getLesson(lessonRef.track, lessonRef.slug);
@@ -169,7 +172,7 @@ export default function HomePage() {
               return (
                 <div key={path.id} className={styles.elevation} data-path={path.id}>
                   <h3>{path.title}</h3>
-                  <p className={styles.pathNote}>{PATH_NOTE[path.anatomy]}</p>
+                  <p className={styles.pathNote}>{PATH_NOTE[path.id]}</p>
                   <ol className={styles.trackList}>
                     {own.map((track) => (
                       <li key={track.id}>

@@ -36,3 +36,4 @@
 .source { font-size: var(--text-xs); color: var(--color-muted); }
 .source a { color: var(--color-accent); }
 .yes { font-weight: 600; color: var(--color-success); }
+.weak { font-weight: 600; color: var(--color-danger); }

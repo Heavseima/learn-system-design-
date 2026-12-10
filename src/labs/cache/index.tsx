@@ -235,7 +235,7 @@ export default function CacheLab() {
             {TICK_LEGEND.map((item) => (
               <li key={item.kind}>
                 <svg className={styles.swatch} viewBox="0 0 10 24" width="10" height="24" aria-hidden="true">
-                  <path className={styles.tick} data-kind={item.kind} d={`M5 24 v-${Math.min(24, KIND_H[item.kind])}`} />
+                  <path className={styles.tick} data-kind={item.kind} d={`M5 24 v-${Math.min(24, Math.max(12, KIND_H[item.kind]))}`} />
                 </svg>
                 {item.label}
               </li>

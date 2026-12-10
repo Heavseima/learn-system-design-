@@ -72,7 +72,7 @@ export function Reader({ id, title, summary, crumbs, facts, outline, children, a
     <ContentProvider id={id}>
       {completable && children !== null && <TrackVisit />}
       <div className={`container ${styles.reader}`} data-path={path}>
-        <div className={styles.side}>
+        <div className={styles.side} data-scrollbox="">
           {outline}
           {children !== null && <Toc target={articleId} />}
         </div>

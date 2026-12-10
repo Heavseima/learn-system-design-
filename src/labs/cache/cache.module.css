@@ -1,8 +1,8 @@
 /* Cache simulator: what the cache holds by popularity, and the stampede timeline. */
 .scroll { overflow-x: auto; }
 .scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
-/* Below 480px the labels would shrink past legibility, so the drawing scrolls inside its box. */
-.drawing { display: block; width: 100%; min-width: 480px; height: auto; }
+/* Below 600px the labels would shrink past legibility, so the drawing scrolls inside its box. */
+.drawing { display: block; width: 100%; min-width: 600px; height: auto; }
 
 .frame { fill: none; stroke: var(--color-rule); stroke-width: 1; }
 .demand { fill: var(--color-paper-2); stroke: var(--color-rule-strong); stroke-width: 1; }

@@ -19,15 +19,17 @@ function Fleet({ inputs, result }: { inputs: CapacityInputs; result: CapacityRes
   const gap = 10;
   const left = 8;
   const top = 8;
-  const width = left + cols * (boxW + gap) + 150;
-  const height = top + rows * (boxH + 30) + 4;
+  // The key sits under the boxes, not beside them, so a small fleet fits a phone at full size.
+  const width = Math.max(left + cols * (boxW + gap), 240);
+  const keyY = top + rows * (boxH + 30) + 12;
+  const height = keyY + (perBox > 1 ? 22 : 4);
   const used = Math.min(1, result.peakUtilisation);
   const per = result.servers > 0 ? result.peakRps / result.servers : 0;
   const summary = `${group(result.servers)} servers, each taking ${group(per)} of its ${group(inputs.rpsPerServer)} req/s at peak, ${percent(result.peakUtilisation)} busy against a target of ${percent(inputs.targetUtilisation)}.`;
 
   return (
     <div className={styles.fleetScroll} tabIndex={0} role="group" aria-label="Fleet drawing, scrolls sideways on narrow screens">
-      <svg className={styles.fleet} data-wide={cols >= 8} width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={summary}>
+      <svg className={styles.fleet} style={{ minWidth: Math.min(width, 520) }} width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={summary}>
         {Array.from({ length: drawn }, (_, i) => {
           const col = i % PER_ROW;
           const row = Math.floor(i / PER_ROW);
@@ -51,14 +53,11 @@ function Fleet({ inputs, result }: { inputs: CapacityInputs; result: CapacityRes
             No traffic, no servers.
           </text>
         )}
-        <text className={styles.label} x={left + cols * (boxW + gap) + 8} y={top + 14}>
-          Fill: peak load
-        </text>
-        <text className={styles.label} x={left + cols * (boxW + gap) + 8} y={top + 32}>
-          Dashes: target
+        <text className={styles.label} x={left} y={keyY}>
+          Fill: peak load. Dashes: target.
         </text>
         {perBox > 1 && (
-          <text className={styles.label} x={left + cols * (boxW + gap) + 8} y={top + 50}>
+          <text className={styles.label} x={left} y={keyY + 18}>
             1 box = {perBox} servers
           </text>
         )}

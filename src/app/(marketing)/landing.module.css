@@ -7,20 +7,22 @@
 /* Nav: a floating rounded bar. */
 .navWrap { position: sticky; top: 0; z-index: var(--z-sticky-nav); padding-block: var(--space-sm); }
 .nav { position: relative; display: flex; align-items: center; gap: var(--space-lg); min-height: var(--nav-h); padding-inline: var(--space-lg) var(--space-xs); border: var(--rule-hair) solid var(--color-rule); border-radius: calc(var(--radius) + 6px); background: color-mix(in oklab, var(--color-paper) 88%, transparent); backdrop-filter: saturate(1.4) blur(12px); box-shadow: var(--shadow-1); }
-.wordmark { display: inline-flex; align-items: center; gap: var(--space-xs); font-family: var(--font-display); font-weight: 600; font-size: var(--text-lg); letter-spacing: var(--tracking-display); text-decoration: none; white-space: nowrap; }
+.wordmark { display: inline-flex; align-items: center; min-height: 44px; gap: var(--space-xs); font-family: var(--font-display); font-weight: 600; font-size: var(--text-lg); letter-spacing: var(--tracking-display); text-decoration: none; white-space: nowrap; }
 /* The mark: three bars, one per learning path. */
 .wordmark::before, .footerMark::before { content: ""; flex: none; display: inline-block; width: 18px; height: 18px; border-radius: 5px; background: linear-gradient(to bottom, var(--c-blue) 0 30%, transparent 30% 35%, var(--c-green) 35% 65%, transparent 65% 70%, var(--c-orange) 70% 100%); }
 .navLinks { display: flex; gap: var(--space-2xs); margin: 0 0 0 auto; padding: 0; list-style: none; }
 .navLinks a { display: inline-flex; align-items: center; min-height: 44px; padding-inline: var(--space-sm); border-radius: var(--radius-sm); font-size: var(--text-sm); font-weight: 500; color: var(--color-ink-2); text-decoration: none; white-space: nowrap; transition: color var(--dur-micro) var(--ease-out), background-color var(--dur-micro) var(--ease-out); }
 .navLinks a:hover { color: var(--color-accent); background: var(--color-accent-bg); }
 .navLinks a:focus-visible, .wordmark:focus-visible, .navAction:focus-visible, .menu summary:focus-visible, .menu a:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.navSearch { display: flex; align-items: center; }
+.navSearch button { min-height: 44px; }
 .navTools { display: flex; align-items: center; gap: var(--space-xs); }
 .navTools button, .menuSheet button { min-height: 44px; font-size: var(--text-sm); }
 .navAction { display: inline-flex; align-items: center; min-height: 44px; padding-inline: var(--space-md); border: var(--rule-hair) solid var(--color-rule-strong); border-radius: var(--radius); font-size: var(--text-sm); font-weight: 500; text-decoration: none; white-space: nowrap; transition: background-color var(--dur-micro) var(--ease-out); }
 .navAction:hover { background: var(--color-paper-2); }
 .navAction:active { background: var(--color-paper-3); }
 
-.menu { display: none; margin-left: auto; }
+.menu { display: none; }
 .menu summary { display: inline-flex; align-items: center; min-height: 44px; padding-inline: var(--space-md); border: var(--rule-hair) solid var(--color-rule-strong); border-radius: var(--radius); font-size: var(--text-md); font-weight: 500; list-style: none; cursor: pointer; }
 .menu summary::-webkit-details-marker { display: none; }
 .menu summary:hover { background: var(--color-paper-2); }
@@ -45,14 +47,19 @@
 .heroVisual { min-width: 0; border-radius: var(--radius); box-shadow: var(--shadow-2); }
 .drawingNarrow { display: none; }
 
-@media (max-width: 60rem) {
+/* The full bar (links, search, theme, sign in) needs about 1150px; below 75rem it folds into the menu. */
+@media (max-width: 75rem) {
   .navLinks, .navTools { display: none; }
   .menu { display: block; }
+  .navSearch { margin-left: auto; }
+}
+@media (max-width: 60rem) {
   .nav { padding-inline: var(--space-md) var(--space-xs); }
   .hero { min-height: 0; padding-block: var(--space-xl) var(--space-2xl); }
   .heroGrid { grid-template-columns: minmax(0, 1fr); gap: var(--space-xl); }
 }
-@media (max-width: 40rem) {
+/* The wide drawing needs about 620px; below 75rem its column is narrower, so the two-column drawing takes over. */
+@media (max-width: 75rem) {
   .drawingWide { display: none; }
   .drawingNarrow { display: block; }
   /* The narrow drawing scales to the column instead of scrolling inside it. */
@@ -151,12 +158,12 @@
 
 /* Footer: the sign-off large, the date and the links beneath. */
 .footer { padding-block: var(--space-2xl) var(--space-xl); border-top: var(--rule-hair) solid var(--color-rule); background: var(--color-paper-2); }
-.footerInner { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--space-xl) var(--gap-columns); }
+.footerInner { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-xl) var(--gap-columns); }
 .signoff { grid-column: 1 / -1; font-family: var(--font-display); font-weight: 600; font-size: var(--text-section); line-height: 1.15; letter-spacing: var(--tracking-display); max-width: 24ch; text-wrap: balance; }
 .footerMark { font-family: var(--font-display); font-weight: 600; font-size: var(--text-lg); line-height: 1.5; }
 .footerMark::before { margin-inline-end: var(--space-xs); vertical-align: -2px; }
 .footerDate { font-family: var(--font-body); font-weight: 400; font-size: var(--text-sm); color: var(--color-muted); }
-.footerLinks { display: flex; flex-wrap: wrap; gap: var(--space-xs) var(--space-lg); align-content: start; margin: 0; padding: 0; list-style: none; }
+.footerLinks { display: flex; flex-wrap: wrap; gap: 0 var(--space-lg); align-content: start; margin: 0; padding: 0; list-style: none; }
 .footerLinks a { display: inline-flex; align-items: center; min-height: 44px; white-space: nowrap; }
 .footerLinks a:hover { color: var(--color-accent); text-decoration-thickness: 2px; }
 .footerLinks a:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
@@ -170,8 +177,9 @@
   .parts .tabPanel { min-height: 0; }
 }
 @media (max-width: 40rem) {
-  .parts .tabList { flex-wrap: nowrap; overflow-x: auto; padding-bottom: var(--space-md); }
-  .parts .tab { white-space: nowrap; }
+  /* The parts wrap rather than scroll, so none of them hides off the edge of a phone. */
+  .parts .tabList { padding-bottom: var(--space-md); }
+  .parts .tab { padding-inline: var(--space-sm); font-size: var(--text-sm); }
   .partFrame, .labPanel { padding: var(--space-lg); }
   .failures, .checklist { grid-template-columns: minmax(0, 1fr); }
   .labFacts div { grid-template-columns: minmax(0, 1fr); gap: var(--space-2xs); }

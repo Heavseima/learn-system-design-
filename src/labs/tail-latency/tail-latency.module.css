@@ -3,11 +3,11 @@
 /* The drawing scrolls sideways on narrow screens, so keyboard users can focus and scroll it. */
 .scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .svg { display: block; width: 100%; min-width: 600px; height: auto; }
-/* Backend calls blue; the one the response waited for is red and heavy; hedged duplicates violet and dashed. */
+/* Backend calls blue; the one the response waited for is amber (slow, not failed) and heavy; hedged duplicates violet and dashed. */
 .call { fill: none; stroke: var(--series-1); stroke-width: 1.25; opacity: 0.75; }
-.call[data-critical="true"] { stroke: var(--color-danger); stroke-width: 3; opacity: 1; }
+.call[data-critical="true"] { stroke: var(--color-warning); stroke-width: 3; opacity: 1; }
 .duplicate { fill: none; stroke: var(--series-7); stroke-width: 1.5; stroke-dasharray: 4 3; }
-.duplicate[data-critical="true"] { stroke: var(--color-danger); stroke-width: 3; }
+.duplicate[data-critical="true"] { stroke: var(--color-warning); stroke-width: 3; }
 .end { fill: var(--color-ink-2); }
 .event { fill: none; stroke: var(--color-rule-strong); stroke-width: 1; stroke-dasharray: 5 4; }
 .eventLabel { fill: var(--color-ink); font-family: var(--font-body); font-size: 11px; font-weight: 500; }

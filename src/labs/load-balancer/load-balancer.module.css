@@ -3,7 +3,7 @@
 .block { min-width: 0; }
 .poolScroll { overflow-x: auto; }
 .poolScroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
-.pool { display: block; width: 100%; min-width: 480px; height: auto; }
+.pool { display: block; width: 100%; min-width: 600px; height: auto; }
 
 /* Balancer violet, healthy servers blue, slow ones amber, down ones red and dashed; waiting requests orange. */
 .lb { fill: var(--c-violet-bg); stroke: var(--c-violet); stroke-width: 2; }

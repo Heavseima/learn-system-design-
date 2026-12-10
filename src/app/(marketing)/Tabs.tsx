@@ -50,7 +50,14 @@ export function Tabs({ items, label, orientation = "horizontal", className }: { 
             aria-controls={`${base}-panel-${item.id}`}
             tabIndex={active === i ? 0 : -1}
             className={styles.tab}
-            onClick={() => setActive(i)}
+            onClick={() => {
+              setActive(i);
+              // Stacked on a narrow screen, a vertical list's panel sits below it, out of sight: bring it up.
+              if (orientation === "vertical" && window.matchMedia("(max-width: 60rem)").matches) {
+                const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+                requestAnimationFrame(() => document.getElementById(`${base}-panel-${item.id}`)?.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" }));
+              }
+            }}
           >
             {item.label}
           </button>

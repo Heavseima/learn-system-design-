@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { sections } from "./sections";
 import styles from "./shell.module.css";
 
@@ -16,17 +16,32 @@ export function MainNav({ extras }: { extras?: ReactNode }) {
   // The menu is open only for the path it was opened on, so navigating closes it.
   const open = openOn === pathname;
   const button = useRef<HTMLButtonElement>(null);
+  const nav = useRef<HTMLElement>(null);
+
+  // An open menu closes on a press outside it, and on Escape wherever focus is.
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!nav.current?.contains(event.target as Node)) setOpenOn(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setOpenOn(null);
+      if (nav.current?.contains(document.activeElement)) button.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
 
   return (
     <nav
+      ref={nav}
       className={styles.nav}
       aria-label="Sections"
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          setOpenOn(null);
-          button.current?.focus();
-        }
-      }}
     >
       <button
         ref={button}

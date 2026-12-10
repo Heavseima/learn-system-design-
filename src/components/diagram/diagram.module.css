@@ -38,12 +38,16 @@
 .arrowHead { fill: var(--color-muted); stroke: none; }
 .arrowHeadOn { fill: var(--color-accent); stroke: none; }
 .arrowOpen { fill: none; stroke: var(--color-muted); stroke-width: 1.5; }
+/* A failed message is red and ends in a cross, so it does not rely on hue alone. */
+.edge[data-kind="fail"] path { stroke: var(--color-danger); }
+.edge[data-kind="fail"] .cross { stroke-width: 2; }
 
 .group { fill: color-mix(in oklab, var(--color-paper) 60%, transparent); stroke: var(--color-rule-strong); stroke-width: 1; stroke-dasharray: 4 4; }
 .groupLabel { fill: var(--color-muted); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
 
 .node, .edge { transition: opacity var(--dur-short) var(--ease-out); }
-.node[data-dim="true"], .edge[data-dim="true"] { opacity: 0.28; }
+/* Dimmed parts step back but stay readable as context. */
+.node[data-dim="true"], .edge[data-dim="true"] { opacity: 0.4; }
 
 .packet { fill: var(--color-accent); stroke: var(--color-paper); stroke-width: 2; }
 @media (prefers-reduced-motion: reduce) { .packet { display: none; } }

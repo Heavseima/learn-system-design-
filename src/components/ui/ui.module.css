@@ -61,7 +61,7 @@
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0; margin: 0; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius); background: var(--color-paper); overflow: hidden; }
 .stat { display: grid; gap: var(--space-2xs); align-content: start; padding: var(--space-sm) var(--space-md); border-inline-start: var(--rule-hair) solid var(--color-rule-2); min-width: 0; }
 .stat:first-child { border-inline-start: 0; }
-.statLabel { font-size: var(--text-xs); font-weight: 500; color: var(--color-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.statLabel { font-size: var(--text-xs); font-weight: 500; line-height: 1.35; color: var(--color-muted); text-wrap: balance; }
 .statValue { margin: 0; font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-xl); line-height: 1.1; font-variant-numeric: tabular-nums; }
 .statUnit { margin-inline-start: var(--space-2xs); font-size: var(--text-sm); color: var(--color-muted); }
 .statNote { font-size: var(--text-xs); color: var(--color-muted); }
@@ -99,7 +99,8 @@
 .table td { padding: var(--space-sm) var(--space-md); vertical-align: top; border-bottom: var(--rule-hair) solid var(--color-rule-2); }
 .table tr:last-child td { border-bottom: 0; }
 .table td:first-child { font-weight: 500; }
-.table .numCell { font-family: var(--font-outlier); font-weight: 500; font-variant-numeric: tabular-nums; text-align: end; white-space: nowrap; }
+.table .numCell { text-align: end; white-space: nowrap; }
+.table td.numCell { font-family: var(--font-outlier); font-weight: 500; font-variant-numeric: tabular-nums; }
 
 @media (pointer: coarse) { .button::after { inset: -4px 0; } }
 @media (pointer: coarse) {

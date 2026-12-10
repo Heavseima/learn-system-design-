@@ -112,7 +112,9 @@ export default function ConsistentHashingLab() {
   const removed = prev.filter((n) => !nodes.includes(n));
   const highlight = highlightChoice && nodes.includes(highlightChoice) ? highlightChoice : (added[0] ?? nodes[nodes.length - 1]);
   const removeTarget = toRemove && nodes.includes(toRemove) ? toRemove : nodes[0];
-  const describeChange = `${added.length ? `${added.join(", ")} added` : ""}${added.length && removed.length ? " and " : ""}${removed.length ? `${removed.join(", ")} removed` : ""}`;
+  // Name up to two nodes; past that a count, so the figure head stays one short line on a phone.
+  const names = (list: string[]) => (list.length > 2 ? `${list.length} nodes` : list.join(", "));
+  const describeChange = `${added.length ? `${names(added)} added` : ""}${added.length && removed.length ? " and " : ""}${removed.length ? `${names(removed)} removed` : ""}`;
 
   const setCount = (count: number) =>
     setMembers((m) => {

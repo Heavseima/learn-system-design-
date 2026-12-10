@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { SearchTrigger } from "@/components/search/SearchTrigger";
 import { ThemeToggle } from "@/components/shell/ThemeToggle";
 import { sections } from "@/components/shell/sections";
 import { caseStudies } from "@/content/catalog";
@@ -38,13 +39,16 @@ export default function MarketingLayout({ children }: { children: ReactNode }) {
                 </li>
               ))}
             </ul>
+            <div className={styles.navSearch}>
+              <SearchTrigger />
+            </div>
             <div className={styles.navTools}>
               <ThemeToggle />
               <Link href="/sign-in" className={styles.navAction}>
                 Sign in
               </Link>
             </div>
-            {/* Under 60rem the links fold into a disclosure that works without script. */}
+            {/* Under 75rem the links fold into a disclosure that works without script. */}
             <details className={styles.menu}>
               <summary>Menu</summary>
               <ul>
