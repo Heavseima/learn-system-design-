@@ -104,3 +104,20 @@ describe("latency of waiting for the k-th fastest", () => {
     expect(below / trials).toBeCloseTo(0.125, 2);
   });
 });
+
+describe("what overlap does not cover", () => {
+  it("a failed write is left on the replicas it reached, and later reads may or may not see it", () => {
+    // N 5, R 3, W 3, replicas 3 to 5 cut off: only two replicas take the write, so it fails.
+    const config = base(5, 3, 3, ["up", "up", "partitioned", "partitioned", "partitioned"]);
+    const runs = Array.from({ length: 100 }, (_, i) => trial(config, i + 1));
+    for (const t of runs) {
+      expect(t.writeOk).toBe(false);
+      expect(t.replicas.filter((rep) => rep.appliedAt !== null)).toHaveLength(2);
+      expect(t.readOk).toBe(true);
+    }
+    const versions = new Set(runs.map((t) => t.readVersion));
+    expect(versions).toEqual(new Set([1, 2]));
+    // Not counted as stale: the stale figure only covers writes that succeeded.
+    expect(runs.some((t) => t.stale)).toBe(false);
+  });
+});

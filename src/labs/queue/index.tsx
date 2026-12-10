@@ -279,10 +279,10 @@ export default function QueueLab() {
         </>
       }
       notice={[
-        "Raise λ from 5 to 9.5 msg/s with one consumer at 100 ms: ρ goes from 0.5 to 0.95 and the theoretical mean wait goes from 100 ms to 1,900 ms. Half the remaining headroom costs double the wait, every time.",
+        "Raise λ from 5 to 9.5 msg/s with one consumer at 100 ms: ρ goes from 0.5 to 0.95 and the theoretical mean wait goes from 100 ms to 1,900 ms. Halving the remaining headroom at least doubles the wait, every time.",
         "Push λ past 10 msg/s with Unbounded: nothing is dropped and throughput stays at 10 msg/s, but the queue depth climbs in a straight line and the wait chart becomes a ramp. The overload is still there, it is just showing up as latency.",
-        "Same overload with Drop newest and a bound of 20: the p99 wait stops at about the bound times the service time, and the shed messages appear as Dropped. Switch to Backpressure: nothing is dropped and the producer spends most of its time blocked.",
-        "Set variability to 0 and then to 2 at ρ 0.8: the same average load waits about half as long with constant service and two and a half times as long with bursty service.",
+        "Same overload with Drop newest and a bound of 20: the p99 wait stops growing at around 3 s, set by the bound (20 queued messages at 100 ms each is 2 s on average, more when service times vary), and the shed messages appear as Dropped. Switch to Backpressure: nothing is dropped, and the producer is blocked for the share of the run it would have overloaded the consumer, about 15% at 12 msg/s.",
+        "Set variability to 0 and then to 2 at ρ 0.8: the theoretical mean wait goes from 400 ms to 200 ms with constant service and to 1,000 ms with bursty service, half and two and a half times. The simulated wait follows, but at variability 2 one run of 5,000 messages is noisy: anywhere from about 770 to 1,220 ms depending on the seed.",
         "Set failure rate to 20% with 3 retries: retries add load, so effective ρ rises above the offered ρ, and about 0.16% of messages end in the dead-letter queue.",
       ]}
       model={

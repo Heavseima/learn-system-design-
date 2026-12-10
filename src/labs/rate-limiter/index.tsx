@@ -173,14 +173,14 @@ export default function RateLimiterLab() {
       }
       notice={[
         "Fixed window counter with Boundary traffic: all 20 requests get through inside 0.2 s, twice the limit. Switch to Sliding window log and the most in any window drops to 10.",
-        "Token bucket with Burst traffic: the burst passes in a tall stack as long as tokens last. Switch to Leaky bucket: the same requests reach the backend spread out at the drain rate, and the longest added delay grows.",
-        "Token bucket, raise Bucket capacity to 30: the most in one window climbs towards capacity plus limit. The capacity is the burst you are agreeing to accept.",
+        "Token bucket with Burst traffic: the burst passes in a tall stack as long as tokens last. Switch to Leaky bucket: about as many requests get through, but they reach the backend spread out at the drain rate, and the longest added delay grows to almost a second.",
+        "Token bucket with Burst traffic, raise Bucket capacity from 10 to 30: the most in one window goes from 15 to 25, every request offered in that second. The ceiling is capacity plus limit, 40 here. The capacity is the burst you are agreeing to accept.",
         "Sliding window counter with Boundary traffic: it admits only about one request after the boundary, because it assumes the previous window's requests were spread evenly. It keeps 24 bytes per client where the log keeps one timestamp per request.",
-        "Random traffic, then New random traffic a few times: compare the bars. Only the sliding log never goes over the limit; everything else trades exactness for memory or smoothness.",
+        "Random traffic, then New random traffic a few times: compare the bars. Two limiters never go over the limit in any window. The sliding log counts exactly; the leaky bucket, run here as a queue, sends one request every window / limit, so the price is delay instead of memory. The fixed window can reach twice the limit across a boundary, the sliding window counter goes over, by up to about half the limit, when the previous window's requests were bunched instead of even, and the token bucket goes over by design, up to capacity plus limit, while holding the same long-run rate.",
       ]}
       model={
         <>
-          Illustrative model, not a benchmark: one client, one limiter on one node, no clock skew or shared store. Requests have no cost beyond being counted; a leaky bucket queue holds requests instead of rejecting them until its slots fill. Four windows are simulated.
+          Illustrative model, not a benchmark: one client, one limiter on one node, no clock skew or shared store. Requests have no cost beyond being counted; a leaky bucket queue holds requests instead of rejecting them until its slots fill. A leaky bucket used as a meter, which rejects instead of queueing, is not shown: it admits a burst up to its depth and behaves like a token bucket of the same size. Four windows are simulated.
         </>
       }
     >

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { bits, bytes, bytesText, count, estimate, group, PRESETS, workedSteps, type CapacityInputs } from "./model";
+import { bits, bitsText, bytes, bytesText, count, estimate, group, PRESETS, workedSteps, type CapacityInputs } from "./model";
 
 const shortener = PRESETS.find((p) => p.id === "shortener")!.inputs;
 
 describe("estimate, checked against a hand calculation (URL shortener preset)", () => {
   // 20M users × 5 = 100M req/day. 100M / 86,400 = 1,157.4 req/s. × 3 = 3,472.2 req/s at peak.
   // Writes are 1%: 1M/day × 500 B = 500 MB/day, × 365 = 182.5 GB/yr, × 5 × 3 = 2.7375 TB.
-  // Bandwidth: 3,472.2 × 500 × 8 = 13.9 Mbps each way.
+  // Bandwidth out: 3,472.2 × 500 × 8 = 13.9 Mbps. In adds the uploads: 34.72 writes/s × 500 B × 8 = 0.139 Mbps, so 14.03 Mbps.
   // Servers: 3,472.2 / (2,000 × 0.6) = 2.89, so 3.
   // Cache: 99M reads × 0.2 × 500 B = 9.9 GB.
   const r = estimate(shortener);
@@ -27,11 +27,63 @@ describe("estimate, checked against a hand calculation (URL shortener preset)", 
   });
 
   it("gets bandwidth, servers and cache", () => {
-    expect(r.inboundBps).toBeCloseTo(13_888_889, 0);
+    expect(r.inboundRequestBps).toBeCloseTo(13_888_889, 0);
+    expect(r.inboundUploadBps).toBeCloseTo(138_889, 0);
+    expect(r.inboundBps).toBeCloseTo(14_027_778, 0);
     expect(r.outboundBps).toBeCloseTo(13_888_889, 0);
     expect(r.servers).toBe(3);
     expect(r.peakUtilisation).toBeCloseTo(3472.222 / 6000, 4);
     expect(r.cacheBytes).toBeCloseTo(9.9e9, -3);
+  });
+});
+
+describe("inbound bandwidth includes what each write uploads, every preset (hand calculations)", () => {
+  const byId = (id: string) => estimate(PRESETS.find((p) => p.id === id)!.inputs);
+
+  it("URL shortener: 3,472.2 req/s × 500 B plus 34.72 writes/s × 500 B, × 8", () => {
+    const r = byId("shortener");
+    expect(r.inboundBps).toBeCloseTo(14_027_778, 0);
+    expect(bitsText(r.inboundBps)).toBe("14.03 Mbps");
+    expect(bitsText(r.outboundBps)).toBe("13.89 Mbps");
+  });
+
+  it("chat app: 46,296.3 req/s × 300 B plus 23,148.1 writes/s × 200 B, × 8", () => {
+    const r = byId("chat");
+    expect(r.inboundRequestBps).toBeCloseTo(111_111_111, 0);
+    expect(r.inboundUploadBps).toBeCloseTo(37_037_037, 0);
+    expect(r.inboundBps).toBeCloseTo(148_148_148, 0);
+    expect(bitsText(r.inboundBps)).toBe("148.1 Mbps");
+    expect(bitsText(r.outboundBps)).toBe("370.4 Mbps");
+  });
+
+  it("photo feed: 10,416.7 req/s × 1 KB plus 104.17 uploads/s × 2 MB, × 8, is 1.75 Gbps, not 83 Mbps", () => {
+    const r = byId("photos");
+    expect(r.peakWriteRps).toBeCloseTo(104.1667, 3);
+    expect(r.inboundRequestBps).toBeCloseTo(83_333_333, 0);
+    expect(r.inboundUploadBps).toBeCloseTo(1_666_666_667, 0);
+    expect(r.inboundBps).toBeCloseTo(1_750_000_000, 0);
+    expect(bitsText(r.inboundBps)).toBe("1.75 Gbps");
+    expect(bitsText(r.outboundBps)).toBe("1.667 Gbps");
+  });
+
+  it("photo feed: halving bytes per write takes inbound to 916.7 Mbps; doubling the request size adds 83.3 Mbps", () => {
+    const photos = PRESETS.find((p) => p.id === "photos")!.inputs;
+    expect(bitsText(estimate({ ...photos, bytesPerWrite: 1_000_000 }).inboundBps)).toBe("916.7 Mbps");
+    const more = estimate({ ...photos, requestBytes: 2_000 }).inboundBps - estimate(photos).inboundBps;
+    expect(more).toBeCloseTo(83_333_333, 0);
+  });
+
+  it("with no writes, inbound is the request bytes alone", () => {
+    const r = estimate({ ...shortener, readShare: 1 });
+    expect(r.inboundUploadBps).toBe(0);
+    expect(r.inboundBps).toBeCloseTo(r.peakRps * shortener.requestBytes * 8, 6);
+  });
+
+  it("the worked step shows both terms", () => {
+    const photos = PRESETS.find((p) => p.id === "photos")!.inputs;
+    const step = workedSteps(photos, estimate(photos)).find((s) => s.id === "in")!;
+    expect(step.working).toBe("(10,416.7 × 1,000 B + 104.2 × 2,000,000 B) × 8 = 83.33 Mbps + 1.667 Gbps uploaded");
+    expect(step.result).toBe("1.75 Gbps");
   });
 });
 

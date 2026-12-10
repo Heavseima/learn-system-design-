@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { BarList, LabShell, LiveRegion } from "@/components/lab";
 import { Button, Figure, NumberField, Slider, Stat, Stats } from "@/components/ui";
-import { bits, bytes, bytesShort, bytesText, count, estimate, group, percent, PRESETS, workedSteps, type CapacityInputs, type CapacityResult } from "./model";
+import { bits, bitsText, bytes, bytesShort, bytesText, count, estimate, group, percent, PRESETS, workedSteps, type CapacityInputs, type CapacityResult } from "./model";
 import styles from "./capacity.module.css";
 
 const MAX_DRAWN = 40;
@@ -80,6 +80,7 @@ export default function CapacityLab() {
   const result = useMemo(() => estimate(inputs), [inputs]);
   const steps = useMemo(() => workedSteps(inputs, result), [inputs, result]);
   const total = bytes(result.storageTotal);
+  const inBw = bits(result.inboundBps);
   const outBw = bits(result.outboundBps);
   const cache = bytes(result.cacheBytes);
   const years = useMemo(
@@ -125,9 +126,9 @@ export default function CapacityLab() {
 
       <div className={styles.group}>
         <h3 className={styles.groupTitle}>Payloads and storage</h3>
-        <NumberField id="cap-req" label="Request size (bytes)" value={inputs.requestBytes} min={0} step={100} hint={bytesText(inputs.requestBytes)} onChange={set("requestBytes")} />
+        <NumberField id="cap-req" label="Request size before uploads (bytes)" value={inputs.requestBytes} min={0} step={100} hint={bytesText(inputs.requestBytes)} onChange={set("requestBytes")} />
         <NumberField id="cap-res" label="Response size (bytes)" value={inputs.responseBytes} min={0} step={100} hint={bytesText(inputs.responseBytes)} onChange={set("responseBytes")} />
-        <NumberField id="cap-write" label="Bytes stored per write" value={inputs.bytesPerWrite} min={0} step={100} hint={bytesText(inputs.bytesPerWrite)} onChange={set("bytesPerWrite")} />
+        <NumberField id="cap-write" label="Bytes stored per write" value={inputs.bytesPerWrite} min={0} step={100} hint={`${bytesText(inputs.bytesPerWrite)}, uploaded with each write`} onChange={set("bytesPerWrite")} />
         <Slider id="cap-ret" label="Retention" value={inputs.retentionYears} min={1} max={10} display={`${inputs.retentionYears} yr`} onChange={set("retentionYears")} />
         <Slider id="cap-rep" label="Replication factor" value={inputs.replication} min={1} max={5} display={`${inputs.replication}×`} onChange={set("replication")} />
       </div>
@@ -156,16 +157,17 @@ export default function CapacityLab() {
       notice={[
         "Load the URL shortener, then move the read share from 99% to 90%. Writes go up tenfold, and so does storage per day; peak requests per second do not change at all.",
         "Double the peak-to-average ratio. Servers and bandwidth roughly double; storage and cache memory do not move, because they are driven by daily totals, not by the peak.",
-        "On the photo feed, storage is dominated by bytes per write. Halve it and the multi-petabyte total halves; changing the request size moves only inbound bandwidth.",
+        "On the photo feed, bytes per write drives both storage and inbound bandwidth: every upload carries 2 MB, so 104 writes a second at peak are 1.67 Gbps of the 1.75 Gbps inbound. Halve it and the multi-petabyte total halves and inbound falls to about 917 Mbps; doubling the request size adds only 83 Mbps.",
         "Raise target utilisation from 60% to 100%. The server count falls by about 40%, and the fleet in the drawing is left with no room for a spike or for losing a machine.",
         "Check step 2 by hand: requests per day divided by 86,400 seconds. Every other number on this page is that one multiplied by a ratio you chose.",
       ]}
-      model="An illustrative back-of-envelope estimate, not a benchmark. It assumes traffic spreads evenly over servers, every write stores the same number of bytes, decimal units (1 GB = 10^9 bytes), and caching 20% of a day's read responses as the hot set; it leaves out indexes, compaction overhead, protocol headers, data growth over time and the extra server you need to survive a failure."
+      model="An illustrative back-of-envelope estimate, not a benchmark. It assumes traffic spreads evenly over servers, every write uploads and stores the same number of bytes, decimal units (1 GB = 10^9 bytes), and caching 20% of a day's read responses as the hot set; it leaves out indexes, compaction overhead, protocol headers, data growth over time and the extra server you need to survive a failure."
     >
       <LiveRegion className={styles.block}>
       <Stats>
         <Stat label="Peak load" value={group(result.peakRps)} unit="req/s" note={`${group(result.avgRps)} req/s average`} />
         <Stat label="Storage, replicated" value={total.text} unit={total.unit} note={`over ${inputs.retentionYears} yr at ${inputs.replication}×`} />
+        <Stat label="Inbound at peak" value={inBw.text} unit={inBw.unit} note={`${bitsText(result.inboundUploadBps)} of it uploads`} />
         <Stat label="Outbound at peak" value={outBw.text} unit={outBw.unit} />
         <Stat label="Servers at peak" value={group(result.servers)} note={`at ${percent(inputs.targetUtilisation)} target`} />
         <Stat label="Cache for hot reads" value={cache.text} unit={cache.unit} />

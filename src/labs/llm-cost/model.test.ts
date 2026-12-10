@@ -89,10 +89,17 @@ describe("levers combined", () => {
 });
 
 describe("latency", () => {
-  it("is time to first token plus output over speed, and streaming shows only the first", () => {
+  it("is time to first token plus output over speed; streaming moves only the first token", () => {
     const l = latency(PRESETS.mid.spec, 400);
-    expect(l.unstreamed).toBeCloseTo(0.6 + 400 / 80, 12);
-    expect(l.streamedFirstToken).toBeCloseTo(0.6, 12);
+    expect(l.complete).toBeCloseTo(0.6 + 400 / 80, 12);
+    expect(l.firstToken).toBeCloseTo(0.6, 12);
+  });
+
+  it("finishes the large preset's 1,500 token answer at 38.7 s whether streamed or not (hand calculation)", () => {
+    // 1.2 s to the first token, then 1,500 tokens at 40 tok/s is 37.5 s more.
+    const l = latency(PRESETS.large.spec, 1500);
+    expect(l.firstToken).toBeCloseTo(1.2, 12);
+    expect(l.complete).toBeCloseTo(38.7, 12);
   });
 });
 

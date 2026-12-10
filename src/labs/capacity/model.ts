@@ -14,11 +14,11 @@ export interface CapacityInputs {
   peakRatio: number;
   /** Share of requests that are reads, 0 to 1. */
   readShare: number;
-  /** Average request size in bytes (what the client sends). */
+  /** Average request size in bytes before any upload: headers, URL and parameters. */
   requestBytes: number;
   /** Average response size in bytes (what the server sends back). */
   responseBytes: number;
-  /** Bytes persisted per write request. */
+  /** Bytes persisted per write request. The client uploads them with the write, on top of the request size. */
   bytesPerWrite: number;
   retentionYears: number;
   replication: number;
@@ -47,8 +47,12 @@ export interface CapacityResult {
   storagePerYear: number;
   storageRaw: number;
   storageTotal: number;
-  /** Bits per second at peak. */
+  /** Bits per second at peak: every request's own bytes plus the payload each write uploads. */
   inboundBps: number;
+  /** The part of inboundBps that is request headers and parameters. */
+  inboundRequestBps: number;
+  /** The part of inboundBps that is uploaded write payload. */
+  inboundUploadBps: number;
   outboundBps: number;
   usableRpsPerServer: number;
   servers: number;
@@ -68,6 +72,9 @@ export function estimate(i: CapacityInputs): CapacityResult {
   const storageRaw = storagePerYear * i.retentionYears;
   const usableRpsPerServer = i.rpsPerServer * i.targetUtilisation;
   // A tiny epsilon keeps 3.0000000001 servers from rounding up to 4 through float noise.
+  const peakWriteRps = peakRps * (1 - i.readShare);
+  const inboundRequestBps = peakRps * i.requestBytes * 8;
+  const inboundUploadBps = peakWriteRps * i.bytesPerWrite * 8;
   const servers = peakRps > 0 ? Math.max(1, Math.ceil(peakRps / usableRpsPerServer - 1e-9)) : 0;
   return {
     requestsPerDay,
@@ -78,12 +85,14 @@ export function estimate(i: CapacityInputs): CapacityResult {
     avgWriteRps: avgRps * (1 - i.readShare),
     peakRps,
     peakReadRps: peakRps * i.readShare,
-    peakWriteRps: peakRps * (1 - i.readShare),
+    peakWriteRps,
     storagePerDay,
     storagePerYear,
     storageRaw,
     storageTotal: storageRaw * i.replication,
-    inboundBps: peakRps * i.requestBytes * 8,
+    inboundBps: inboundRequestBps + inboundUploadBps,
+    inboundRequestBps,
+    inboundUploadBps,
     outboundBps: peakRps * i.responseBytes * 8,
     usableRpsPerServer,
     servers,
@@ -234,8 +243,8 @@ export function workedSteps(i: CapacityInputs, r: CapacityResult): Step[] {
     {
       id: "in",
       label: "Inbound bandwidth at peak",
-      formula: "peak req/s × request size × 8 bits per byte",
-      working: `${group(r.peakRps, 1)} × ${group(i.requestBytes)} B × 8`,
+      formula: "(peak req/s × request size + peak writes/s × bytes per write) × 8 bits per byte",
+      working: `(${group(r.peakRps, 1)} × ${group(i.requestBytes)} B + ${group(r.peakWriteRps, 1)} × ${group(i.bytesPerWrite)} B) × 8 = ${bitsText(r.inboundRequestBps)} + ${bitsText(r.inboundUploadBps)} uploaded`,
       result: bitsText(r.inboundBps),
     },
     {

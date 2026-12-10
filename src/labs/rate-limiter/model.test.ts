@@ -120,6 +120,39 @@ describe("leaky bucket", () => {
   });
 });
 
+describe("which limiters can go over the limit in a window (the comparison in the notes)", () => {
+  const patterns = ["steady", "burst", "boundary", "random"] as const;
+  const worst = (algorithm: Algorithm, c: LimiterConfig) => {
+    let most = 0;
+    for (const pattern of patterns) {
+      for (const seed of [1, 2, 3, 4, 5]) most = Math.max(most, simulate(algorithm, c, traffic(pattern, c.limit, c.windowMs, seed)).maxInWindow.count);
+    }
+    return most;
+  };
+
+  it("the leaky bucket queue never does, at any capacity", () => {
+    for (const limit of [2, 10, 30]) {
+      for (const burst of [1, 10, 60]) expect(worst("leaky-bucket", { limit, windowMs: 1000, burst })).toBeLessThanOrEqual(limit);
+    }
+  });
+
+  it("the sliding window counter can, by up to about half the limit, when the previous window was uneven", () => {
+    const most = worst("sliding-counter", config);
+    expect(most).toBeGreaterThan(10);
+    expect(most).toBeLessThanOrEqual(15);
+  });
+
+  it("the fixed window reaches twice the limit and the token bucket goes over by design", () => {
+    expect(worst("fixed-window", config)).toBe(20);
+    expect(worst("token-bucket", config)).toBeGreaterThan(10);
+  });
+
+  it("token bucket on Burst traffic: 15 at capacity 10, 25 at capacity 30", () => {
+    expect(simulate("token-bucket", config, traffic("burst", 10, 1000)).maxInWindow.count).toBe(15);
+    expect(simulate("token-bucket", { ...config, burst: 30 }, traffic("burst", 10, 1000)).maxInWindow.count).toBe(25);
+  });
+});
+
 describe("every limiter", () => {
   it("accounts for every request exactly once", () => {
     const arrivals = traffic("random", 10, 1000, 9);

@@ -180,7 +180,7 @@ export default function TailLatencyLab() {
       notice={[
         "Set N to 1: the request p99 is the backend's 100 ms. Slide N to 100: the request p99 climbs to about 396 ms and even the median request takes about 114 ms, slower than 99% of single calls.",
         "Watch the slow-call share at N 100: about 63% of requests include at least one call slower than the backend's p99. Rare per call is common per request.",
-        "Turn hedging on at p95 with N 40: the request p99 falls from about 313 ms to about 112 ms for about 5% more backend calls. In the drawing, the dashed duplicates are the ones that rescued slow calls.",
+        "Turn hedging on at p95 with N 40: the request p99 falls from about 313 ms to about 112 ms for about 5% more backend calls. In the drawing, dashed lines are duplicates sent for calls that had not answered by the hedge delay; where a duplicate ends first, it rescued a slow call, and where the original still ends first, the duplicate was wasted.",
         "Move the hedge to p50: 50% more calls buys only a further drop to about 89 ms. Move it to p99: 1% more calls and the p99 is still about 143 ms. A late hedge is cheap and catches most of the tail, which is the trade The Tail at Scale describes.",
         "With hedging off, set Wait for the fastest K to 38 of 40: ignoring the two slowest replies pulls the p99 from about 313 ms to about 96 ms. That only works when a partial answer is acceptable, as in search.",
       ]}

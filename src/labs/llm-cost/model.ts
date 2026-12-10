@@ -188,16 +188,22 @@ export function savings(workload: Workload, levers: Levers): Savings {
 
 /* Latency ----------------------------------------------------------------- */
 
+/**
+ * Streaming changes when the first words appear, not how fast the model
+ * generates. A streamed answer and an unstreamed one both finish at
+ * ttft + output tokens / tokens per second; the unstreamed one shows nothing
+ * until then.
+ */
 export interface Latency {
-  /** Streamed: what the user waits for before text appears. */
-  streamedFirstToken: number;
-  /** Unstreamed: nothing shows until the whole answer is generated. */
-  unstreamed: number;
+  /** Time to first token: when a streamed answer starts to appear. */
+  firstToken: number;
+  /** When the last token is generated. The whole answer is done at this time, streamed or not. */
+  complete: number;
 }
 
 export function latency(spec: ModelSpec, outputTokens: number): Latency {
   const generation = spec.tokensPerSecond > 0 ? outputTokens / spec.tokensPerSecond : Infinity;
-  return { streamedFirstToken: spec.ttft, unstreamed: spec.ttft + generation };
+  return { firstToken: spec.ttft, complete: spec.ttft + generation };
 }
 
 /* Formatting --------------------------------------------------------------- */

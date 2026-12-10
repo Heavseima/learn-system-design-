@@ -178,3 +178,27 @@ describe("the numbers quoted in the lab's notes", () => {
     }
   });
 });
+
+describe("when popularity shifts", () => {
+  // The lab's own default stream for the first 20,000 reads, then 20,000 more with
+  // every popularity rank moved to a different key (rank r becomes key r + 5,000).
+  const first = zipfStream(10_000, 1, 20_000, 11);
+  const second = zipfStream(10_000, 1, 20_000, 12);
+  const shifted = new Int32Array(40_000);
+  shifted.set(first);
+  for (let i = 0; i < second.length; i++) shifted[20_000 + i] = (second[i] + 5_000) % 10_000;
+  const run = (policy: Policy) => replay(policy, shifted, { capacity: 500, ttlS: 0, rate: 200 });
+
+  it("LFU with no ageing keeps the old hot keys and falls well behind LRU", () => {
+    const lfu = run("lfu").steady;
+    const lru = run("lru").steady;
+    expect(lru).toBeGreaterThan(0.57);
+    expect(lfu).toBeLessThan(0.45);
+    expect(lru - lfu).toBeGreaterThan(0.15);
+  });
+
+  it("is the reverse of a stable workload, where LFU leads", () => {
+    const [lru, lfu] = ["lru", "lfu"].map((p) => runAll({ ...DEFAULTS, policy: p as Policy }).find((r) => r.policy === p)!.steady);
+    expect(lfu).toBeGreaterThan(lru);
+  });
+});

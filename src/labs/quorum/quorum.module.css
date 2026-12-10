@@ -27,3 +27,4 @@
 .formula { font-family: var(--font-outlier); font-size: var(--text-xs); font-weight: 500; white-space: nowrap; }
 .section { display: grid; gap: var(--space-sm); min-width: 0; }
 .sectionTitle { font-size: var(--text-sm); font-weight: 500; }
+.caveats { display: grid; gap: var(--space-xs); margin: 0; padding-inline-start: var(--space-lg); max-width: 76ch; color: var(--color-ink-2); }

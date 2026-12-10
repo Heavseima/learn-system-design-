@@ -155,13 +155,13 @@ export default function ConsistentHashingLab() {
         "Stay at one virtual node and read the bars: node-2 holds over six times as many keys as node-3, because five random points cut the ring into very uneven arcs. Joining did not fix the imbalance, it barely touched it.",
         "Drag virtual nodes to 100 or more. Each node's heavy arcs break into many short ones spread around the ring, and max over mean falls towards 1.1. The line chart shows the same fall for your current membership.",
         "Remove a node in the middle, say node-2. Only the keys it held move, and they scatter to many survivors when virtual nodes are high instead of all landing on one neighbour.",
-        "Add five nodes in a row with the slider. Ring movement stays near the share the new nodes take, while modulo movement stays near 100% every time.",
+        "Set virtual nodes to 100, then press Add a node five times. Each time the ring moves close to 1 / N of the keys, the new node's fair share, while hash mod N moves N / (N + 1) of them, 83% going from 5 nodes to 6 and more with every node after. Repeat at one virtual node: the ring's movement now swings from under 1% to over 30%, because each new token lands on an arc of random length, and 1 / N is only the average.",
       ]}
       model="Keys and tokens are placed by MurmurHash3 on a 32-bit ring and every key is the same size and equally popular, so load means key count. It leaves out replication to the next nodes clockwise, weighted nodes, hot keys and the cost of actually copying data."
     >
       <LiveRegion className={styles.block}>
         <Stats>
-          <Stat label="Moved on the ring" value={pct(ringShare)} note={`${grouped(change.movedRing)} keys; new or lost share ${pct(change.expectedRingShare)}`} />
+          <Stat label="Moved on the ring" value={pct(ringShare)} note={`${grouped(change.movedRing)} keys; an even ring would move ${pct(change.expectedRingShare)}`} />
           <Stat label="Moved with hash mod N" value={pct(modShare)} note={`${grouped(change.movedModulo)} keys, ${prev.length} to ${nodes.length} nodes`} />
           <Stat label="Busiest over mean" value={`${s.peakToMean.toFixed(2)}×`} note={`max ${s.max}, mean ${s.mean.toFixed(0)} keys`} />
           <Stat label="Spread (sd over mean)" value={pct(s.cv)} />

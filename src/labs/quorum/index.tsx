@@ -200,7 +200,7 @@ export default function QuorumLab() {
     >
       <LiveRegion>
         <Stats>
-          <Stat label="Overlap" value={`${r} + ${w} ${overlap ? ">" : "≤"} ${n}`} note={overlap ? "every read meets the last write" : "a read can miss the last write"} />
+          <Stat label="Overlap" value={`${r} + ${w} ${overlap ? ">" : "≤"} ${n}`} note={overlap ? "every read set includes a replica that acked the last successful write" : "a read set can miss every replica that acked"} />
           <Stat label="Write" value={run.writeOk ? "Acked" : "Failed"} note={run.writeOk ? `waited for ${w} of ${run.acks} reachable, ${ms(run.writeDoneAt)}` : `${run.acks} reachable, ${w} needed`} />
           <Stat
             label="Read returned"
@@ -247,6 +247,33 @@ export default function QuorumLab() {
             </tbody>
           </table>
         </div>
+      </section>
+      <section className={styles.section} aria-labelledby="q-promise">
+        <h3 id="q-promise" className={styles.sectionTitle}>
+          What R + W &gt; N promises, and what it does not
+        </h3>
+        <ul className={styles.caveats}>
+          <li>
+            It promises overlap and nothing more: any R replicas share at least one replica with the W that acknowledged the latest successful write, so a read that
+            takes the highest version it is given sees that write. That is why the stale share above is 0% whenever R + W &gt; N.
+          </li>
+          <li>
+            A failed write is not undone. The replicas it reached keep the new value. Try N 5, R 3, W 3 with replicas 3, 4 and 5 cut off: the write fails, replicas 1
+            and 2 hold v2, and some later reads return it while others do not.
+          </li>
+          <li>
+            Sloppy quorums break the overlap. When home replicas are unreachable, Dynamo-style stores let other nodes accept the write and hand it back later, so a read
+            from the home replicas can miss it even with R + W &gt; N. This lab has no sloppy quorum.
+          </li>
+          <li>
+            Concurrent writes to the same key are not ordered by the quorum. Last write wins by timestamp can silently drop one of them when clocks disagree. This lab
+            has one writer.
+          </li>
+          <li>
+            None of this is linearizability. A read that overlaps an in-flight write can return the new value and a later read the old one, and a replica that loses
+            data can leave fewer than W holders. Quorums give overlap, not a single up-to-date copy.
+          </li>
+        </ul>
       </section>
       <BarList
         title={`Mean latency of waiting for the k-th fastest of ${n} replicas (σ ${spread.toFixed(2)}, 2,000 simulated draws)`}

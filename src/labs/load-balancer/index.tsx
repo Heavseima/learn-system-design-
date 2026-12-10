@@ -204,8 +204,9 @@ export default function LoadBalancerLab() {
     <LabShell
       controls={controls}
       notice={[
-        "Start as loaded: round robin with server 1 three times slower. It still gets one request in six, more than it can finish, so its queue climbs for the whole run and p99 lands in the seconds while the other five servers idle at 60%.",
-        "Switch to least connections, then to power of two choices. The slow server's queue stays at a few requests and p99 drops by more than ten times, because both algorithms react to queue length instead of taking turns.",
+        "Start as loaded: round robin with server 1 three times slower. It still gets one request in six, more than it can finish, so its queue climbs for the whole run and p99 lands in the seconds while the other five servers sit at 60% busy.",
+        "Switch to least connections, then to power of two choices. The slow server's queue stays at a few requests and p99 drops by more than ten times, because both algorithms react to queue length instead of taking turns. Here least connections does as well or better, because this balancer is alone and sees exact live counts.",
+        "Why power of two choices exists at all: real balancers see connection counts that are a moment old, and a fleet usually has several balancers. If each one sends to the server it believes is least loaded, they all pick the same server until their counts refresh, and it is flooded. Sampling two servers at random and taking the less loaded one spreads those picks while keeping most of the benefit. This lab has one balancer with exact counts, so it cannot show the herd.",
         "Set the slowdown to none and the arrival rate near 500 req/s. Now every algorithm looks similar, except random, whose unlucky streaks build short queues even on identical servers.",
         "Set server 6 to die and choose least connections. A dead server answers instantly and holds no connections, so it looks like the least loaded server and swallows most traffic until the health check removes it. Shorten the interval and watch the failure count fall.",
         "Choose weighted round robin and flip the weights to all equal. Weights fix a slow server only when someone set them to its real speed; a server that degrades on its own is still sent its full share.",

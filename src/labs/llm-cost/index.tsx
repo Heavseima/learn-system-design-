@@ -73,9 +73,9 @@ export default function LlmCostLab() {
     const top = Math.max(200, tokens.output * 2);
     const xs = Array.from({ length: 41 }, (_, i) => (top * i) / 40);
     return [
-      { name: "Main model, unstreamed", points: xs.map((x) => ({ x, y: latency(main, x).unstreamed })), weight: "heavy" as const },
-      { name: "Smaller model, unstreamed", points: xs.map((x) => ({ x, y: latency(routed, x).unstreamed })), style: "dashed" as const },
-      { name: "Main model, streamed: first text appears", points: xs.map((x) => ({ x, y: main.ttft })), style: "dotted" as const },
+      { name: "Main model, whole answer done, streamed or not", points: xs.map((x) => ({ x, y: latency(main, x).complete })), weight: "heavy" as const },
+      { name: "Smaller model, whole answer done", points: xs.map((x) => ({ x, y: latency(routed, x).complete })), style: "dashed" as const },
+      { name: "Main model, streamed: first text appears", points: xs.map((x) => ({ x, y: latency(main, x).firstToken })), style: "dotted" as const },
     ];
   }, [main, routed, tokens.output]);
 
@@ -105,7 +105,7 @@ export default function LlmCostLab() {
     `Main call = (${grouped(tokens.prefix)} × ${n(combined.prefixFactor)} + ${grouped(inputTokens)}) × $${n(main.inputPrice)}/M + ${grouped(billedOutput)} × $${n(main.outputPrice)}/M, × ${n(batchFactor)} = ${dollars(mainCall.perRequest)}`,
     `Per request = ${n(1 - levers.semanticHit)} model calls × (${n(1 - levers.routedShare)} × main + ${n(levers.routedShare)} × smaller) = ${dollars(combined.perRequest)}`,
     `Per day = ${dollars(combined.perRequest)} × ${grouped(requestsPerDay)} = ${dollars(combined.perDay)};  per month × 30.44 d = ${dollars(combined.perMonth)}`,
-    `Latency, main = ${n(main.ttft)} s + ${grouped(billedOutput)} tok / ${n(main.tokensPerSecond)} tok/s = ${seconds(mainLatency.unstreamed)} s; streamed, text shows at ${seconds(mainLatency.streamedFirstToken)} s`,
+    `Latency, main = ${n(main.ttft)} s + ${grouped(billedOutput)} tok / ${n(main.tokensPerSecond)} tok/s = ${seconds(mainLatency.complete)} s to the whole answer, streamed or not; streamed, the first text shows at ${seconds(mainLatency.firstToken)} s`,
   ].join("\n");
 
   const controls = (
@@ -164,7 +164,7 @@ export default function LlmCostLab() {
       controls={controls}
       notice={[
         "Leave prompt caching on and drag the hit share to 0%: the prefix now costs 25% more than with caching off, because every miss pays the write multiplier. At 0.1 read and 1.25 write, caching breaks even at a hit share of about 22%.",
-        "Choose the Large preset and set output to 1,500 tokens: output is under a quarter of the tokens but over half the money, and the unstreamed answer takes about 39 s while streaming shows text at 1.2 s.",
+        "Choose the Large preset and set output to 1,500 tokens: output is under a quarter of the tokens but over half the money, and the answer takes about 39 s to finish. Streaming shows the first text at 1.2 s, but the streamed answer still ends at about 39 s: it changes when reading can start, not when the answer is done.",
         "Route 60% of traffic to the smaller model: on its own it saves more than any other lever here, and it is only safe if an eval shows the smaller model answers that slice well enough.",
         "Send 100% to the batch tier: that lever alone cuts the bill by the discount, and every answer now arrives within the provider's batch window, often minutes, up to a day. Fine for nightly summaries, useless for a chat reply.",
         "Compare the levers alone with all together: the combined saving is less than their sum, because a request answered by the semantic cache has no prefix left to cache and no output left to cap.",
@@ -236,15 +236,15 @@ export default function LlmCostLab() {
         </h2>
         <LiveRegion>
           <Stats>
-            <Stat label="Main, streamed: text appears" value={seconds(mainLatency.streamedFirstToken)} unit="s" />
-            <Stat label="Main, unstreamed" value={seconds(mainLatency.unstreamed)} unit="s" note={`${grouped(billedOutput)} tok at ${n(main.tokensPerSecond)} tok/s`} />
-            <Stat label="Smaller, streamed" value={seconds(routedLatency.streamedFirstToken)} unit="s" />
-            <Stat label="Smaller, unstreamed" value={seconds(routedLatency.unstreamed)} unit="s" />
+            <Stat label="Main, first text if streamed" value={seconds(mainLatency.firstToken)} unit="s" note="time to first token" />
+            <Stat label="Main, whole answer" value={seconds(mainLatency.complete)} unit="s" note={`streamed or not, ${grouped(billedOutput)} tok at ${n(main.tokensPerSecond)} tok/s`} />
+            <Stat label="Smaller, first text if streamed" value={seconds(routedLatency.firstToken)} unit="s" />
+            <Stat label="Smaller, whole answer" value={seconds(routedLatency.complete)} unit="s" note="streamed or not" />
           </Stats>
         </LiveRegion>
-        <Figure title="Response time against output length" number="Fig. 2">
+        <Figure title="Response time against output length" number="Fig. 2" caption="The dotted line is when streamed text first appears. The heavy line is when the whole answer is done, streamed or not; without streaming the user sees nothing until then.">
           <LineChart
-            title="Seconds until the user sees the answer, a model"
+            title="Seconds until the first text, and until the whole answer"
             series={latencySeries}
             xLabel="Output tokens"
             yLabel="Seconds"
