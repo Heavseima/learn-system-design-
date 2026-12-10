@@ -1,55 +1,63 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
-.figure { position: relative; margin: 0; border: var(--rule-hair) solid var(--color-rule); min-width: 0; }
-.figure::after { content: ""; position: absolute; inset: 5px; border: var(--rule-hair) solid var(--color-rule-2); pointer-events: none; }
+.figure { position: relative; margin: 0; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius); background: var(--color-paper); min-width: 0; overflow: clip; }
 .head { padding: var(--space-md) var(--space-lg) var(--space-xs); }
-.title { font-size: var(--text-sm); font-weight: 500; }
+.title { font-size: var(--text-sm); font-weight: 600; }
 
 .scroll {
-  overflow-x: auto; margin: 0 var(--space-2xs); padding: var(--space-xs) var(--space-sm);
-  background-image:
-    linear-gradient(var(--color-grid-2) 1px, transparent 1px), linear-gradient(90deg, var(--color-grid-2) 1px, transparent 1px),
-    linear-gradient(var(--color-grid) 1px, transparent 1px), linear-gradient(90deg, var(--color-grid) 1px, transparent 1px);
-  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
-  background-position: var(--sheet-inset) var(--sheet-inset);
+  overflow-x: auto; padding: var(--space-xs) var(--space-sm);
+  background-color: var(--color-paper-2);
+  background-image: radial-gradient(var(--color-grid-2) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border-block: var(--rule-hair) solid var(--color-rule-2);
 }
 .svg { display: block; max-width: 100%; height: auto; margin-inline: auto; }
 
-.node rect, .node path { fill: var(--color-paper); stroke: var(--color-ink); stroke-width: 1.25; }
-.node .detail { fill: none; stroke: var(--color-rule-2); stroke-width: 1; }
+/* Each kind of part has a hue: compute blue, the edge violet, data green, cache amber, queues orange, models pink, things you do not run grey. Shape still tells them apart without colour. */
+.node { --tone: var(--c-blue); --tone-bg: var(--c-blue-bg); }
+.node[data-kind="client"], .node[data-kind="external"] { --tone: var(--c-slate); --tone-bg: var(--c-slate-bg); }
+.node[data-kind="gateway"], .node[data-kind="balancer"] { --tone: var(--c-violet); --tone-bg: var(--c-violet-bg); }
+.node[data-kind="database"], .node[data-kind="storage"] { --tone: var(--c-green); --tone-bg: var(--c-green-bg); }
+.node[data-kind="cache"] { --tone: var(--c-amber); --tone-bg: var(--c-amber-bg); }
+.node[data-kind="queue"] { --tone: var(--c-orange); --tone-bg: var(--c-orange-bg); }
+.node[data-kind="worker"] { --tone: var(--c-teal); --tone-bg: var(--c-teal-bg); }
+.node[data-kind="model"] { --tone: var(--c-pink); --tone-bg: var(--c-pink-bg); }
+.node rect, .node path { fill: var(--tone-bg); stroke: var(--tone); stroke-width: 1.5; }
+.node .detail { fill: none; stroke: var(--tone); stroke-width: 1; opacity: 0.55; }
 .node .dashed { stroke-dasharray: 5 4; }
-.node .lifeline { fill: none; stroke: var(--color-rule-2); stroke-dasharray: 3 4; stroke-width: 1; }
-.nodeLabel { fill: var(--color-ink); stroke: none; font-family: var(--font-body); font-size: 13px; font-weight: 500; }
-.node .nodeNoteBg { fill: var(--color-paper); stroke: none; }
+.node .lifeline { fill: none; stroke: var(--color-rule-strong); stroke-dasharray: 3 4; stroke-width: 1; opacity: 1; }
+.nodeLabel { fill: var(--color-ink); stroke: none; font-family: var(--font-body); font-size: 13px; font-weight: 600; }
+.node .nodeNoteBg { fill: var(--color-paper-2); stroke: none; }
 .nodeNote { fill: var(--color-muted); stroke: none; font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
 
-.edge path { fill: none; stroke: var(--color-ink); stroke-width: 1.25; }
+.edge path { fill: none; stroke: var(--color-muted); stroke-width: 1.5; }
 .edge .dashed { stroke-dasharray: 6 4; }
-.edge[data-on="true"] path { stroke-width: 2.25; }
-.edgeLabel { fill: var(--color-ink); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
-.edgeLabelBg { fill: var(--color-paper); stroke: none; }
+.edge[data-on="true"] path { stroke: var(--color-accent); stroke-width: 2.5; }
+.edge[data-on="true"] .edgeLabel { fill: var(--color-accent); }
+.edgeLabel { fill: var(--color-ink-2); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
+.edgeLabelBg { fill: var(--color-paper-2); stroke: none; }
 .seqNote { fill: var(--color-muted); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
-.arrowHead { fill: var(--color-ink); stroke: none; }
-.arrowOpen { fill: none; stroke: var(--color-ink); stroke-width: 1.5; }
+.arrowHead { fill: var(--color-muted); stroke: none; }
+.arrowHeadOn { fill: var(--color-accent); stroke: none; }
+.arrowOpen { fill: none; stroke: var(--color-muted); stroke-width: 1.5; }
 
-.group { fill: none; stroke: var(--color-rule-2); stroke-width: 1; stroke-dasharray: 2 4; }
+.group { fill: color-mix(in oklab, var(--color-paper) 60%, transparent); stroke: var(--color-rule-strong); stroke-width: 1; stroke-dasharray: 4 4; }
 .groupLabel { fill: var(--color-muted); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
 
 .node, .edge { transition: opacity var(--dur-short) var(--ease-out); }
 .node[data-dim="true"], .edge[data-dim="true"] { opacity: 0.28; }
 
-.packet { fill: var(--color-ink); stroke: var(--color-paper); stroke-width: 2; }
+.packet { fill: var(--color-accent); stroke: var(--color-paper); stroke-width: 2; }
 @media (prefers-reduced-motion: reduce) { .packet { display: none; } }
 
-.steps { display: grid; gap: var(--space-sm); padding: var(--space-md) var(--space-lg); border-top: var(--rule-hair) solid var(--color-rule-2); margin: 0 var(--space-2xs); }
+.steps { display: grid; gap: var(--space-sm); padding: var(--space-md) var(--space-lg); }
 .stepButtons { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
 .stepButton {
   display: inline-flex; align-items: center; gap: var(--space-xs); min-height: 36px; padding: 0 var(--space-sm);
-  border: var(--rule-hair) solid var(--color-rule); border-radius: 0; background: transparent; color: var(--color-ink);
+  border: var(--rule-hair) solid var(--color-rule-strong); border-radius: var(--radius-pill); background: var(--color-paper); color: var(--color-ink);
   font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; cursor: pointer;
   transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
 }
-.stepButton:hover { background: var(--color-paper-3); }
-.stepButton[aria-pressed="true"] { background: var(--color-accent); color: var(--color-accent-ink); }
+.stepButton:hover { background: var(--color-paper-2); border-color: var(--color-muted); }
+.stepButton[aria-pressed="true"] { background: var(--color-accent); border-color: var(--color-accent); color: var(--color-accent-ink); }
 .stepNo { font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-xs); }
 .stepText { min-height: 2lh; font-size: var(--text-sm); color: var(--color-ink-2); max-width: 78ch; }
 .stepList { margin: 0; padding-inline-start: var(--space-lg); font-size: var(--text-sm); }

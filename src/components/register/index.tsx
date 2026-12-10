@@ -41,9 +41,9 @@ export function Rows({ rows, flat }: { rows: RegisterRow[]; flat?: boolean }) {
 }
 
 /** A titled group of rows: heading block on the left, the schedule on the right. */
-export function Section({ number, title, href, summary, meta, children }: { number?: string; title: string; href?: string; summary: string; meta?: ReactNode; children: ReactNode }) {
+export function Section({ number, title, href, summary, meta, path, children }: { number?: string; title: string; href?: string; summary: string; meta?: ReactNode; /** A learning path id; colours the section. */ path?: string; children: ReactNode }) {
   return (
-    <section className={styles.section}>
+    <section className={styles.section} data-path={path}>
       <div className={styles.sectionHead}>
         {number && <span className={styles.sectionNo}>{number}</span>}
         <h2 className={styles.sectionTitle}>{href ? <Link href={href}>{title}</Link> : title}</h2>

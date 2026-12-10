@@ -1,19 +1,19 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* The queue drawn as a tape of slots between a producer and its consumers. */
 .stage { display: grid; gap: var(--space-md); min-width: 0; }
 .scroll { overflow-x: auto; min-width: 0; }
 /* The drawing scrolls sideways on narrow screens, so keyboard users can focus and scroll it. */
 .scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .svg { display: block; width: 100%; min-width: 600px; height: auto; }
-.box { fill: none; stroke: var(--color-ink); stroke-width: 1; }
-.box[data-state="blocked"] { stroke-width: 2.5; stroke-dasharray: 6 4; }
-.heavy { fill: none; stroke: var(--color-ink); stroke-width: 2.5; }
-.slot { fill: none; stroke: var(--color-rule-2); stroke-width: 1; }
-.slot[data-full="true"] { fill: var(--color-ink); stroke: var(--color-ink); }
-.busy { fill: var(--color-ink); stroke: var(--color-ink); stroke-width: 1; }
-.idle { fill: none; stroke: var(--color-ink); stroke-width: 1; stroke-dasharray: 3 3; }
-.flow { fill: none; stroke: var(--color-rule); stroke-width: 1; }
-.arrow { fill: var(--color-rule); }
+/* Queued messages orange, busy consumers teal, a blocked producer red and dashed. */
+.box { fill: var(--c-blue-bg); stroke: var(--c-blue); stroke-width: 1.25; }
+.box[data-state="blocked"] { fill: var(--color-danger-bg); stroke: var(--color-danger); stroke-width: 2.5; stroke-dasharray: 6 4; }
+.heavy { fill: none; stroke: var(--color-ink-2); stroke-width: 2.5; }
+.slot { fill: var(--color-paper); stroke: var(--color-rule-strong); stroke-width: 1; }
+.slot[data-full="true"] { fill: var(--series-2); stroke: var(--series-2); }
+.busy { fill: var(--series-3); stroke: var(--series-3); stroke-width: 1; }
+.idle { fill: none; stroke: var(--series-3); stroke-width: 1.25; stroke-dasharray: 3 3; }
+.flow { fill: none; stroke: var(--color-muted); stroke-width: 1; }
+.arrow { fill: var(--color-muted); }
 .label { fill: var(--color-ink); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
 .small { fill: var(--color-muted); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
 .figure { fill: var(--color-ink); font-family: var(--font-outlier); font-size: 12px; font-weight: 500; }
@@ -21,7 +21,7 @@
 .playback { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-md); align-items: end; }
 .status { margin: 0; font-size: var(--text-sm); color: var(--color-ink-2); }
 .theory { margin: 0; font-size: var(--text-sm); color: var(--color-ink-2); max-width: 68ch; }
-.theory strong { font-weight: 500; color: var(--color-ink); }
+.theory strong { font-weight: 600; color: var(--color-ink); }
 .mono { font-family: var(--font-outlier); font-weight: 500; font-variant-numeric: tabular-nums; }
 
 @media (max-width: 30rem) {

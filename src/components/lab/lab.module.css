@@ -1,8 +1,7 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Lab frame: controls beside the stage, notes beneath. */
 .lab { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: var(--space-xl); align-items: start; }
-.controls { display: grid; gap: var(--space-md); padding: var(--space-lg); border: var(--rule-hair) solid var(--color-rule); background: var(--color-paper-2); }
-.controlsTitle { font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--color-muted); line-height: 1.3; }
+.controls { display: grid; gap: var(--space-md); padding: var(--space-lg); border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius); background: var(--color-paper-2); }
+.controlsTitle { font-family: var(--font-body); font-size: var(--text-sm); font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--color-accent); line-height: 1.3; }
 .stage { display: grid; gap: var(--space-lg); min-width: 0; }
 .stage > * { min-width: 0; }
 .notes { grid-column: 1 / -1; display: grid; gap: var(--space-sm); padding-top: var(--space-lg); border-top: var(--rule-hair) solid var(--color-rule); }
@@ -12,19 +11,25 @@
 
 /* Charts */
 .chart { display: grid; gap: var(--space-xs); min-width: 0; }
-.chartTitle { font-size: var(--text-sm); font-weight: 500; }
+.chartTitle { font-size: var(--text-sm); font-weight: 600; }
 .chartScroll { overflow-x: auto; overflow-y: hidden; min-width: 0; }
 /* 560px keeps the 11px ticks at about 8.5px rendered; narrower, the box scrolls. */
 .chartSvg { width: 100%; min-width: 560px; height: auto; overflow: visible; }
 .gridLine { fill: none; stroke: var(--color-grid-2); stroke-width: 1; }
-.axis { fill: none; stroke: var(--color-rule); stroke-width: 1; }
+.axis { fill: none; stroke: var(--color-rule-strong); stroke-width: 1; }
 .tick { fill: var(--color-muted); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }
 .axisLabel { fill: var(--color-muted); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
-.line { fill: none; stroke: var(--color-ink); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
-.line[data-weight="heavy"] { stroke-width: 2.75; }
+/* Series take the chart palette in fixed order; dash style stays as a second cue for readers who cannot rely on hue. */
+.line { fill: none; stroke: var(--series-1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.line[data-series="2"] { stroke: var(--series-2); }
+.line[data-series="3"] { stroke: var(--series-3); }
+.line[data-series="4"] { stroke: var(--series-4); }
+.line[data-series="5"] { stroke: var(--series-5); }
+.line[data-series="6"] { stroke: var(--series-6); }
+.line[data-weight="heavy"] { stroke-width: 3; }
 .line[data-style="dashed"] { stroke-dasharray: 7 5; }
 .line[data-style="dotted"] { stroke-dasharray: 1.5 5; }
-.reference { fill: none; stroke: var(--color-rule-2); stroke-width: 1; stroke-dasharray: 3 4; }
+.reference { fill: none; stroke: var(--color-muted); stroke-width: 1; stroke-dasharray: 3 4; }
 .referenceLabel { fill: var(--color-muted); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
 .legend { display: flex; flex-wrap: wrap; gap: var(--space-xs) var(--space-lg); margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); color: var(--color-ink-2); }
 .legend li { display: flex; align-items: center; gap: var(--space-xs); }
@@ -33,9 +38,9 @@
 .barRow { display: grid; grid-template-columns: minmax(96px, 180px) minmax(0, 1fr); gap: var(--space-md); align-items: center; font-size: var(--text-sm); }
 .barRow dt { color: var(--color-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .barRow dd { display: grid; grid-template-columns: minmax(0, 1fr) 7ch; gap: var(--space-sm); align-items: center; margin: 0; }
-.barTrack { display: block; height: 14px; border-inline-start: var(--rule-hair) solid var(--color-rule); }
-.bar { display: block; height: 100%; border: var(--rule-hair) solid var(--color-rule); border-inline-start: 0; transform: scaleX(var(--v, 0)); transform-origin: left center; transition: transform var(--dur-short) var(--ease-out); }
-.bar[data-strong="true"] { background: var(--color-ink); }
+.barTrack { display: block; height: 14px; border-radius: 0 4px 4px 0; background: var(--color-paper-3); overflow: hidden; }
+.bar { display: block; height: 100%; border-radius: 0 4px 4px 0; background: color-mix(in oklab, var(--series-1) 45%, var(--color-paper-3)); transform: scaleX(var(--v, 0)); transform-origin: left center; transition: transform var(--dur-short) var(--ease-out); }
+.bar[data-strong="true"] { background: var(--series-1); }
 .barValue { font-family: var(--font-outlier); font-weight: 500; font-variant-numeric: tabular-nums; text-align: end; white-space: nowrap; }
 
 @media (max-width: 60rem) {

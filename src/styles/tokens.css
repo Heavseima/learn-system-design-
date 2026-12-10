@@ -1,38 +1,101 @@
+/*
+ * Design tokens. Every colour, size and font in the product comes from here.
+ * Light is the default; dark is applied with data-theme="dark" on <html>
+ * (set before first paint from the saved choice or the system setting).
+ */
 :root {
-  color-scheme: dark;
+  color-scheme: light;
   --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
   --text-xs: 0.8125rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.25rem; --text-xl: 1.5625rem; --text-2xl: 1.953rem; --text-3xl: 2.441rem;
-  --text-display-s: clamp(2.25rem, 4vw + 0.5rem, 3.75rem); --text-display: clamp(2.75rem, 5vw + 1rem, 5.25rem);
-  --text-section: clamp(2rem, 2.5vw + 1rem, 3.5rem); --text-title: clamp(1.25rem, 0.75vw + 0.875rem, 1.625rem); --text-lead: clamp(1.125rem, 0.35vw + 1rem, 1.375rem);
+  --text-display-s: clamp(2.25rem, 4vw + 0.5rem, 3.75rem); --text-display: clamp(2.5rem, 4.4vw + 1rem, 4.5rem);
+  --text-section: clamp(1.75rem, 2vw + 1rem, 2.75rem); --text-title: clamp(1.25rem, 0.75vw + 0.875rem, 1.5rem); --text-lead: clamp(1.125rem, 0.35vw + 1rem, 1.3125rem);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
-  --color-error: oklch(52% 0.19 27); --color-success: oklch(50% 0.12 150);
-  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
+  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 96px; --section-gap: 120px; --section-gap-l: 144px;
   --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
-  --color-paper: oklch(35% 0.105 256); --color-paper-2: oklch(31% 0.10 257); --color-paper-3: oklch(26.5% 0.095 258);
-  --color-ink: oklch(97% 0.012 240); --color-ink-2: oklch(90% 0.025 242); --color-muted: oklch(80% 0.045 244);
-  --color-rule: oklch(93% 0.02 240 / 0.85); --color-rule-2: oklch(93% 0.02 240 / 0.32);
-  --color-grid: oklch(97% 0.01 240 / 0.09); --color-grid-2: oklch(97% 0.01 240 / 0.2);
-  --color-accent: oklch(97% 0.012 240); --color-accent-ink: oklch(33% 0.105 256); --color-focus: oklch(97% 0.012 240);
-  --font-display: var(--ff-chakra, "Chakra Petch"), ui-sans-serif, sans-serif; --font-body: var(--ff-plex-sans, "IBM Plex Sans"), ui-sans-serif, sans-serif;
+
+  /* Ground and text: neutral, with a trace of blue so greys sit with the accent. */
+  --color-paper: oklch(100% 0 0); --color-paper-2: oklch(97.3% 0.004 260); --color-paper-3: oklch(94.6% 0.006 260);
+  --color-ink: oklch(21% 0.025 262); --color-ink-2: oklch(33% 0.022 262); --color-muted: oklch(49% 0.02 262);
+  /* Borders: rule is the standard border, rule-2 the quiet divider, rule-strong the edge of a form control. */
+  --color-rule: oklch(87% 0.008 262); --color-rule-2: oklch(92% 0.006 262); --color-rule-strong: oklch(68% 0.014 262);
+  --color-grid: oklch(21% 0.025 262 / 0.035); --color-grid-2: oklch(21% 0.025 262 / 0.07);
+  /* The accent: links, primary actions, the current item, focus. */
+  --color-accent: oklch(52% 0.2 262); --color-accent-hover: oklch(46% 0.2 262); --color-accent-ink: oklch(100% 0 0);
+  --color-accent-bg: oklch(96% 0.028 262); --color-focus: oklch(52% 0.2 262);
+
+  /*
+   * Named hues. Each has a strong step (text, borders and icons: at least
+   * 4.5:1 on paper and on its own tint) and a tint for surfaces.
+   */
+  --c-red: oklch(51% 0.19 27); --c-red-bg: oklch(96.2% 0.025 27);
+  --c-orange: oklch(52% 0.16 50); --c-orange-bg: oklch(96.4% 0.03 60);
+  --c-amber: oklch(50% 0.12 78); --c-amber-bg: oklch(96.5% 0.05 92);
+  --c-green: oklch(49% 0.14 150); --c-green-bg: oklch(96.3% 0.035 150);
+  --c-teal: oklch(49% 0.1 195); --c-teal-bg: oklch(96.2% 0.03 195);
+  --c-blue: oklch(50% 0.18 258); --c-blue-bg: oklch(96% 0.028 258);
+  --c-violet: oklch(50% 0.2 295); --c-violet-bg: oklch(96.2% 0.028 295);
+  --c-pink: oklch(51% 0.19 355); --c-pink-bg: oklch(96.3% 0.028 355);
+  --c-slate: oklch(46% 0.025 262); --c-slate-bg: oklch(96% 0.006 262);
+
+  /* What the hues mean. */
+  --color-success: var(--c-green); --color-success-bg: var(--c-green-bg);
+  --color-danger: var(--c-red); --color-danger-bg: var(--c-red-bg);
+  --color-warning: var(--c-amber); --color-warning-bg: var(--c-amber-bg);
+  --color-info: var(--c-blue); --color-info-bg: var(--c-blue-bg);
+
+  /* Chart series, in fixed order. Validated for colour-blind separation on both grounds. */
+  --series-1: #2a78d6; --series-2: #eb6834; --series-3: #1baf7a; --series-4: #eda100; --series-5: #e87ba4; --series-6: #008300; --series-7: #6250d6; --series-8: #e34948;
+
+  /* Code */
+  --code-bg: oklch(97.3% 0.004 260); --code-ink: oklch(27% 0.022 262);
+  --code-comment: oklch(52% 0.02 262); --code-keyword: oklch(48% 0.2 295); --code-string: oklch(46% 0.13 150);
+  --code-number: oklch(50% 0.16 50); --code-title: oklch(48% 0.18 258); --code-attr: oklch(47% 0.1 195); --code-tag: oklch(50% 0.19 27);
+
+  --font-display: var(--ff-plex-sans, "IBM Plex Sans"), ui-sans-serif, system-ui, sans-serif; --font-body: var(--ff-plex-sans, "IBM Plex Sans"), ui-sans-serif, system-ui, sans-serif;
   --font-outlier: var(--ff-plex-mono, "IBM Plex Mono"), ui-monospace, monospace;
-  --radius-card: 0; --radius-pill: 0; --rule-hair: 1px; --rule-heavy: 2px; --shadow-card: none;
-  --tracking-display: -0.012em; --display-weight: 600; --sheet-inset: 20px; --tick: 14px;
+  --radius: 10px; --radius-sm: 6px; --radius-pill: 999px; --rule-hair: 1px; --rule-heavy: 2px;
+  --shadow-1: 0 1px 2px oklch(21% 0.025 262 / 0.06), 0 1px 1px oklch(21% 0.025 262 / 0.04);
+  --shadow-2: 0 8px 24px oklch(21% 0.025 262 / 0.1), 0 2px 6px oklch(21% 0.025 262 / 0.06);
+  --tracking-display: -0.022em; --display-weight: 600; --sheet-inset: 20px; --tick: 14px;
 }
 
-/* Whiteprint: the reading sheet. Same drawing, light ground, blue line. */
-:root[data-sheet="whiteprint"] {
-  color-scheme: light;
-  --color-paper: oklch(97.5% 0.006 240); --color-paper-2: oklch(94.6% 0.011 242); --color-paper-3: oklch(91.5% 0.016 244);
-  --color-ink: oklch(35% 0.105 256); --color-ink-2: oklch(40% 0.1 256); --color-muted: oklch(50% 0.07 255);
-  --color-rule: oklch(35% 0.105 256 / 0.85); --color-rule-2: oklch(35% 0.105 256 / 0.3);
-  --color-grid: oklch(35% 0.105 256 / 0.07); --color-grid-2: oklch(35% 0.105 256 / 0.16);
-  --color-accent: oklch(35% 0.105 256); --color-accent-ink: oklch(97.5% 0.006 240); --color-focus: oklch(35% 0.105 256);
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-paper: oklch(17.5% 0.012 262); --color-paper-2: oklch(21% 0.014 262); --color-paper-3: oklch(25% 0.016 262);
+  --color-ink: oklch(95.5% 0.006 262); --color-ink-2: oklch(86% 0.01 262); --color-muted: oklch(71% 0.016 262);
+  --color-rule: oklch(32% 0.016 262); --color-rule-2: oklch(26.5% 0.014 262); --color-rule-strong: oklch(48% 0.02 262);
+  --color-grid: oklch(95% 0.006 262 / 0.035); --color-grid-2: oklch(95% 0.006 262 / 0.07);
+  --color-accent: oklch(72% 0.15 262); --color-accent-hover: oklch(78% 0.13 262); --color-accent-ink: oklch(17.5% 0.012 262);
+  --color-accent-bg: oklch(27% 0.06 262); --color-focus: oklch(72% 0.15 262);
+
+  --c-red: oklch(74% 0.16 25); --c-red-bg: oklch(26.5% 0.055 25);
+  --c-orange: oklch(77% 0.14 55); --c-orange-bg: oklch(27% 0.05 55);
+  --c-amber: oklch(82% 0.14 85); --c-amber-bg: oklch(27.5% 0.05 85);
+  --c-green: oklch(77% 0.16 150); --c-green-bg: oklch(26.5% 0.05 150);
+  --c-teal: oklch(78% 0.11 195); --c-teal-bg: oklch(26.5% 0.045 195);
+  --c-blue: oklch(75% 0.13 258); --c-blue-bg: oklch(27% 0.055 258);
+  --c-violet: oklch(76% 0.14 295); --c-violet-bg: oklch(27% 0.06 295);
+  --c-pink: oklch(77% 0.14 355); --c-pink-bg: oklch(27% 0.055 355);
+  --c-slate: oklch(74% 0.02 262); --c-slate-bg: oklch(24% 0.014 262);
+
+  --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c; --series-7: #9085e9; --series-8: #e66767;
+
+  --code-bg: oklch(21% 0.014 262); --code-ink: oklch(90% 0.008 262);
+  --code-comment: oklch(64% 0.016 262); --code-keyword: oklch(77% 0.14 295); --code-string: oklch(79% 0.14 150);
+  --code-number: oklch(79% 0.13 60); --code-title: oklch(77% 0.12 258); --code-attr: oklch(80% 0.1 195); --code-tag: oklch(76% 0.15 25);
+
+  --shadow-1: 0 1px 2px oklch(0% 0 0 / 0.4); --shadow-2: 0 10px 28px oklch(0% 0 0 / 0.5), 0 2px 6px oklch(0% 0 0 / 0.4);
 }
+
+/* The three learning paths each own a hue. Set data-path on any element to colour what sits inside it. */
+[data-path="system-design"] { --path: var(--c-blue); --path-bg: var(--c-blue-bg); }
+[data-path="spring-boot"] { --path: var(--c-green); --path-bg: var(--c-green-bg); }
+[data-path="devops"] { --path: var(--c-orange); --path-bg: var(--c-orange-bg); }
 
 /* App screens: a fixed 1.2 scale, no fluid heads, a reading measure and a denser gutter. */
 .app {
   --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
   --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1.125rem;
-  --container: 1280px; --gutter: 32px; --measure: 56ch; --control: 40px; --bar: 60px;
+  --container: 1280px; --gutter: 32px; --measure: 68ch; --control: 40px; --bar: 60px;
 }

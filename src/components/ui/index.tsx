@@ -187,7 +187,7 @@ export function Stat({ label, value, unit, note }: { label: string; value: React
   );
 }
 
-/** The double-keylined frame a drawing, chart or simulation sits in. */
+/** The bordered frame a drawing, chart or simulation sits in. */
 export function Figure({ title, number, caption, grid, children, className }: { title?: string; number?: string; caption?: ReactNode; grid?: boolean; children: ReactNode; className?: string }) {
   return (
     <figure className={cx(styles.figure, className)}>
@@ -220,7 +220,7 @@ export function Notice({
 }) {
   const Title = level === 2 ? "h2" : "h3";
   return (
-    <div className={cx(styles.notice, kind === "error" && styles.noticeError)} role={kind === "error" ? "alert" : undefined}>
+    <div className={cx(styles.notice, kind === "error" && styles.noticeError, kind === "info" && styles.noticeInfo)} role={kind === "error" ? "alert" : undefined}>
       <Title className={styles.noticeTitle}>{title}</Title>
       {children && <div className={styles.noticeBody}>{children}</div>}
       {action && <div className={styles.noticeAction}>{action}</div>}

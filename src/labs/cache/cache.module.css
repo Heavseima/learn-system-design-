@@ -1,27 +1,27 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Cache simulator: what the cache holds by popularity, and the stampede timeline. */
 .scroll { overflow-x: auto; }
 .scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 /* Below 480px the labels would shrink past legibility, so the drawing scrolls inside its box. */
 .drawing { display: block; width: 100%; min-width: 480px; height: auto; }
 
-.frame { fill: none; stroke: var(--color-rule-2); stroke-width: 1; }
-.demand { fill: none; stroke: var(--color-rule); stroke-width: 1; }
-.held { fill: var(--color-ink); }
+.frame { fill: none; stroke: var(--color-rule); stroke-width: 1; }
+.demand { fill: var(--color-paper-2); stroke: var(--color-rule-strong); stroke-width: 1; }
+.held { fill: var(--series-1); }
 .axis { fill: none; stroke: var(--color-rule); stroke-width: 1; }
 .label { fill: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); font-weight: 500; }
 .title { fill: var(--color-ink); font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; }
 .num { fill: var(--color-muted); font-family: var(--font-outlier); font-size: var(--text-xs); font-weight: 500; }
 
-.tick { stroke: var(--color-ink); stroke-width: 1; }
-.tick[data-kind="rebuild"] { stroke-width: 2.5; }
-.tick[data-kind="wait"] { stroke-dasharray: 3 2; }
-.tick[data-kind="stale"] { stroke: var(--color-rule-2); }
-.tick[data-kind="hit"] { stroke: var(--color-rule-2); }
-.done { fill: none; stroke: var(--color-rule); stroke-width: 1; stroke-dasharray: 4 4; }
+/* Requests on the stampede timeline: hits green, stale serves grey, waits amber and dashed, rebuilds red and heavy. */
+.tick { stroke: var(--color-muted); stroke-width: 1; }
+.tick[data-kind="rebuild"] { stroke: var(--color-danger); stroke-width: 2.5; }
+.tick[data-kind="wait"] { stroke: var(--color-warning); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.tick[data-kind="stale"] { stroke: var(--c-slate); }
+.tick[data-kind="hit"] { stroke: var(--color-success); }
+.done { fill: none; stroke: var(--color-rule-strong); stroke-width: 1; stroke-dasharray: 4 4; }
 
 .block { min-width: 0; }
-.section { min-width: 0; display: grid; gap: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-heavy) solid var(--color-rule); }
+.section { min-width: 0; display: grid; gap: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-hair) solid var(--color-rule); }
 .sectionTitle { font-size: var(--text-lg); text-transform: none; line-height: 1.25; }
 .group { display: grid; gap: var(--space-md); padding-top: var(--space-md); border-top: var(--rule-hair) solid var(--color-rule-2); }
 .groupTitle { font-family: var(--font-body); font-size: var(--text-sm); font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--color-muted); line-height: 1.3; }

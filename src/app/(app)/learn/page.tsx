@@ -30,7 +30,7 @@ export default function LearnPage() {
           const pathTracks = tracksIn(path.id);
           const count = pathTracks.reduce((sum, track) => sum + track.lessons.length, 0);
           return (
-            <Section key={path.id} number={`Path ${i + 1}`} title={path.title} summary={path.summary} meta={`${pathTracks.length} tracks, ${count} lessons`}>
+            <Section key={path.id} path={path.id} number={`Path ${i + 1}`} title={path.title} summary={path.summary} meta={`${pathTracks.length} tracks, ${count} lessons`}>
               <Rows
                 rows={pathTracks.map((track) => ({
                   href: `/learn/${track.id}`,

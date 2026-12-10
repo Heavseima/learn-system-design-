@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui";
 import { site } from "@/lib/site";
 import { MainNav } from "./MainNav";
 import { sections } from "./sections";
-import { SheetToggle } from "./SheetToggle";
+import { ThemeToggle } from "./ThemeToggle";
 import styles from "./shell.module.css";
 
 /**
@@ -49,7 +49,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <MainNav
               extras={
                 <>
-                  <SheetToggle />
+                  <ThemeToggle />
                   <Suspense fallback={null}>
                     <AccountMenu />
                   </Suspense>
@@ -60,7 +60,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className={styles.tools}>
             <SearchTrigger />
             <span className={styles.wideOnly}>
-              <SheetToggle />
+              <ThemeToggle />
               <Suspense fallback={null}>
                 <AccountMenu />
               </Suspense>
@@ -95,9 +95,9 @@ export function AppShell({ children }: { children: ReactNode }) {
 }
 
 /** Standard page frame: a capped container with the page's own heading block. */
-export function Page({ title, lead, meta, children, width = "wide" }: { title: string; lead?: ReactNode; meta?: ReactNode; children: ReactNode; width?: "wide" | "prose" }) {
+export function Page({ title, lead, meta, children, width = "wide", path }: { title: string; lead?: ReactNode; meta?: ReactNode; children: ReactNode; width?: "wide" | "prose"; /** A learning path id; colours the page meta line. */ path?: string }) {
   return (
-    <div className={`container ${styles.page}`} data-width={width}>
+    <div className={`container ${styles.page}`} data-width={width} data-path={path}>
       <header className={styles.pageHead}>
         {meta && <div className={styles.pageMeta}>{meta}</div>}
         <h1 className={styles.pageTitle}>{title}</h1>

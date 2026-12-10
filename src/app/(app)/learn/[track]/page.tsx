@@ -19,6 +19,7 @@ async function TrackContent({ params }: Pick<PageProps<"/learn/[track]">, "param
   if (!track) notFound();
   return (
     <Page
+      path={track.path}
       title={track.title}
       lead={track.summary}
       meta={

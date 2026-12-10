@@ -7,7 +7,7 @@ export type NodeKind =
   | "service" // a stateless service or API (plain box)
   | "client" // browser, mobile app, caller
   | "database" // system of record (cylinder)
-  | "cache" // in-memory cache (double keyline)
+  | "cache" // in-memory cache (inner outline)
   | "queue" // queue, log or stream (segmented box)
   | "balancer" // load balancer, proxy, CDN edge (hexagon)
   | "storage" // object storage, file store (folded corner)

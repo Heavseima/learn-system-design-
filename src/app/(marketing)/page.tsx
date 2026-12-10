@@ -43,6 +43,13 @@ export default function HomePage() {
       <section className={styles.hero} aria-labelledby="hero-title">
         <div className={`container ${styles.heroGrid}`}>
           <div className={styles.heroText}>
+            <ul className={styles.heroKicker} aria-label="Learning paths">
+              {paths.map((path) => (
+                <li key={path.id} data-path={path.id}>
+                  {path.title}
+                </li>
+              ))}
+            </ul>
             <h1 id="hero-title" className={styles.heroTitle}>
               The backend you get paged for
             </h1>
@@ -56,7 +63,7 @@ export default function HomePage() {
               </ButtonLink>
             </div>
           </div>
-          <div className={styles.heroVisual} data-slot="hero" data-kind="product" data-alt="The live architecture drawing from a lesson, stepped to the cache miss path">
+          <div className={styles.heroVisual}>
             <HeroDrawing />
           </div>
         </div>
@@ -160,7 +167,7 @@ export default function HomePage() {
             {paths.map((path) => {
               const own = tracksIn(path.id);
               return (
-                <div key={path.id} className={styles.elevation}>
+                <div key={path.id} className={styles.elevation} data-path={path.id}>
                   <h3>{path.title}</h3>
                   <p className={styles.pathNote}>{PATH_NOTE[path.anatomy]}</p>
                   <ol className={styles.trackList}>

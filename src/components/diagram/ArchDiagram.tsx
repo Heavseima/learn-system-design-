@@ -9,7 +9,7 @@ const HW = NODE_W / 2;
 const HH = NODE_H / 2;
 const NOTE_CHAR = 6.7;
 
-/** The outline of one node, centred on the origin. Line only, per the sheet. */
+/** The outline of one node, centred on the origin. The shape names the kind; the stylesheet adds its hue. */
 function Shape({ kind }: { kind: NodeKind }) {
   const box = <rect x={-HW} y={-HH} width={NODE_W} height={NODE_H} />;
   switch (kind) {
@@ -82,7 +82,7 @@ function NodeMark({ node, dim }: { node: DiagramNode; dim: boolean }) {
   const c = centre(node);
   const lines = wrapLabel(node.label);
   return (
-    <g transform={`translate(${c.x} ${c.y})`} className={styles.node} data-dim={dim}>
+    <g transform={`translate(${c.x} ${c.y})`} className={styles.node} data-dim={dim} data-kind={node.kind ?? "service"}>
       <Shape kind={node.kind ?? "service"} />
       <text className={styles.nodeLabel} textAnchor="middle">
         {lines.map((line, i) => (
@@ -144,6 +144,7 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
   }
 
   const arrow = `${uid}-arrow`;
+  const arrowOn = `${uid}-arrow-on`;
   return (
     <figure className={styles.figure}>
       <div className={styles.head}>
@@ -162,6 +163,10 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
           <defs>
             <marker id={arrow} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
               <path className={styles.arrowHead} d="M0 1 L10 5 L0 9 Z" />
+            </marker>
+            {/* A second head in the accent for edges on the highlighted path. */}
+            <marker id={arrowOn} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path className={styles.arrowHeadOn} d="M0 1 L10 5 L0 9 Z" />
             </marker>
           </defs>
 
@@ -183,13 +188,15 @@ export function ArchDiagram({ title, nodes, edges, groups = [], steps = [], capt
           {routed.map(({ edge, points }, index) => {
             const dim = step !== undefined && !onPathEdges.has(index);
             const at = labels[index];
+            const on = step !== undefined && !dim;
+            const head = `url(#${on ? arrowOn : arrow})`;
             return (
-              <g key={`${edge.from}-${edge.to}-${index}`} className={styles.edge} data-dim={dim} data-on={step !== undefined && !dim}>
+              <g key={`${edge.from}-${edge.to}-${index}`} className={styles.edge} data-dim={dim} data-on={on}>
                 <path
                   className={edge.style === "async" ? styles.dashed : undefined}
                   d={toPath(points)}
-                  markerEnd={`url(#${arrow})`}
-                  markerStart={edge.both ? `url(#${arrow})` : undefined}
+                  markerEnd={head}
+                  markerStart={edge.both ? head : undefined}
                 />
                 {edge.label && at && (
                   <>

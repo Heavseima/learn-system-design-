@@ -1,9 +1,8 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
-/* Chain editor: one keylined block per component in the controls column. */
+/* Chain editor: one card per component in the controls column. The weakest link is marked red. */
 .editor { display: grid; gap: var(--space-sm); margin: 0; padding: 0; list-style: none; }
-.component { display: grid; gap: var(--space-sm); min-width: 0; margin: 0; padding: var(--space-md); border: var(--rule-hair) solid var(--color-rule-2); background: var(--color-paper); }
-.component[data-weak="true"] { border-color: var(--color-rule); border-inline-start-width: var(--rule-heavy); }
-.component legend { padding: 0 var(--space-2xs); font-size: var(--text-sm); font-weight: 500; }
+.component { display: grid; gap: var(--space-sm); min-width: 0; margin: 0; padding: var(--space-md); border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius); background: var(--color-paper); }
+.component[data-weak="true"] { border-color: var(--color-danger); box-shadow: inset 3px 0 0 var(--color-danger); }
+.component legend { padding: 0 var(--space-2xs); font-size: var(--text-sm); font-weight: 600; }
 .legendNo { font-family: var(--font-outlier); color: var(--color-muted); margin-inline-end: var(--space-xs); }
 .pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-sm); }
 .actions { display: flex; flex-wrap: wrap; gap: var(--space-2xs); }
@@ -14,26 +13,26 @@
 .drawing:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .drawing:active { cursor: grabbing; }
 .svg { display: block; width: 100%; height: auto; }
-.wire { fill: none; stroke: var(--color-ink); stroke-width: 1.5; }
-.rail { fill: none; stroke: var(--color-ink); stroke-width: 1.5; }
-.terminal { fill: var(--color-paper); stroke: var(--color-ink); stroke-width: 1.5; }
-.box { fill: var(--color-paper); stroke: var(--color-ink); stroke-width: 1.5; }
-.box[data-weak="true"] { fill: var(--color-ink); stroke-width: 2.5; }
-.diamond { fill: var(--color-paper); stroke: var(--color-ink); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.wire { fill: none; stroke: var(--color-muted); stroke-width: 1.5; }
+.rail { fill: none; stroke: var(--color-muted); stroke-width: 1.5; }
+.terminal { fill: var(--color-paper); stroke: var(--color-muted); stroke-width: 1.5; }
+.box { fill: var(--c-blue-bg); stroke: var(--c-blue); stroke-width: 1.5; }
+.box[data-weak="true"] { fill: var(--color-danger); stroke: var(--color-danger); stroke-width: 2.5; }
+.diamond { fill: var(--c-amber-bg); stroke: var(--c-amber); stroke-width: 1.5; stroke-dasharray: 3 2; }
 .boxText { fill: var(--color-ink); font-family: var(--font-outlier); font-size: 12px; font-weight: 500; }
 .boxText[data-weak="true"] { fill: var(--color-paper); }
 .name { fill: var(--color-ink); font-family: var(--font-body); font-size: 13px; font-weight: 500; }
 .small { fill: var(--color-muted); font-family: var(--font-body); font-size: 12px; font-weight: 500; }
 .figure { fill: var(--color-ink); font-family: var(--font-outlier); font-size: 12px; font-weight: 500; }
-.weakTag { fill: var(--color-ink); font-family: var(--font-body); font-size: 12px; font-weight: 500; text-decoration: underline; }
+.weakTag { fill: var(--color-danger); font-family: var(--font-body); font-size: 12px; font-weight: 500; text-decoration: underline; }
 
 /* Formulas with the numbers substituted, so a reader can check the arithmetic. */
-.formula { margin: 0; padding: var(--space-sm) var(--space-md); border-inline-start: var(--rule-heavy) solid var(--color-rule); background: var(--color-paper-2); font-family: var(--font-outlier); font-size: var(--text-sm); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.formula { margin: 0; padding: var(--space-sm) var(--space-md); border-inline-start: 3px solid var(--color-accent); border-radius: var(--radius-sm) var(--radius) var(--radius) var(--radius-sm); background: var(--color-paper-2); font-family: var(--font-outlier); font-size: var(--text-sm); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-.section { display: grid; gap: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-heavy) solid var(--color-rule); }
+.section { display: grid; gap: var(--space-lg); padding-top: var(--space-lg); border-top: var(--rule-hair) solid var(--color-rule); }
 .sectionTitle { font-size: var(--text-lg); text-transform: none; line-height: 1.25; }
 .sectionLead { max-width: 70ch; color: var(--color-ink-2); }
 .inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--space-md); align-items: start; }
 .source { font-size: var(--text-xs); color: var(--color-muted); }
-.source a { color: var(--color-ink); }
-.yes { font-weight: 500; text-decoration: underline; text-decoration-thickness: var(--rule-heavy); }
+.source a { color: var(--color-accent); }
+.yes { font-weight: 600; color: var(--color-success); }

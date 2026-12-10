@@ -1,15 +1,15 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* Fan-out drawing: one lane per backend call, time runs left to right. */
 .scroll { overflow-x: auto; min-width: 0; }
 /* The drawing scrolls sideways on narrow screens, so keyboard users can focus and scroll it. */
 .scroll:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .svg { display: block; width: 100%; min-width: 600px; height: auto; }
-.call { fill: none; stroke: var(--color-ink); stroke-width: 1; opacity: 0.7; }
-.call[data-critical="true"] { stroke-width: 3; opacity: 1; }
-.duplicate { fill: none; stroke: var(--color-ink); stroke-width: 1.5; stroke-dasharray: 4 3; }
-.duplicate[data-critical="true"] { stroke-width: 3; }
-.end { fill: var(--color-ink); }
-.event { fill: none; stroke: var(--color-rule); stroke-width: 1; stroke-dasharray: 5 4; }
+/* Backend calls blue; the one the response waited for is red and heavy; hedged duplicates violet and dashed. */
+.call { fill: none; stroke: var(--series-1); stroke-width: 1.25; opacity: 0.75; }
+.call[data-critical="true"] { stroke: var(--color-danger); stroke-width: 3; opacity: 1; }
+.duplicate { fill: none; stroke: var(--series-7); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.duplicate[data-critical="true"] { stroke: var(--color-danger); stroke-width: 3; }
+.end { fill: var(--color-ink-2); }
+.event { fill: none; stroke: var(--color-rule-strong); stroke-width: 1; stroke-dasharray: 5 4; }
 .eventLabel { fill: var(--color-ink); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
 .name { fill: var(--color-muted); font-family: var(--font-body); font-size: 11px; font-weight: 500; }
 .tick { fill: var(--color-muted); font-family: var(--font-outlier); font-size: 11px; font-weight: 500; }

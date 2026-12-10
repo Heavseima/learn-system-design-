@@ -22,30 +22,42 @@ Loadbearing is a practical curriculum for working backend engineers: three paths
 3. Uncached data access in a server component needs a `<Suspense>` boundary or `"use cache"`. Content pages are fully static; keep them that way. Anything per-user is read on the client or in a suspended child.
 4. Mutations are Server Actions (`"use server"`), validated with zod, and authorise the caller inside the action.
 
-## Design system: the sheet
+## Design system
 
-The theme is **Blueprint**: Prussian-blue paper, one white line as ink, square corners, Chakra Petch uppercase heads over IBM Plex Sans, IBM Plex Mono for measurements and code. A second "whiteprint" sheet (light ground, blue ink) is switched with `data-sheet="whiteprint"` on `<html>`. Because both sheets share token names, **anything built from tokens works on both automatically**. These rules are checked by a linter and are not negotiable:
+Neutral ground, a blue accent and a small set of named hues that each mean something. Light is the default; dark is applied with `data-theme="dark"` on `<html>`, set before first paint from the reader's saved choice or their system setting (`src/components/shell/theme.ts`). Both themes share token names, so **anything built from tokens works in both automatically**. Type is IBM Plex Sans (600 for headings, sentence case) with IBM Plex Mono for numbers, identifiers and code.
 
-- **Every colour and font comes from a token** in `src/styles/tokens.css`: `--color-paper`, `-paper-2`, `-paper-3`, `--color-ink`, `-ink-2`, `--color-muted`, `--color-rule`, `-rule-2`, `--color-grid`, `-grid-2`, `--color-accent`, `--color-accent-ink`, `--color-focus`; `--font-display`, `--font-body`, `--font-outlier`. No hex, rgb, hsl, oklch or named colours anywhere else. No inline `style` colours.
-- **One ink.** There is no red, green or amber. State is shown with line weight, fill, dash, position and words: a filled box against an outlined one, a heavy rule, the word "Failed". Chart series differ by line style, never hue.
+- **Every colour and font comes from a token** in `src/styles/tokens.css`. No hex, rgb, hsl, oklch or named colours anywhere else (the one exception is white text on a filled series mark). No inline `style` colours.
+  - Ground and text: `--color-paper`, `-paper-2`, `-paper-3`, `--color-ink`, `-ink-2`, `--color-muted`.
+  - Borders: `--color-rule` (standard), `--color-rule-2` (quiet divider), `--color-rule-strong` (form controls, anything that must read as an edge).
+  - Accent: `--color-accent`, `-accent-hover`, `-accent-ink`, `-accent-bg`, `--color-focus`. Links, primary actions, the current item.
+  - Named hues, each a strong step and a tint: `--c-red`, `--c-orange`, `--c-amber`, `--c-green`, `--c-teal`, `--c-blue`, `--c-violet`, `--c-pink`, `--c-slate`, each with `-bg`. The strong step is safe for text on paper and on its own tint in both themes.
+  - Status: `--color-success`, `--color-danger`, `--color-warning`, `--color-info`, each with `-bg`.
+  - Chart series: `--series-1` to `--series-8`, used in that fixed order. Code: `--code-*`.
+- **Colour carries meaning, and the meaning is fixed.**
+  - Status: green is done or correct, red is failed or wrong, amber is a warning or in progress, blue is information.
+  - Learning paths: system design blue, Spring Boot green, DevOps orange. Put `data-path="<path id>"` on a container and read `var(--path)` and `var(--path-bg)` inside it.
+  - Drawing parts (`ArchDiagram`): services blue, workers teal, gateways and balancers violet, databases and storage green, caches amber, queues orange, models pink, clients and third parties grey.
+  - Callouts: note blue, rule violet, decision teal, failure red, production amber, AI pink.
+- **Never colour alone.** Every coloured state also has a word, a shape, a fill or a line style: quiz options say right or wrong, diagram kinds have different outlines, chart series keep a dash style and a legend. Text uses the text tokens or a strong hue step, never a series colour.
+- **Charts:** series take `--series-n` in order and are never cycled or reassigned; more than six series means a different chart. The palette is checked for colour-blind separation on both grounds; if you change it, re-run the validator in the `dataviz` skill.
 - **Spacing and type come from the scale**: `--space-3xs` (2px) to `--space-4xl` (144px); `--text-xs` to `--text-3xl`. No raw pixel lengths where a token exists.
-- **Radius is 0 everywhere.** No shadows, no blur, no gradients as decoration, no cards inside cards. Depth is a second keyline, a heavy rule or one step darker ground (`--color-paper-2`, `-3`).
-- **Motion:** only `transform` and `opacity`, with `--dur-micro`, `--dur-short`, `--dur-long` and `--ease-out`. Never `transition: all`. Never animate `width`, `height`, `top` or `left`. No infinite loops except a loader. Everything respects `prefers-reduced-motion` (the base stylesheet already shortens transitions; hide or skip anything that would still move).
-- **Type:** headings are `h1`/`h2` uppercase display face (global), `h3` sentence case. Labels, table heads, tags and nav links are the body face, sentence case, a step smaller, weight 500, **never uppercase or letter-spaced**. Mono is only for numbers with units, identifiers and code. Body text is never under 16px; weights are 400, 500 and display 600 only.
-- **Controls:** 40px high in the app (`--control`), 32px for the small size, square, with a visible `:focus-visible` ring (global), a hover step, an active state and a real `disabled` state. Every `<button>` has an explicit `type`. Every input has a `<label>`.
+- **Shape:** `--radius` (10px) for cards, figures and panels, `--radius-sm` (6px) for controls, `--radius-pill` for chips. `--shadow-1` for a resting card, `--shadow-2` for menus and dialogs only. No decorative gradients on app screens; no cards inside cards.
+- **Motion:** only `transform`, `opacity` and colour, with `--dur-micro`, `--dur-short`, `--dur-long` and `--ease-out`. Never `transition: all`. Never animate `width`, `height`, `top` or `left`. No infinite loops except a loader. Everything respects `prefers-reduced-motion`.
+- **Type:** headings are sentence case, weight 600. Labels, table heads, tags and nav links are a step smaller, weight 500 or 600, never uppercase or letter-spaced. Mono is only for numbers with units, identifiers and code. Body text is never under 16px.
+- **Controls:** 40px high in the app (`--control`), 32px for the small size, with a visible `:focus-visible` ring (global), a hover step, an active state and a real `disabled` state. Every `<button>` has an explicit `type`. Every input has a `<label>`.
 - **States:** every region that loads or holds user data has four states: loading (a `<Skeleton>` in the shape of what is coming), empty (`<Notice kind="empty">` saying what belongs here and the one action that fills it), error (`<Notice kind="error">` saying what broke and what to do) and full.
 - **Copy:** plain and specific. Sentence case. No em or en dashes (use a comma, colon or full stop), no emoji, no exclamation marks, no "Oops". Buttons are the verb of the action.
 - **Never invent a metric, testimonial, logo or user count.** If a number is not real data or arithmetic on the page, it does not appear.
 - Layout holds at 375px wide with no horizontal page scroll (wide tables and drawings scroll inside their own box), and the container stays capped at wide screens.
-- The first line of every CSS file is the Hallmark stamp comment. Copy it from any existing `*.module.css`.
 
-Check your screens:
+Check your screens in both themes and at phone width:
 
 ```bash
-node ~/.claude/skills/hallmark/scripts/sloplint.mjs <your folders> --genre modern-minimal --scope app --render --url http://localhost:3210/<your route>
+node scripts/shot-pages.mjs /tmp/shots /your/route            # 1440 wide, light and dark
+WIDTH=390 HEIGHT=844 node scripts/shot-pages.mjs /tmp/shots /your/route
 ```
 
-Fix every `FAIL`; fix every `REFLEX` unless there is a real reason not to, and say so in your report. The render tier writes screenshots to `.hallmark/shots/`; open the 1440 and 375 ones with the Read tool and look at them.
+Open the PNGs with the Read tool and look at them. Text contrast must pass WCAG AA in both themes.
 
 ## The UI kit: use it, do not rebuild it
 
@@ -57,8 +69,8 @@ Fix every `FAIL`; fix every `REFLEX` unless there is a real reason not to, and s
 | `Field`, `TextInput`, `TextArea`, `NumberField`, `Select` | Labelled form fields |
 | `Slider` | A labelled range input with a live value (`display`) |
 | `Segmented` | A radio group as one strip, for two to five modes |
-| `Stats`, `Stat` | A row of figures parted by hairlines. Value in mono, optional `unit` and `note` |
-| `Figure` | The double-keylined frame for a drawing, chart or simulation. `grid` draws the drafting grid |
+| `Stats`, `Stat` | A row of figures in one bordered strip. Value in mono, optional `unit` and `note` |
+| `Figure` | The bordered frame for a drawing, chart or simulation. `grid` draws a faint grid |
 | `Notice` | Empty, error and info states |
 | `Skeleton` | Loading placeholder |
 | `table` | Class names for tables: `<div className={table.wrap}><table className={table.table}>`, `table.num` for numeric cells |
@@ -85,7 +97,7 @@ You own the paths named in your brief and nothing else. Shared files are off lim
 
 - **No new dependencies.** Installed and available: `better-auth`, `drizzle-orm`, `drizzle-kit`, `@neondatabase/serverless`, `pg`, `@electric-sql/pglite`, `zod`, `vitest`. If you truly need another, say which and why in your report.
 - **Do not run `pnpm build`, `pnpm dev`, `pnpm gen` or `git` commands that change state.** Other people are working in this checkout at the same time. A dev server is already running at `http://localhost:3210`; request your route with `curl -s -o /dev/null -w "%{http_code}" http://localhost:3210/<route>` to check that it renders, and read the response for error text.
-- Do not use the shared browser pane. Use `sloplint --render` screenshots to look at your work.
+- Do not use the shared browser pane. Use `node scripts/shot-pages.mjs` screenshots to look at your work.
 
 ## Verifying your work
 
@@ -102,4 +114,4 @@ Put logic that can be tested in plain `.ts` modules with `.test.ts` beside them,
 - Server components by default; `"use client"` only where there is state, an effect or an event handler, and as low in the tree as possible.
 - No barrel re-exports of client and server code from the same file.
 - Comments say why, not what. One short comment on anything a reader would otherwise have to reverse-engineer.
-- Accessibility is part of done: semantic elements, labels, keyboard operation, `aria-live` on values that change, sufficient contrast on both sheets.
+- Accessibility is part of done: semantic elements, labels, keyboard operation, `aria-live` on values that change, sufficient contrast in both themes.

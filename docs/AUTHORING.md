@@ -195,7 +195,7 @@ GitHub-flavoured markdown tables. Use them for trade-offs, comparisons and estim
 
 ### Code
 
-Fenced blocks with a language, always. In design lessons show code or configuration a reader would really write: a schema, a query, a retry loop, a config stanza, 25 lines at most, in TypeScript, SQL, shell or YAML; arithmetic and pseudocode go in a `text` block. Build lessons follow the code rules above. Every block gets a copy button. Highlighting is three steps of one ink, so do not rely on colour to make a point: say it in the prose.
+Fenced blocks with a language, always. In design lessons show code or configuration a reader would really write: a schema, a query, a retry loop, a config stanza, 25 lines at most, in TypeScript, SQL, shell or YAML; arithmetic and pseudocode go in a `text` block. Build lessons follow the code rules above. Every block gets a copy button. Code is syntax-coloured, but do not rely on colour to make a point: say it in the prose.
 
 ## Case study anatomy
 

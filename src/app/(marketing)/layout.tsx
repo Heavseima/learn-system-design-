@@ -1,6 +1,6 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { SheetToggle } from "@/components/shell/SheetToggle";
+import { ThemeToggle } from "@/components/shell/ThemeToggle";
 import { sections } from "@/components/shell/sections";
 import { caseStudies } from "@/content/catalog";
 import { allLessons } from "@/content/curriculum";
@@ -39,7 +39,7 @@ export default function MarketingLayout({ children }: { children: ReactNode }) {
               ))}
             </ul>
             <div className={styles.navTools}>
-              <SheetToggle />
+              <ThemeToggle />
               <Link href="/sign-in" className={styles.navAction}>
                 Sign in
               </Link>
@@ -57,7 +57,7 @@ export default function MarketingLayout({ children }: { children: ReactNode }) {
                   <Link href="/sign-in">Sign in</Link>
                 </li>
                 <li className={styles.menuSheet}>
-                  <SheetToggle />
+                  <ThemeToggle />
                 </li>
               </ul>
             </details>

@@ -5,8 +5,8 @@ import { useScrollFocus } from "@/lib/use-scroll-focus";
 import styles from "./lab.module.css";
 
 /**
- * Chart primitives for labs. One ink, so series are told apart by line style
- * and weight, never by colour. Pure render: pass data, get SVG.
+ * Chart primitives for labs. Series take the chart palette in order and keep a
+ * line style as a second cue. Pure render: pass data, get SVG.
  */
 
 export interface Series {
@@ -108,10 +108,11 @@ export function LineChart({ title, series, xLabel, yLabel, xFormat = compact, yF
             </text>
           </g>
         ))}
-        {series.map((s) => (
+        {series.map((s, i) => (
           <path
             key={s.name}
             className={styles.line}
+            data-series={i + 1}
             data-style={s.style ?? "solid"}
             data-weight={s.weight ?? "normal"}
             d={s.points.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)} ${sy(p.y).toFixed(1)}`).join(" ")}
@@ -121,10 +122,10 @@ export function LineChart({ title, series, xLabel, yLabel, xFormat = compact, yF
       </div>
       {series.length > 1 && (
         <ul className={styles.legend}>
-          {series.map((s) => (
+          {series.map((s, i) => (
             <li key={s.name}>
               <svg viewBox="0 0 28 8" width="28" height="8" aria-hidden="true">
-                <path className={styles.line} data-style={s.style ?? "solid"} data-weight={s.weight ?? "normal"} d="M0 4 H28" />
+                <path className={styles.line} data-series={i + 1} data-style={s.style ?? "solid"} data-weight={s.weight ?? "normal"} d="M0 4 H28" />
               </svg>
               {s.name}
             </li>

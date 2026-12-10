@@ -338,7 +338,7 @@ function ResetControl({ signedIn }: { signedIn: boolean }) {
 
 export function DashboardSkeleton() {
   return (
-    <div className={styles.skeletonStack} aria-busy="true" aria-label="Loading your progress">
+    <div className={styles.skeletonStack} role="status" aria-busy="true" aria-label="Loading your progress">
       <Skeleton width="45%" />
       <Skeleton height="8lh" />
       <Skeleton width="30%" height="2lh" />

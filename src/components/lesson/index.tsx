@@ -18,7 +18,7 @@ const CALLOUTS = {
 /** A drawing note set apart from the prose. Use sparingly: two or three a lesson. */
 export function Callout({ kind = "note", title, children }: { kind?: keyof typeof CALLOUTS; title?: string; children: ReactNode }) {
   return (
-    <aside className={styles.callout}>
+    <aside className={styles.callout} data-kind={kind}>
       <p className={styles.calloutLabel}>{title ?? CALLOUTS[kind]}</p>
       <div>{children}</div>
     </aside>
@@ -61,15 +61,17 @@ interface ReaderProps {
   after?: ReactNode;
   /** Lessons and case studies can be marked complete; reference sheets cannot. */
   completable?: boolean;
+  /** The learning path this item belongs to; colours the crumbs and the outline. */
+  path?: string;
 }
 
 /** The reading frame shared by lessons, case studies, exercises and reference sheets. */
-export function Reader({ id, title, summary, crumbs, facts, outline, children, after, completable = true }: ReaderProps) {
+export function Reader({ id, title, summary, crumbs, facts, outline, children, after, completable = true, path }: ReaderProps) {
   const articleId = "article";
   return (
     <ContentProvider id={id}>
       {completable && children !== null && <TrackVisit />}
-      <div className={`container ${styles.reader}`}>
+      <div className={`container ${styles.reader}`} data-path={path}>
         <div className={styles.side}>
           {outline}
           {children !== null && <Toc target={articleId} />}

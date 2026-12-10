@@ -1,25 +1,27 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
-/* The register: a drawing schedule. Numbered rows, hairlines, a heavy line under each head. */
-.section { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); gap: var(--space-lg) var(--space-xl); padding-block: var(--space-xl); border-top: var(--rule-heavy) solid var(--color-rule); }
+/* The register: numbered rows in a bordered list, with a heading block beside it. */
+.section { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); gap: var(--space-lg) var(--space-xl); padding-block: var(--space-xl); border-top: var(--rule-hair) solid var(--color-rule); }
 .section:first-of-type { border-top: 0; padding-top: 0; }
 .sectionHead { display: grid; gap: var(--space-sm); align-content: start; }
-.sectionNo { font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-sm); color: var(--color-muted); }
+.sectionNo { justify-self: start; padding: var(--space-3xs) var(--space-xs); border-radius: var(--radius-pill); background: var(--path-bg, var(--color-paper-3)); font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-xs); color: var(--path, var(--color-ink-2)); }
 .sectionTitle { font-size: var(--text-2xl); max-width: 18ch; }
 .sectionTitle a { text-decoration: none; }
+.section[data-path] .sectionTitle { padding-inline-start: var(--space-sm); border-inline-start: 4px solid var(--path); }
 .sectionTitle a:hover { text-decoration: underline; text-decoration-thickness: 2px; }
 .sectionText { font-size: var(--text-md); color: var(--color-ink-2); max-width: 44ch; }
 .sectionMeta { font-size: var(--text-sm); color: var(--color-muted); }
 
-.rows { margin: 0; padding: 0; list-style: none; border-top: var(--rule-hair) solid var(--color-rule); }
-.row { display: grid; grid-template-columns: 3ch minmax(0, 1fr) auto; gap: var(--space-2xs) var(--space-md); align-items: baseline; padding: var(--space-sm) var(--space-xs) var(--space-sm) 0; border-bottom: var(--rule-hair) solid var(--color-rule-2); text-decoration: none; transition: background-color var(--dur-micro) var(--ease-out); }
-.row:hover { background: var(--color-paper-2); }
-.rowNo { font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-sm); color: var(--color-muted); }
-.rowTitle { font-weight: 500; line-height: 1.35; }
+.rows { margin: 0; padding: 0; list-style: none; border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius); background: var(--color-paper); overflow: hidden; }
+.rows > li + li { border-top: var(--rule-hair) solid var(--color-rule-2); }
+.row { display: grid; grid-template-columns: 3ch minmax(0, 1fr) auto; gap: var(--space-2xs) var(--space-md); align-items: baseline; padding: var(--space-sm) var(--space-md); text-decoration: none; transition: background-color var(--dur-micro) var(--ease-out); }
+.row:hover { background: var(--path-bg, var(--color-accent-bg)); }
+.row:hover .rowTitle { color: var(--path, var(--color-accent)); }
+.rowNo { font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-sm); color: var(--path, var(--color-muted)); }
+.rowTitle { font-weight: 600; line-height: 1.35; transition: color var(--dur-micro) var(--ease-out); }
 .rowText { grid-column: 2; font-size: var(--text-sm); line-height: 1.45; color: var(--color-ink-2); max-width: 70ch; }
 .rowFacts { display: flex; align-items: baseline; gap: var(--space-md); font-family: var(--font-outlier); font-weight: 500; font-size: var(--text-sm); color: var(--color-muted); white-space: nowrap; }
 .rowFacts span:last-child { display: inline-flex; }
 
-.flat { border-top: var(--rule-heavy) solid var(--color-rule); }
+.flat { border-top: var(--rule-hair) solid var(--color-rule); }
 
 @media (max-width: 60rem) {
   .section { grid-template-columns: minmax(0, 1fr); }

@@ -1,4 +1,3 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Blueprint · tokens and stamp of record: src/app/globals.css · v2.0.0 */
 /* "Goes with" and its lessons: the label in its own column so a long lesson title wraps under itself, not under the label. */
 .goesWith { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 var(--space-xs); min-width: 0; }
 .goesWithLinks { display: grid; gap: var(--space-3xs); margin: 0; padding: 0; list-style: none; }

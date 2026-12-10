@@ -29,6 +29,7 @@ async function LessonContent({ params }: Pick<PageProps<"/learn/[track]/[lesson]
   return (
     <Reader
       id={id}
+      path={track.path}
       title={lesson.title}
       summary={lesson.summary}
       crumbs={[{ href: "/learn", label: getPath(track.path)?.title ?? "Curriculum" }, { href: `/learn/${track.id}`, label: track.title }, { label: `Lesson ${index + 1}` }]}
