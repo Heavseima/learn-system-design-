@@ -1,4 +1,9 @@
+import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { defineConfig } from "drizzle-kit";
+
+// Node gives each resolved address 250 ms to connect. From far away from the
+// database region that is too short and migrations fail with ETIMEDOUT.
+setDefaultAutoSelectFamilyAttemptTimeout(2_000);
 
 // drizzle-kit does not read .env files itself. Node 20.12+ can, so a local
 // .env.local works for `pnpm db:migrate` without adding dotenv.

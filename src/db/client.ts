@@ -1,4 +1,5 @@
 import "server-only";
+import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import type { Database } from "./progress";
@@ -28,6 +29,10 @@ export function getDb(): Database {
   if (!db) {
     const connectionString = process.env.DATABASE_URL;
     if (!connectionString) throw new Error("DATABASE_URL is not set. Accounts are disabled on this deployment.");
+    // Neon's host resolves to several addresses, and Node gives each one 250 ms to
+    // connect before moving on. From a machine far from the database region no
+    // address answers that fast and every connection fails with ETIMEDOUT.
+    setDefaultAutoSelectFamilyAttemptTimeout(2_000);
     // A handful of connections per function instance is plenty behind PgBouncer.
     pool = new Pool({ connectionString, max: 5, idleTimeoutMillis: 10_000, connectionTimeoutMillis: 10_000 });
     db = drizzle({ client: pool, schema });
