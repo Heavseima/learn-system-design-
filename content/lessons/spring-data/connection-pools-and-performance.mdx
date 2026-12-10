@@ -222,10 +222,10 @@ Add the bulk write for step 8 below it, with the imports `java.math.BigDecimal` 
     }
 ```
 
-And an import endpoint in `OrderController.java`, before the closing brace:
+And an endpoint that triggers it, in `OrderController.java`, before the closing brace. It is not `/orders/import`, which the transactions lesson's `OrderImportController` already maps; two handlers for the same method and path fail startup with `Ambiguous mapping`:
 
 ```java
-    @PostMapping("/import")
+    @PostMapping("/bulk-import")
     public String importOrders(@RequestParam(defaultValue = "10000") int count) {
         long start = System.nanoTime();
         orders.importOrders(count);
@@ -275,9 +275,9 @@ logging.level.org.hibernate.session.metrics=debug
 8. Measure the import in three configurations: with `spring.jpa.properties.hibernate.jdbc.batch_size=1` (no batching), with the JPA lesson's `50` alone, and with all three batching properties from the batching section. For each, restart, call the import five times (the first includes JVM warm-up), then truncate, reset the statement statistics and import once more:
 
 ```bash
-curl -X POST 'localhost:8080/orders/import?count=10000'
+curl -X POST 'localhost:8080/orders/bulk-import?count=10000'
 docker exec orders-db psql -U orders -d orders -c "truncate order_line_items, orders; select pg_stat_statements_reset();"
-curl -X POST 'localhost:8080/orders/import?count=10000'
+curl -X POST 'localhost:8080/orders/bulk-import?count=10000'
 docker exec orders-db psql -U orders -d orders -c "select calls, rows, left(query, 50) as query from pg_stat_statements where query like 'insert%' order by rows desc;"
 ```
 
@@ -335,7 +335,7 @@ Your times will differ. Over a network where a round trip costs 0.5 ms, the unba
       why: "All ten connections are lent out while the database is idle, so the holders are busy with something other than SQL, typically a remote call inside a transaction. Raising the pool only delays the next exhaustion.",
     },
     {
-      q: "A database has max_connections 200. Four services each run 8 instances with the default pool. The busiest one autoscales to 20 instances. What happens?",
+      q: "A database has max_connections 200. Four services each run 4 instances with the default pool, 160 connections in all. The busiest one autoscales to 12 instances. What happens?",
       options: [
         "Nothing, Hikari shares connections between instances",
         "Postgres queues the extra connections until some close",
@@ -343,7 +343,7 @@ Your times will differ. Over a network where a round trip costs 0.5 ms, the unba
         "Each pool automatically shrinks to fit",
       ],
       answer: 2,
-      why: "Three services at 8 times 10 plus one at 20 times 10 is 440 connections against 200. Pools do not coordinate, and Postgres rejects connections beyond its limit. Cap instances, shrink pools, or add a pooler.",
+      why: "Three services at 4 times 10 plus one at 12 times 10 is 240 connections against 200, of which 197 are usable by default. Pools do not coordinate, and Postgres rejects connections beyond its limit. Cap instances, shrink pools, or add a pooler.",
     },
     {
       q: "You set hibernate.jdbc.batch_size=50 and saveAll 10,000 entities whose id uses GenerationType.IDENTITY. What do Hibernate statistics show?",

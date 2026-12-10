@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Your team gives the support assistant three tools: look up an order, search the help centre, issue a refund. In the demo it resolves a damaged-parcel complaint in four steps. In the first week of production one run calls `search_orders` 60 times with the same arguments, another refunds an order twice after a timeout, and the median run costs eight times what the estimate said because every step resends the whole conversation.
 
-The missing parts were ordinary engineering: a loop with no bounds, a write tool with no idempotency, and no budget. An agent is a control loop around a non-deterministic planner, and it needs the limits, contracts and permissions you would put around any process that acts on your behalf. This lesson covers the loop, tool design, the Model Context Protocol, and the controls that keep a run bounded, permitted and observable.
+The missing parts were ordinary engineering: a loop with no bounds, a write tool with no idempotency, and no budget. An agent is a control loop around a non-deterministic planner, and it needs the limits, contracts and permissions you would put around any process that acts on your behalf. This lesson builds on the previous one's rule that model output is untrusted. It covers the loop, tool design, the Model Context Protocol, the controls that keep a run bounded, permitted and observable, and when to buy the loop.
 
 ## What an agent is, mechanically
 
@@ -141,7 +141,7 @@ output (200 per step)   = 4,000 tokens
 cost = 365,000 * 3 / 1e6 + 4,000 * 15 / 1e6 = 1.095 + 0.06 = about $1.16
 ```
 
-A single call at step 1 costs about 1.5 cents. Twenty steps cost about 75 times that, and input is 95% of it. Prompt caching and context trimming attack exactly this term; the numbers are in [Cost and latency](/learn/ai-systems/llm-cost-and-latency).
+A single call at step 1 costs about 1.5 cents. Twenty steps cost about 75 times that, and input is 95% of it. Prompt caching and context trimming attack exactly this term; [Cost and latency](/learn/ai-systems/llm-cost-and-latency), later in this track, works the numbers.
 
 <ArchDiagram
   title="An agent loop with budget and tool policy"
@@ -176,7 +176,7 @@ A single call at step 1 costs about 1.5 cents. Twenty steps cost about 75 times 
 
 ## Permissions: what a run is allowed to touch
 
-The model's output is untrusted input that names an action. Anything it can read or do, a prompt injection in a retrieved document can try to make it read or do. Design permissions so the worst case is bounded, and read [Prompt injection, guardrails and data boundaries](/learn/ai-systems/llm-security) for the attack side.
+The model's output is untrusted input that names an action. Anything it can read or do, a prompt injection in a retrieved document can try to make it read or do. Design permissions so the worst case is bounded, using the containment controls from [Prompt injection, guardrails and data boundaries](/learn/ai-systems/llm-security).
 
 | Tool class | Example | Default control |
 | --- | --- | --- |
@@ -202,7 +202,20 @@ Reach for sub-agents when the subtasks are independent, each needs a lot of read
 
 ## Observability: the trace of a run
 
-When a run goes wrong you need its reasoning, not just its HTTP calls. Record each run as one trace: a root span for the run, a span per model call (model and prompt version, tokens, cost, stop reason) and a span per tool call (name, arguments, result size, error flag, latency). Keep the message history alongside, redacted and with a retention period, and tag everything with run id, tenant and stop reason so "why did this run cost $9" is a query. [Evals and observability](/learn/ai-systems/evals-and-llm-observability) covers the span conventions.
+When a run goes wrong you need its reasoning, not just its HTTP calls. Record each run as one trace: a root span for the run, a span per model call (model and prompt version, tokens, cost, stop reason) and a span per tool call (name, arguments, result size, error flag, latency). Keep the message history alongside, redacted and with a retention period, and tag everything with run id, tenant and stop reason so "why did this run cost $9" is a query. [Evals and observability](/learn/ai-systems/evals-and-llm-observability) covered the span conventions.
+
+## Build the loop, use an SDK or rent a platform
+
+Many teams should own the loop above. An **agent SDK** runs the loop as a library in your process. As of December 2026 that includes [OpenAI's Agents SDK](https://openai.github.io/openai-agents-python/) (OpenAI's Responses API by default, with adapters for other providers) and Anthropic's [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview) (the loop, tools, permissions and hooks behind Claude Code, for Claude models). A **hosted platform** runs the loop and a sandbox for you: Anthropic's Claude Managed Agents, in beta, runs sessions in a managed or self-hosted sandbox, and [Amazon Bedrock AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agents-tools-runtime.html) hosts agents from any framework with each session in its own microVM.
+
+| | Own loop | Agent SDK | Hosted platform |
+| --- | --- | --- | --- |
+| Budgets, approvals, loop limits | Your code | Hooks and configuration | The platform's settings |
+| Models and fallback | Any, through your gateway | Often one provider first | Usually the platform's models |
+| Sandbox and durable runs | You build them (next lesson) | Partly | Included |
+| Where transcripts live | Your stores | Your process and its trace exporter | The vendor's, by default |
+
+Buy when you need a sandboxed agent that runs for hours and building that runtime would be a project of its own. Build when the task is a workflow with one agentic step, when calls must go through your gateway with cross-provider fallback, or when data terms rule a platform out: [Anthropic's documentation](https://platform.claude.com/docs/en/managed-agents/overview) says Managed Agents is not eligible for zero data retention or HIPAA coverage, except when self-hosted. Either way you own tool design, the executor's policy checks, idempotency keys, budgets and evals. No SDK knows your refund policy.
 
 ## Failure modes
 
@@ -221,7 +234,7 @@ When a run goes wrong you need its reasoning, not just its HTTP calls. Record ea
 A tool that "just retries" a write inside the executor and also lets the model retry turns one refund into up to four. Retries belong in one layer, and every layer that can repeat a write must carry the same idempotency key.
 </Callout>
 
-The platform-level version of these controls, with queued runs, sandboxes and cost ceilings, is worked through in the [agent platform case study](/case-studies/agent-platform), and runs that last hours are the subject of [Long-running agents](/learn/ai-systems/durable-agents-and-memory).
+The [agent platform case study](/case-studies/agent-platform) works these controls through with queued runs, sandboxes and cost ceilings, and the next lesson, [Long-running agents](/learn/ai-systems/durable-agents-and-memory), keeps runs correct for hours.
 
 ## Checklist
 

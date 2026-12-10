@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 At 14:07 checkout starts returning errors to 8% of requests. Four engineers join a call. Two of them start reading logs, one restarts pods to see if it helps, and someone from support asks in three different channels whether it is fixed. At 14:40 nobody can say what has been tried, the restarts have made the graphs harder to read, and customers have heard nothing. The bug turns out to be in a deploy from 13:55 that a rollback would have undone in five minutes.
 
-Most of the time lost in incidents goes to coordination, not to hard technical problems. This lesson gives you the structure that fixes that: when to declare an incident, who does what, the order of work (mitigate first, diagnose later), the mitigations to have ready before you need them, and a postmortem format that changes the system.
+Most of the time lost in incidents goes to coordination, not to hard technical problems. This lesson gives you the structure that fixes that: when to declare an incident, who does what, the order of work (mitigate first, diagnose later), the mitigations to have ready before you need them and how to rehearse them, and a postmortem format that changes the system.
 
 ## What counts as an incident
 
@@ -92,6 +92,33 @@ Rollback is the most valuable of these, which is why [safe deploys](/learn/relia
 Keep a short "first five minutes" section at the top of every service's runbook: the dashboard, how to roll back, the kill switches and what each one turns off. A runbook nobody can find at 3 a.m. does not exist.
 </Callout>
 
+## Rehearse it: game days and a first chaos experiment
+
+Every mitigation in that table is a claim until someone has used it under pressure. AWS's Well-Architected reliability pillar (best practice REL12-BP05, checked December 2026) defines a game day as a scheduled exercise in which your team responds to a simulated failure in a production-like environment, using the same people and procedures as a real event. Among its anti-patterns: recovery procedures that are documented but never exercised, exercises that include only technical staff, and game days that stakeholders were not told about in advance.
+
+The fault at the centre of a game day is a chaos experiment. The Principles of Chaos Engineering give it four steps: define steady state as a measurable output (checkout success rate, p99 latency), hypothesise that it holds while the fault is present, inject a fault that mirrors a real one, and look for a difference. They also say to minimise the blast radius.
+
+A safe first experiment exercises a mitigation you already depend on, such as the kill switch for one non-essential feature. The figures here are illustrative.
+
+1. **Write the hypothesis and the abort rule first.** "With recommendations switched off, product page p99 stays under 400 ms and errors under 0.1%. Switch back if errors exceed 0.5% for two minutes."
+2. **Run it in staging, then in production during working hours**, announced in advance, with the on-call engineer present and an IC named.
+3. **Flip the switch, watch steady state for 15 minutes, flip it back.** Forcing a circuit breaker open, as the [timeouts lesson](/learn/reliability/timeouts-retries-breakers) suggests, is a good second experiment.
+
+Write it down in the postmortem format: the hypothesis, the steady-state metric and abort rule, who held which role, a timestamped timeline, everything that differed from the hypothesis (a runbook step that was wrong, an alert that did not fire, a dashboard nobody could find), and actions with one owner and a date. Widen the scope as experiments pass: a dependency timing out, a zone drained, and then a region failover, which the next lesson, [Multi-region and disaster recovery](/learn/reliability/multi-region-and-dr), plans for.
+
+### A production readiness checklist
+
+Rehearsal is one part of being ready for launch. The Google SRE book (chapter 32) describes a production readiness review covering six areas. Here is what "ready" means for each, using this track's lessons:
+
+| Area | Ready means |
+| --- | --- |
+| Architecture and dependencies | Every dependency has a timeout, a retry budget and a fallback ([timeouts and retries](/learn/reliability/timeouts-retries-breakers)) |
+| Instrumentation and monitoring | SLOs are defined, burn-rate alerts page, every alert links a runbook ([SLOs](/learn/reliability/slos-and-error-budgets), [observability](/learn/reliability/observability)) |
+| Emergency response | A staffed rotation, a severity table, rollback and kill switches exercised in a game day, and a backup restored and timed (next lesson) |
+| Capacity planning | Load tested to expected peak plus headroom, quotas checked ([load testing](/learn/scaling/load-testing-and-profiling)) |
+| Change management | Canary with automatic rollback, migrations by expand and contract ([safe deploys](/learn/reliability/safe-deploys)) |
+| Performance | Latency, availability and efficiency measured against the SLO and a cost per request |
+
 ## The blameless postmortem
 
 A postmortem exists to change the system so this incident, and its whole class, becomes less likely or less harmful. The SRE book recommends writing one after any user-visible outage beyond a threshold, any data loss, any on-call intervention such as a rollback, a long time to resolve, or a monitoring failure. Blameless means it assumes everyone acted reasonably on the information they had, and asks why the system made the mistake easy. "Engineer deployed a bad change" leads to "be more careful". "Nothing between merge and 100% of traffic could catch a config typo" leads to a canary.
@@ -116,7 +143,7 @@ Contributing factors
   - Tests covered discounts only with fixed-amount coupons.
   - The deploy went to 100% at once; the canary stage was skipped for
     "low-risk refactors", which had no definition.
-  - Nobody checked recent deploys until 22 min into the incident.
+  - Nobody checked recent deploys until 22 min after the page.
 
 What went well
   - Alert fired within 2 minutes. Rollback took 5 minutes, as rehearsed.
@@ -163,6 +190,7 @@ On-call quality decides incident quality, because a tired engineer paged for the
 - [ ] Public and internal updates have a stated cadence and an owner.
 - [ ] Postmortems are written for every qualifying incident, and each action has one owner and a date.
 - [ ] Pages per shift are tracked, and noisy alerts are fixed or deleted each week.
+- [ ] A game day this quarter exercised rollback and at least one kill switch, with a written hypothesis, abort rule and owned actions.
 
 ## Check yourself
 
@@ -221,4 +249,5 @@ On-call quality decides incident quality, because a tired engineer paged for the
 - [Postmortem Culture: Learning from Failure](https://sre.google/sre-book/postmortem-culture/), Google SRE book, chapter 15. Triggers for a postmortem and what blameless means in practice.
 - [Being On-Call](https://sre.google/sre-book/being-on-call/), Google SRE book, chapter 11. Load limits, rotation sizes and the case for actionable alerts.
 - [Incident Response guide: different roles](https://docs.pagerduty.com/ops-guides/incident-response-guide/different-roles), PagerDuty. The IC, deputy, scribe, subject matter expert and liaison roles, with what each one does and does not do.
-- [Incident Response guide: severity levels](https://docs.pagerduty.com/ops-guides/incident-response-guide/severity-levels), PagerDuty. A worked severity scale with criteria and examples.
+- [REL12-BP05 Conduct game days regularly](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel12-bp05.html), AWS Well-Architected Framework. How to plan, run and follow up a game day, with its common anti-patterns.
+- [Principles of Chaos Engineering](https://principlesofchaos.org/). The four-step experiment and the advanced principles, including minimising blast radius.

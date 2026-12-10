@@ -24,6 +24,8 @@ Indirect injection is the one that changes system design. Greshake and colleague
 
 ## An indirect injection, step by step
 
+The attack runs through tools, so here is the minimum you need about them. A tool is a function your code describes to the model by name, purpose and a JSON Schema for its arguments: `search_mail(query)`, `send_reply(to, body)`. The model never executes anything. It replies with a tool call, a tool name plus arguments, and your code decides whether to run it and appends the result to the context as more text. An application that repeats this until the task is done is an agent. Tools are how a model reads a mailbox or sends mail, and every tool result is one more channel an attacker can write into. The [next lesson](/learn/ai-systems/agents-and-tools) builds the loop and the Model Context Protocol (MCP) that standardises how tools are served.
+
 Here is the opening attack, slowed down. The assistant has two capabilities that are each reasonable: searching the mailbox, and replying in Markdown that the web client renders.
 
 <SequenceDiagram
@@ -119,7 +121,7 @@ The drawing shows where those controls sit relative to the model.
 
 Retrieval deserves a second look because it fails silently. If permissions are a sentence in the prompt ("only use documents the user may see"), the model has already read the forbidden documents by the time it decides. Enforce permissions as a filter in the retrieval query, from the caller's identity, the same way [multi-tenant isolation](/learn/security/multi-tenancy) works for any shared store. OWASP lists the failure under LLM09:2026 Vector and Embedding Weaknesses.
 
-For agents with many tools, the permission model is covered in [agents and tool use](/learn/ai-systems/agents-and-tools).
+The next lesson, [Agents, tool use and MCP](/learn/ai-systems/agents-and-tools), applies these controls to the agent loop, tool by tool. Whose credentials a tool call carries, and how agents and MCP servers get them, is covered under machine principals in the [authorization lesson](/learn/security/authorization).
 
 ## Guardrails are a probabilistic layer
 

@@ -86,7 +86,7 @@ A sweeper runs every 10 s and, in one transaction per batch, marks `active` hold
 The card call takes seconds and sometimes much longer, so it never runs while a row lock is held.
 
 1. The buyer submits payment. The hold moves from `active` to `paying` with a conditional update (`WHERE state = 'active' AND expires_at > now()`). The sweeper only expires `active` holds.
-2. The API calls the provider with the order id as the provider's idempotency key.
+2. The API calls the provider with an idempotency key made of the order id and the payment attempt number. A retry of the same attempt reuses the key; a second card is a new attempt with a new key, because a provider such as Stripe replays the stored result, including a decline, for a repeated key.
 3. On success, the hold becomes `sold` and the order is written. On a decline, the hold returns to `active` with its remaining time so the buyer can try another card.
 4. A `paying` hold older than 15 minutes is reconciled against the provider: paid becomes `sold`, unpaid is released.
 

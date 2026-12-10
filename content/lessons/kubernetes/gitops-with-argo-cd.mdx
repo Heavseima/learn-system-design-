@@ -4,7 +4,7 @@ The order service deploys from GitHub Actions: the workflow holds credentials fo
 
 Your task is to move the service to GitOps: the desired state of every environment lives in a Git repository, a controller inside each cluster pulls it and keeps the cluster matching it, and CI never touches the cluster. By the end you will have Argo CD running on the local kind cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture), deploying the order service from your own repository, scaling it by commit and undoing a manual change by itself. Written against Argo CD 3.6.4, Kubernetes 1.37, kind 0.33 and Kustomize 5.8 (December 2026).
 
-This lesson assumes the delivery pipeline from [continuous delivery](/learn/cicd/continuous-delivery) and the Deployment basics from [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services).
+It builds on the Kustomize base and overlays from the previous lesson, [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize), and on the push-based pipeline from [continuous delivery](/learn/cicd/continuous-delivery) in the CI/CD track, which it replaces.
 
 ## The four GitOps principles
 
@@ -35,7 +35,7 @@ orders-config/
 
 The separation pays for itself in four ways. The configuration history is a clean deploy log, not interleaved with code commits. Access differs: many people merge code, few approve production configuration. CI's commit to update an image does not retrigger the build that produced it. And the controller reads a small repository instead of the whole codebase.
 
-Environments are Kustomize overlays: one base and a small patch per environment ([rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize) covers Kustomize properly). In `apps/orders/base/deployment.yaml`:
+Environments are Kustomize overlays, one base and a small patch per environment, as in the previous lesson. In `apps/orders/base/deployment.yaml`:
 
 ```yaml
 apiVersion: apps/v1
@@ -70,7 +70,7 @@ spec:
               memory: 512Mi
 ```
 
-The readiness probe calls Actuator's readiness group, which Spring Boot exposes on its own when it detects Kubernetes ([probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) covers it), so a pod receives traffic only once the application reports ready. In `apps/orders/base/service.yaml`:
+The readiness probe calls Actuator's readiness group, which Spring Boot exposes on its own when it detects Kubernetes (as in [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling)), so a pod receives traffic only once the application reports ready. In `apps/orders/base/service.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -155,7 +155,7 @@ An application can be `Synced` and `Degraded`: the cluster matches Git exactly, 
 
 By default Argo CD checks Git every 120 seconds plus up to 60 seconds of jitter (`timeout.reconciliation` in the `argocd-cm` ConfigMap), so a merge reaches the cluster within about three minutes. A webhook from your Git host removes most of that delay.
 
-You tell Argo CD what to deploy with an `Application` resource, which lives in the `argocd` namespace. In `orders-dev.yaml` (replace `YOUR-USER`):
+You tell Argo CD what to deploy with an `Application`, a [custom resource](/learn/kubernetes/networking-and-ingress#custom-resources-and-operators) its install adds, which lives in the `argocd` namespace. In `orders-dev.yaml` (replace `YOUR-USER`):
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -226,7 +226,7 @@ For dev, CI can push directly. For production, CI pushes a branch and opens a pu
 
 Once there are several services and environments, writing each `Application` by hand gets old. The **app of apps** pattern is an Application whose path contains other Application manifests, so one bootstrap Application creates the rest. **ApplicationSet** is a controller shipped with Argo CD that generates Applications from a template and a generator: the list generator from a fixed list, the cluster generator from registered clusters, the Git generator from directories in a repository (one Application per `overlays/*` directory, for example), and matrix to combine two. Use ApplicationSet when the Applications follow a pattern, and app of apps when they do not.
 
-Secrets are the hard part of "everything in Git". A Kubernetes `Secret` manifest is base64, not encrypted, so committing one publishes the password to everyone who can read the repository and to every clone, forever. Two patterns are standard. **Sealed Secrets** encrypts the secret with a public key so that only the controller in the cluster can decrypt it, and the encrypted `SealedSecret` is safe to commit. **External Secrets Operator** commits only a reference (`ExternalSecret`) and fetches the value from a secrets manager such as AWS Secrets Manager or Vault at runtime. [Environments and secrets](/learn/platform/environments-and-secrets) and [secrets and encryption](/learn/security/secrets-and-encryption) compare them.
+Secrets are the hard part of "everything in Git". A Kubernetes `Secret` manifest is base64, not encrypted, so committing one publishes the password to everyone who can read the repository and to every clone, forever. Two patterns are standard. **Sealed Secrets** encrypts the secret with a public key so that only the controller in the cluster can decrypt it, and the encrypted `SealedSecret` is safe to commit. **External Secrets Operator** commits only a reference (`ExternalSecret`) and fetches the value from a secrets manager such as AWS Secrets Manager or Vault at runtime. [Secrets and encryption](/learn/security/secrets-and-encryption) compares them, and [environments and secrets](/learn/platform/environments-and-secrets), in the platform track, runs a store.
 
 <Callout kind="decision">
 Prefer an external secrets manager when you already run one: rotation happens in one place and Git never holds even ciphertext. Sealed Secrets suits small teams without a manager, at the cost of re-sealing every secret per cluster and guarding the controller's private key.
@@ -318,7 +318,7 @@ kubectl -n orders-dev scale deployment orders --replicas=5
 
 The watch shows the desired count jump to 5 and, a few seconds later, return to 2 as self-heal re-applies Git. Run `kubectl -n argocd get application orders-dev -o jsonpath='{.status.operationState.message}'` to see the sync that did it.
 
-8. Roll back by revert: `git revert --no-edit HEAD && git push`, refresh as in step 6, and the Deployment returns to one replica. Clean up, leaving the cluster for the Kubernetes track: `kubectl delete -f orders-dev.yaml` (the finalizer removes the Deployment and Service), then `kubectl delete -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml` and `kubectl delete namespace argocd orders-dev`.
+8. Roll back by revert: `git revert --no-edit HEAD && git push`, refresh as in step 6, and the Deployment returns to one replica. Clean up, keeping the cluster for the rest of the track: `kubectl delete -f orders-dev.yaml` (the finalizer removes the Deployment and Service), then `kubectl delete -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml` and `kubectl delete namespace argocd orders-dev`.
 
 ## Common mistakes
 

@@ -14,7 +14,7 @@ Kubernetes asks three different questions, and each probe must answer only its o
 | Liveness | Is this process broken beyond self-repair? | Only in-process state: is the application context running | Container restarted |
 | Readiness | Should this pod get traffic right now? | That the app has started and is not shutting down; optionally a dependency only this pod uses | Pod removed from Service endpoints, not restarted |
 
-Spring Boot maintains an `ApplicationAvailability` with a liveness state (`CORRECT` or `BROKEN`) and a readiness state (`ACCEPTING_TRAFFIC` or `REFUSING_TRAFFIC`), and exposes them as the `liveness` and `readiness` health groups at `/actuator/health/liveness` and `/actuator/health/readiness`. In Spring Boot 4.2, `management.endpoint.health.probes.enabled` defaults to `true`, so the groups exist even outside Kubernetes (the old `management.health.probes.enabled` is deprecated). Readiness flips to `ACCEPTING_TRAFFIC` only after the application has started, and back to `REFUSING_TRAFFIC` when shutdown begins.
+Spring Boot maintains an `ApplicationAvailability` with a liveness state (`CORRECT` or `BROKEN`) and a readiness state (`ACCEPTING_TRAFFIC` or `REFUSING_TRAFFIC`), and exposes them as the `liveness` and `readiness` health groups at `/actuator/health/liveness` and `/actuator/health/readiness`. In Spring Boot 4.2, `management.endpoint.health.probes.enabled` defaults to `true`, so the groups exist even outside Kubernetes (the old `management.health.probes.enabled` is no longer read). Readiness flips to `ACCEPTING_TRAFFIC` only after the application has started, and back to `REFUSING_TRAFFIC` when shutdown begins.
 
 **What must not be in liveness: anything outside the process.** If liveness includes the database, a database blip fails liveness on every pod together, Kubernetes restarts all of them, and the restart storm arrives just as the database recovers. Spring Boot adds no other indicators to these groups by default; keep it that way for liveness. For readiness it is a judgement call: a shared database that every pod depends on does not belong there either, because taking every pod out of the Service turns a slow database into a total outage with no error messages.
 
@@ -107,7 +107,7 @@ Kubernetes gives configuration to a container two ways, and Spring Boot reads bo
 
 ## Traces and logs that cross services
 
-With `spring-boot-starter-opentelemetry` on the classpath, Spring Boot 4 starts a trace for each incoming request, propagates it on outgoing calls made through the auto-configured `RestClient.Builder` (or `KafkaTemplate` with observation enabled), and exports spans over OTLP to the endpoint in `management.opentelemetry.tracing.export.otlp.endpoint` (the Boot 3 name, `management.otlp.tracing.endpoint`, is deprecated). The default sampling probability is 0.1; the configuration above samples everything, which suits a demo, not production traffic.
+With `spring-boot-starter-opentelemetry` on the classpath, Spring Boot 4 starts a trace for each incoming request, propagates it on outgoing calls made through the auto-configured `RestClient.Builder` (or `KafkaTemplate` with observation enabled), and exports spans over OTLP to the endpoint in `management.opentelemetry.tracing.export.otlp.endpoint` (the Boot 3 name, `management.otlp.tracing.endpoint`, is no longer read: Boot 4's metadata marks it with deprecation level `error`, so setting it silently does nothing). The default sampling probability is 0.1; the configuration above samples everything, which suits a demo, not production traffic.
 
 The trace id also goes into every log line. To check propagation, a scratch build of orders added a throwaway `EchoCheck` controller whose `outer` endpoint called an `inner` endpoint through a `RestClient` from the auto-configured builder; `inner` logged the `traceparent` header it received:
 
@@ -411,7 +411,7 @@ kubectl get pods -l app=orders
       why: "Liveness failure means restart, and every pod sees the same database. Three failures in 30 seconds restarts them all together, turning a slow minute into an outage. Removal from the Service is what readiness does.",
     },
     {
-      q: "A Deployment has terminationGracePeriodSeconds 30, a preStop sleep of 10 seconds, and Boot's default shutdown phase timeout. A 25-second request is in flight when the pod is deleted. What does the client see?",
+      q: "A Deployment has terminationGracePeriodSeconds 30, a preStop sleep of 10 seconds, and Boot's default shutdown phase timeout. When the preStop sleep ends and SIGTERM arrives, a request that needs 25 more seconds is in flight. What does the client see?",
       options: [
         "A normal response, because graceful shutdown waits up to 30 seconds",
         "A 503 from Spring, because readiness is down",
@@ -419,7 +419,7 @@ kubectl get pods -l app=orders
         "A redirect to another pod",
       ],
       answer: 2,
-      why: "The grace period counts from deletion and includes the preStop sleep, so the JVM has only 20 seconds after SIGTERM. The fix is a grace period above sleep plus shutdown timeout, 45 seconds in this lesson.",
+      why: "The grace period counts from deletion and includes the preStop sleep, so the JVM has only 20 seconds after SIGTERM and the request needs 25. The fix is a grace period above sleep plus shutdown timeout, 45 seconds in this lesson.",
     },
     {
       q: "Graceful shutdown is on and logs show every request completing, yet the ingress reports a few 502s on each deploy. What is the most likely cause?",

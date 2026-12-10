@@ -2,11 +2,11 @@ export const reviewed = "2026-12";
 
 A partner integration needs bigger pages from `GET /orders`, so product asks for the maximum page size to become configuration instead of the hard-coded 100. It is a four-line change. Getting it to production safely touches every tool on the DevOps path: a pull request, CI, an image, a registry, a configuration repository, Argo CD, a rolling update, Prometheus and an alert. This lesson follows that one change from `git push` to a monitored rollout, then follows a bad release of it back out by reverting one commit.
 
-Every file the cluster reads appears in full, the CI workflow is the one the CI/CD track built, and they agree with each other: the image name, the `app: orders` label, port 8080 named `http`, the probe paths, the job label the alert queries. That consistency is the point. Most failed deploys are not bad code; they are two files that disagree about a name. Written against Spring Boot 4.2 on Java 25, GitHub Actions with the action versions pinned in [GitHub Actions in practice](/learn/cicd/github-actions), Argo CD 3.6, Kubernetes 1.37 documentation, Prometheus 3.16 and Trivy 0.77.
+Every file the cluster reads appears in full, the CI workflow is the one the CI/CD track built, and they agree with each other: the image name, the `app: orders` label, port 8080 named `http`, the probe paths, the job label the alert queries. Most failed deploys are not bad code; they are two files that disagree about a name. Written against Spring Boot 4.2 on Java 25, GitHub Actions with the action versions pinned in [GitHub Actions in practice](/learn/cicd/github-actions), Argo CD 3.6, Kubernetes 1.37 documentation, Prometheus 3.16 and Trivy 0.77.
 
-The release is `1.0.1`, and its bad follow-up is a configuration change on the same image rather than a new broken image (the track's usual `2.0.0`). That is deliberate: the failure this lesson needs is one that no image change, scan or probe can see.
+The release is `1.0.1`, and its bad follow-up is a configuration change on the same image rather than a new broken image (the track's usual `2.0.0`). The failure this lesson needs is one no image change, scan or probe can see.
 
-The hands-on has two tiers. Tier one runs on Docker alone and we ran it: build, scan, run, and an alert rule tested and then fired against a local Prometheus. Tier two is the full path on GitHub and a local kind cluster; we verified it line by line against current documentation but could not execute it here, and it is marked as such.
+The hands-on has two tiers. Tier one runs on Docker alone and we ran it: build, scan, run, and an alert rule tested and then fired against a local Prometheus. Tier two is the full path on GitHub and a local kind cluster, verified line by line against current documentation but not executed here.
 
 ## The change and its pull request
 
@@ -120,7 +120,7 @@ jobs:
           gh pr create --fill --base main
 ```
 
-The job holds a fine-grained token for `orders-config` only, no cluster credentials, and a `GITHUB_TOKEN` with no permissions. Values reach the script through `env`, not `${{ }}` inside `run`, so nothing can inject shell. `IMAGE` uses `github.repository`, so the repository must be named `orders` with a lowercase owner, as in the track. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 in its image of late November 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
+The job holds a fine-grained token for `orders-config` only, no cluster credentials, and a `GITHUB_TOKEN` with no permissions. Values reach the script through `env`, not `${{ }}` inside `run`, so nothing can inject shell. `IMAGE` uses `github.repository`, so the repository must be named `orders` with a lowercase owner, as in the track. `kustomize` and `gh` are preinstalled on GitHub's `ubuntu-24.04` runner image (Kustomize 5.8.3 in its image of late November 2026). The layout of `orders-config` is the one from [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd). In `apps/orders/overlays/production/kustomization.yaml`, after CI's edit:
 
 ```yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -141,7 +141,7 @@ images:
 
 ## The cluster side: base manifests and the Argo CD Application
 
-The base matches the Kubernetes track: label `app: orders`, container port 8080 named `http`, probes on Actuator's health groups. In `apps/orders/base/deployment.yaml`:
+The base matches the Kubernetes track: label `app: orders`, container port 8080 named `http`, probes on Actuator's health groups, and a security context that passes [Pod Security `restricted`](/learn/kubernetes/rbac-and-cluster-security). In `apps/orders/base/deployment.yaml`:
 
 ```yaml
 apiVersion: apps/v1
@@ -165,9 +165,15 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: orders
           image: orders:1.0.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: http
               containerPort: 8080
@@ -558,7 +564,7 @@ The two lines come from two runs of the command, about two minutes apart. There 
 
 We could not run this tier here: it needs a GitHub account and a Kubernetes cluster. Every file and command was checked against the current GitHub Actions, Argo CD, Prometheus Operator and Kubernetes documentation. Expected outputs below are the documented shapes.
 
-1. Create the local kind cluster from [how Kubernetes works](/learn/kubernetes/kubernetes-architecture), install Argo CD 3.6.4 as in [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd), and install the kube-prometheus-stack Helm chart with release name `kube-prometheus-stack` in namespace `monitoring`.
+1. Create the local kind cluster from [how Kubernetes works](/learn/kubernetes/kubernetes-architecture) (after `kind delete cluster` if the old one remains), install the current Argo CD 3.6 patch as in [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd), and install the kube-prometheus-stack Helm chart with release name `kube-prometheus-stack` in namespace `monitoring`.
 2. Create two repositories, `orders` (code, `Dockerfile`, `ci.yml` and `deploy.yml`) and `orders-config` (the `apps/orders` tree and `argocd/orders-production.yaml`), replacing `acme` with your lowercase user name. Add a fine-grained token with contents and pull-request write access to `orders-config` only, as the `CONFIG_REPO_TOKEN` secret of `orders`. Make the package public after the first push, or give the cluster a pull secret.
 3. `kubectl apply -f argocd/orders-production.yaml`. Push a branch with the change, open the PR, and merge it after `Build and test` passes.
 4. When the `CI` run on `main` finishes, its `production` job has opened a promotion PR in `orders-config`. Merge it and watch: `kubectl -n orders-prod rollout status deployment/orders` ends with `deployment "orders" successfully rolled out`, and `kubectl -n argocd get application orders-production` shows `Synced` and `Healthy`.

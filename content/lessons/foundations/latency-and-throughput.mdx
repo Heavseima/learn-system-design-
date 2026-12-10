@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order history endpoint shows an average latency of 45 ms on the dashboard, and support has a queue of tickets saying the app hangs. Both are true. The p99 is 1.2 seconds, so at 1,000 requests a second, ten requests every second take longer than that, and a user who opens the screen a few times a day meets one sooner or later.
 
-Then one afternoon the shipping service it calls slows from 50 ms to 500 ms. Nothing in the order service changed, yet it stops answering health checks and the load balancer pulls every instance.
+Then one afternoon the shipping service it calls slows from 40 ms to 490 ms. Nothing in the order service changed, yet it stops answering health checks and the load balancer pulls every instance.
 
 Both incidents come from reading latency numbers wrongly. This lesson gives you the relationship between latency, throughput and concurrency, how to read percentiles, the handful of latency figures worth carrying in your head, and how to split one request's budget across its hops.
 

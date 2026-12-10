@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 A support ticket arrives on a Friday: a customer opened `/invoices/48213`, changed the last digit, and was looking at another company's invoice. Every request in the log carried a valid session. The login system worked perfectly. The handler loaded the invoice by id and never asked whether it belonged to the caller.
 
-That bug is not exotic. Broken access control is A01 in the OWASP Top 10 for 2025, and OWASP reports that 100% of the applications tested had some form of it. This lesson gives you the question every request must answer, the three models for answering it, where to put the checks so one missed line does not leak data, and how to prove with tests that it holds.
+That bug is not exotic. Broken access control is A01 in the OWASP Top 10 for 2025, and OWASP reports that 100% of the applications tested had some form of it. This lesson gives you the question every request must answer, the three models for answering it, where to put the checks so one missed line does not leak data, how to prove with tests that it holds, and how the same rules apply to services and AI agents.
 
 ## The question every request must answer
 
@@ -112,7 +112,7 @@ async function refundInvoice(ctx: RequestContext, invoiceId: string) {
 }
 ```
 
-Policy-as-code engines make the PDP a separate, testable artefact. The Open Policy Agent documentation describes OPA as decoupling policy decisions from enforcement: your service sends structured input as JSON, a policy written in OPA's Rego language evaluates it, and OPA returns a decision. Cedar, a policy language whose documentation is at cedarpolicy.com, writes rules as `permit` and `forbid` statements over principal, action, resource and context; a request is denied unless some `permit` matches, and any matching `forbid` overrides every `permit`. With either, policies live in version control, get reviewed like code and can be unit tested apart from the service.
+Policy-as-code engines make the PDP a separate, testable artefact. The Open Policy Agent documentation describes OPA as decoupling policy decisions from enforcement: your service sends structured input as JSON, a policy written in OPA's Rego language evaluates it, and OPA returns a decision. Cedar, a policy language whose documentation is at cedarpolicy.com, writes rules as `permit` and `forbid` statements over principal, action, resource and context; a request is denied unless some `permit` matches, and any matching `forbid` overrides every `permit`. With either, policies live in version control, get reviewed like code and can be unit tested apart from the service. For relationship-based models you rarely build the store yourself: open-source Zanzibar-style services such as OpenFGA and SpiceDB hold the tuples and answer checks. The OpenID Foundation's AuthZEN Authorization API 1.0, a final specification since January 2026, standardises the request and response between enforcement and decision points, so the handler code does not change when the engine does.
 
 <Callout kind="production">
 A separate engine adds a network hop to every request. Run it as a sidecar or library next to the service, keep the data it needs (roles, relationships) close to it, and decide whether it fails open or closed when it is unreachable. For authorization the answer is closed.
@@ -131,6 +131,18 @@ Three words get confused in design reviews, and the confusion ends up in tokens.
 A scope is a ceiling on the client, not a grant to the user: a token with `invoices:write` held by a viewer still cannot write, because the user lacks the permission. The effective right is the intersection.
 
 Keep fine-grained, fast-changing state out of tokens for two reasons. Size: a user who can see 5,000 projects with 36-character UUIDs would carry 180,000 characters of ids before any encoding, far more than belongs in a request header. Staleness: claims are frozen until the token expires, so a removed permission keeps working for the token's lifetime. Put identity, tenant, scopes and at most a coarse role in the token, and look up the rest at decision time.
+
+## Machine principals: services, pipelines and agents
+
+Every principal so far has been a person. Services, CI jobs, scheduled scripts, AI agents and MCP servers are principals too. They usually outnumber the people in an organisation's identity systems, and they are managed worse: nobody offboards a service account when its project ends. The [OWASP Non-Human Identities Top 10](https://owasp.org/projects/non-human-identities-top-10) (2025 edition, the current one as of December 2026) ranks improper offboarding first and secret leakage second, and also lists overprivileged identities, long-lived secrets, one identity reused across workloads, and humans using a machine's credentials. The controls follow from that list:
+
+- **One identity per workload, with an owner.** Each service, pipeline and agent deployment gets its own identity, recorded with an owning team and a review date, so the access log names who did what and retiring a workload retires its access.
+- **Platform-issued credentials first.** Workload identity and OIDC federation, covered later in this track in [secrets and encryption](/learn/security/secrets-and-encryption), leave nothing long-lived to leak. Where a key must exist, it rotates.
+- **People never borrow them.** An engineer debugging with a service's key makes the audit trail lie; give people their own, logged break-glass access.
+
+Agents add one question: whose authority does a call carry? An agent acting for a user should carry a short-lived credential derived from that user's session and scoped to the task, not a service account that can reach every tenant. OAuth 2.0 Token Exchange (RFC 8693) defines how a service trades the user's token for a narrower one for a downstream API, and its `act` claim records the acting party, so the audit log shows both the user and the agent.
+
+MCP servers, which expose tools to AI applications, are ordinary resource servers. The Model Context Protocol specification (revision 2026-07-28) requires a protected HTTP server to check that each access token was issued for it as the audience and to accept or pass on no other token, and clients to name the target server with an RFC 8707 resource indicator. A server run locally over standard input and output takes its credentials from the environment, so it is one more secret to scope and rotate. Looking ahead, the AI systems track's [prompt injection lesson](/learn/ai-systems/llm-security) explains why an agent's credentials must be sized for a model an attacker may be steering.
 
 ## Deny by default, audit decisions, test the negatives
 
@@ -161,6 +173,8 @@ Generate the endpoint list from the router so a new route without a negative tes
 
 **Fail-open on PDP errors.** A timeout to the policy engine is treated as allow to protect availability. Fail closed, and give the PDP the redundancy of any tier-one dependency.
 
+**Orphaned machine credentials.** A service account or agent key outlives its project, nobody owns it, and it still reaches production. Give every non-human identity an owner and a review date, and prefer platform-issued credentials that expire.
+
 **Role explosion.** Every customer exception becomes a new role until there are more roles than users. Add attribute conditions or relationships instead of roles named after customers.
 
 ## Checklist
@@ -174,6 +188,7 @@ Generate the endpoint list from the router so a new route without a negative tes
 - [ ] Decisions on sensitive actions are logged with principal, action, resource and policy version.
 - [ ] Each endpoint has negative tests for another tenant, a same-tenant user without permission and no credentials.
 - [ ] Policies are in version control, reviewed and unit tested.
+- [ ] Every service, pipeline and agent has its own identity with an owner, and agents call downstream APIs with a scoped credential derived from the user they act for.
 
 ## Check yourself
 

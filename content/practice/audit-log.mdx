@@ -143,6 +143,6 @@ Lag from commit to searchable (p99 under 60 s), outbox backlog per service, sequ
 
 ### Where reasonable engineers differ
 
-Some teams use a managed ledger database with built-in verification instead of their own chain, trading control for a vendor dependency. Others publish checkpoint hashes to customers by email or API, so a customer holds an anchor even the provider cannot touch. The [payments ledger case study](/case-studies/payments-ledger) shows the same append-only discipline applied to money.
+Some teams use a database with built-in ledger verification (Azure SQL Database ledger tables, for example) instead of their own chain, trading control for a vendor dependency. That dependency is real: Amazon retired its dedicated ledger database, QLDB, in July 2025, and its users had to migrate. Others publish checkpoint hashes to customers by email or API, so a customer holds an anchor even the provider cannot touch. The [payments ledger case study](/case-studies/payments-ledger) shows the same append-only discipline applied to money.
 
 </ModelAnswer>

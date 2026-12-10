@@ -120,6 +120,24 @@ Replay only works if the log still holds the history. A topic deleting events af
 2. **Read your own writes.** For a short period after a user writes, serve that user's reads from the write model, or wait until the projection has applied the version the command returned.
 3. **Show the state honestly.** "Your order is being processed" is correct; "You have no orders" is a bug.
 
+### When a projection needs windows and state: stream processing
+
+The history projector handles each event on its own: one event in, one row upserted. Some questions need many events at once. Orders per minute per region, a card used in three countries within an hour, a payment joined to the shipment that arrived ten minutes later. **Stream processing** answers them continuously: a long-running job consumes the log, keeps state between events (counts, partial joins, the last hour of a card's activity) and emits results as they change.
+
+Three ideas carry most of it:
+
+- **Windows.** Aggregates are computed over a bounded slice of the stream: tumbling (fixed, non-overlapping, such as each minute), hopping (fixed size, overlapping) or session (closed by a gap in activity).
+- **Event time.** A window should group events by when they happened, not when they arrived, and events arrive late and out of order ([time and ordering](/learn/distributed/time-and-ordering) explains why). The processor waits a bounded time for stragglers, a watermark in Flink and a grace period in Kafka Streams, then closes the window; anything later is dropped or handled separately.
+- **Fault-tolerant state.** The state is the hard part. Kafka Streams, a library that runs inside your own service, keeps state in local stores and backs each one with a replicated changelog topic, which it replays to restore a store after a failure, per its architecture documentation. Flink runs as its own cluster and, per its documentation, takes periodic distributed snapshots (checkpoints) of operator state and input positions to durable storage, restarting from the latest completed one after a failure.
+
+| Option | Runs as | Reach for it when |
+| --- | --- | --- |
+| A scheduled SQL query | A cron job against a replica or the warehouse | Minutes of staleness are fine; start here |
+| Kafka Streams | A library inside a JVM service you deploy | Your events are in Kafka and the job is one team's |
+| Apache Flink | Its own cluster, self-run or managed | Large state, many sources, or SQL over streams across teams |
+
+Teams reach for it when an answer must be seconds fresh and is computed over many events: fraud and abuse signals, live operational metrics, streaming joins that feed a read model. The costs are real. State has to be sized, checkpointed and restored, and a large store can take a long time to rebuild after a failure. A logic change means deciding whether to reprocess history. Late data turns into a product decision about which answer is correct. If a query every five minutes would satisfy the requirement, run the query.
+
 ## The costs you sign up for
 
 Event-driven designs move complexity from the request path into operations. Budget for these before adopting it.
@@ -242,3 +260,4 @@ Ask one question of each interaction: does the sender need to know the outcome b
 - [CQRS](https://martinfowler.com/bliki/CQRS.html) (Martin Fowler). Separate read and write models, and a clear warning about when not to use them.
 - [CloudEvents specification](https://github.com/cloudevents/spec/blob/main/cloudevents/spec.md), CNCF. A standard event envelope and the meaning of each attribute.
 - [Schema Evolution and Compatibility](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html), Confluent documentation. Every compatibility mode, what it permits, and which side to upgrade first.
+- [Stateful stream processing](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/), Apache Flink documentation, and the [Kafka Streams architecture](https://kafka.apache.org/42/streams/architecture/) page. How each makes processor state survive failures: checkpoints to durable storage, or changelog topics replayed into local stores.

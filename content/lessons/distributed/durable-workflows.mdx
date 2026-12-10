@@ -153,6 +153,8 @@ These are the documented properties of four widely used options, as of late 2026
 | AWS Lambda durable functions | Code in a Lambda handler with a durable execution SDK | Up to one year | Checkpoint and replay; waits incur no compute charge |
 | Azure Durable Functions | Orchestrator functions in code | Seconds to months, or unbounded | Event-sourced history and replay; orchestrators must be deterministic |
 
+Between a status column and a workflow service sit two lighter options. **DBOS Transact** is a library (Python, TypeScript, Go and Java, as of late 2026) that stores each workflow's inputs and each step's output in a Postgres database you run; its architecture documentation says there is no separate orchestration server and no infrastructure besides Postgres. After a crash it finds workflows still marked pending and resumes each from its last completed step, so the same rules apply as above: deterministic workflow code, idempotent steps. The price is that every step is a write to that database. **Restate** is one step closer to Temporal, and it is not Postgres-backed: a single server binary, written in Rust with its own embedded storage, sits in front of your services, journals every step and invokes handlers written with its SDKs. You run one new component instead of a cluster, but it is still a new stateful tier to operate.
+
 You do not always need one. A queue and a state machine in your own database is enough when:
 
 - The process has two or three steps, finishes in minutes, and has no human waits.
@@ -246,4 +248,5 @@ Reach for a workflow engine when a process has timers longer than a deploy cycle
 - [Versioning in TypeScript](https://docs.temporal.io/develop/typescript/versioning), Temporal documentation. `patched`, `deprecatePatch` and Worker Versioning, with what causes non-determinism errors.
 - [Choosing workflow type in Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html), AWS documentation. Standard versus Express: duration, execution guarantees, history and billing.
 - [Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html), AWS documentation. Checkpoint and replay inside Lambda, waits without compute charges, and how it compares to Step Functions.
+- [DBOS architecture](https://docs.dbos.dev/architecture) and Restate's [durable execution](https://docs.restate.dev/concepts/durable_execution) concepts page. How a Postgres-backed library checkpoints and recovers workflows, and how a standalone server journals steps in its own store.
 - [Durable orchestrations overview](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-orchestrations), Microsoft Learn. Event sourcing, replay and determinism explained with a history table, plus why recorded results are observations, not reservations.

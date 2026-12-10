@@ -1,6 +1,6 @@
 export const reviewed = "2026-12";
 
-A team of six is building a marketplace for second-hand furniture. The design review proposes a document store for listings, a wide-column store for the activity feed, a graph database for "people who viewed this also viewed", a search cluster and Redis. The whole dataset is about 40 GB. Five stores means five backup procedures, five upgrade calendars, five sets of dashboards and five things that can page someone at 3 a.m., for data that fits on one laptop.
+A team of six is building a marketplace for second-hand furniture. The design review proposes a document store for listings, a wide-column store for the activity feed, a graph database for "people who viewed this also viewed", a search cluster and Redis. The listings and orders, everything a user creates, come to about 40 GB. Five stores means five backup procedures, five upgrade calendars, five sets of dashboards and five things that can page someone at 3 a.m., for data that fits on one laptop.
 
 The opposite mistake is just as common: a team that puts everything in one Postgres table until a clickstream of thousands of events a second turns vacuum into a full-time job and analytics queries start timing out checkout.
 
@@ -50,10 +50,11 @@ The specialised stores answer one shape of question very well and are rarely the
 | --- | --- | --- | --- |
 | Graph (Neo4j) | Multi-hop traversals: friends of friends, fraud rings | Whole-graph scans and aggregates | Supernodes with millions of edges make traversals explode |
 | Time-series (Prometheus, TimescaleDB, InfluxDB) | Append-only points, downsampling, retention by age | Updates and arbitrary joins | High label cardinality multiplies series and memory |
+| Columnar analytics (ClickHouse, BigQuery, Snowflake) | Scans and aggregates over billions of rows | Transactions, cheap single-row updates and lookups | Many tiny inserts or frequent updates overwhelm an engine built for batches |
 | Search (Elasticsearch, OpenSearch) | Relevance ranking, typo tolerance, facets | Transactions; it is a derived copy | Index drifts from the source; mapping changes need a reindex |
 | Vector (pgvector, dedicated stores) | Approximate nearest-neighbour search on embeddings | Exact answers; recall is traded for speed | Filters applied after the index scan return fewer results than asked |
 
-The search and vector rows connect to their own lessons: [search, analytics and change data capture](/learn/data/search-analytics-cdc) and [embeddings and vector search](/learn/ai-systems/vector-search). The pgvector failure in the last row is documented in its README: with approximate indexes, filtering happens after the index scan, so a selective `WHERE` clause can return fewer rows than the `LIMIT`. Since pgvector 0.8.0, iterative index scans (`hnsw.iterative_scan`, `ivfflat.iterative_scan`) keep scanning until enough rows pass the filter; they are off by default.
+The columnar, search and vector rows connect to their own lessons: [search, analytics and change data capture](/learn/data/search-analytics-cdc) and [embeddings and vector search](/learn/ai-systems/vector-search). The pgvector failure in the last row is documented in its README: with approximate indexes, filtering happens after the index scan, so a selective `WHERE` clause can return fewer rows than the `LIMIT`. Since pgvector 0.8.0, iterative index scans (`hnsw.iterative_scan`, `ivfflat.iterative_scan`) keep scanning until enough rows pass the filter; they are off by default.
 
 ## Postgres until proven otherwise
 

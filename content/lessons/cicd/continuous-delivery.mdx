@@ -4,6 +4,8 @@ Every merge to `main` in the order service already produces a container image: C
 
 Your task is to make the path from merge to production a pipeline: the image built by CI goes to a test environment, passes automated checks, moves to staging and then to production behind one human approval, and rolls itself back if it is unhealthy. By the end you will have a GitHub Actions workflow that does this with GitHub environments, short-lived OIDC credentials and promotion by image digest, and you will have run the promotion and approval part on a free GitHub repository. Written against GitHub Actions as of December 2026 (`docker/login-action` v4.8.0, `aws-actions/configure-aws-credentials` v6.3.2) and Kubernetes 1.37.
 
+The production target here is a Kubernetes Deployment, changed with `kubectl set image` and checked with `kubectl rollout`; if you have not met Deployments yet, read [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services) from the Kubernetes track first, or take those lines on trust, since the hands-on deploys to a container on the runner and needs no cluster.
+
 ## Three terms that mean different things
 
 The three phrases are used interchangeably in meetings and mean different commitments.
@@ -63,7 +65,7 @@ Promotion proves something only if the environments are alike in everything that
 | Data: synthetic in test, real in production | The migration tool and the order of migrate and deploy |
 | Who may approve and when | Health checks and readiness probes |
 
-If staging and production deploy with different scripts, the production deploy runs for the first time every time. Configuration belongs outside the image, in the environment: see [environments and secrets](/learn/platform/environments-and-secrets) and [configuration and profiles](/learn/spring-core/configuration-and-profiles).
+If staging and production deploy with different scripts, the production deploy runs for the first time every time. Configuration belongs outside the image, in the environment: see [configuration and profiles](/learn/spring-core/configuration-and-profiles), and later [environments and secrets](/learn/platform/environments-and-secrets) in the platform track.
 
 ## Gates, approvals and automatic rollback
 
@@ -80,7 +82,7 @@ A gate is a condition a release must meet before it moves on. Automate most of t
 
 A human approval adds value where a person knows something the pipeline cannot: a customer migration tonight, an unstaffed weekend, a regulation that requires a named approver. Once releases are frequent, approvers drift into clicking without looking. Keep one approval in front of production and spend the effort on automated gates.
 
-Automatic rollback is the gate that runs after the deploy. At its simplest, `kubectl rollout status` exits non-zero if the new pods do not become ready in time, and the pipeline runs `kubectl rollout undo`, which restores the previous ReplicaSet's pod template. The stronger signal is your SLO: if the error rate after the release burns the error budget many times faster than allowed, roll back ([SLOs and error budgets](/learn/reliability/slos-and-error-budgets) explains burn rates). Canary releases with automated analysis are covered in [safe deploys](/learn/reliability/safe-deploys) and [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize).
+Automatic rollback is the gate that runs after the deploy. At its simplest, `kubectl rollout status` exits non-zero if the new pods do not become ready in time, and the pipeline runs `kubectl rollout undo`, which puts the Deployment back on the image it ran before. The stronger signal is your SLO: if the error rate after the release burns the error budget many times faster than allowed, roll back ([SLOs and error budgets](/learn/reliability/slos-and-error-budgets) explains burn rates). Canary releases with automated analysis are covered in [safe deploys](/learn/reliability/safe-deploys), and rolling updates in detail later, in [rollouts, Helm and Kustomize](/learn/kubernetes/rollouts-helm-and-kustomize).
 
 <Callout kind="failure">
 Rollback reverts code, never data. If release 42 drops a column that release 41 reads, rolling back to 41 brings back a service that fails on every request. Every schema change has to be compatible with the version currently running, which means expand first (add the column), deploy, then contract in a later release. [Zero-downtime migrations](/learn/reliability/zero-downtime-migrations) walks through the pattern, and [database migrations](/learn/spring-data/database-migrations) shows Flyway in Spring Boot.
@@ -152,7 +154,7 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment:
       name: ${{ inputs.environment }}
       url: ${{ vars.APP_URL }}
@@ -223,7 +225,7 @@ The workflow above is push-based: CI holds cluster credentials and changes the c
 | Many clusters | One job per cluster, each with credentials | Each cluster pulls on its own |
 | Moving parts | Few: a workflow | A controller to install, upgrade and monitor |
 
-Push is simpler and fine for one or two clusters. GitOps wins when several teams share clusters, auditors want one record of what runs where, or drift keeps recurring. [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) builds the pull model for this service; promotion becomes a commit instead of `kubectl set image`.
+Push is simpler and fine for one or two clusters. GitOps wins when several teams share clusters, auditors want one record of what runs where, or drift keeps recurring. The Kubernetes track builds the pull model for this service in [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd), where promotion becomes a commit instead of `kubectl set image`.
 
 ## How you know it is working
 
@@ -267,7 +269,7 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: ${{ inputs.environment }}
     concurrency:
       group: deploy-${{ inputs.environment }}

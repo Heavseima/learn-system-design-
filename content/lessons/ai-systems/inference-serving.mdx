@@ -6,6 +6,8 @@ That can be the right call, and it can also turn a line item into a team. A GPU 
 
 This lesson gives you the sizing arithmetic, the levers that actually move throughput, and how to admit, scale and roll out a self-hosted model.
 
+**Do you need this lesson?** Most teams never serve a model. They call a hosted API, and the earlier lessons in this track are the whole job. Read on if one of these holds: a contract or regulation requires inference inside your own account and no provider deployment there meets it; you need open or fine-tuned weights that nobody hosts for you; or your traffic is high and steady enough that the cost test in the first section might come out in your favour. If none holds, read that first section so you know when to ask again, and skip to [feedback loops](/learn/ai-systems/feedback-and-adaptation).
+
 ## Decide whether to host at all
 
 There are four honest reasons to self-host, and cost is only one of them.
@@ -112,13 +114,14 @@ Hugging Face's Text Generation Inference also implements continuous batching, bu
 | Continuous batching | Several times the throughput of static batching | Nothing extra; use a server that has it |
 | Higher concurrency per replica | More tokens per second per GPU | Slower streams; preemption when KV runs out |
 | Quantisation (8-bit, 4-bit weights; quantised KV cache) | Smaller weights and KV, more concurrency, faster decode | Possible quality loss that varies by model and task; must be evaluated |
+| Speculative decoding (a draft model or extra prediction heads propose several tokens; the main model verifies them in one step) | Lower inter-token latency at small batch sizes | Extra memory and compute; the gain shrinks as batches grow |
 | Prefix caching | Skips prefill for a shared prompt prefix | Memory for cached blocks; only exact prefixes hit |
 | Tensor parallelism | Fits larger models, lowers per-token latency | GPU-to-GPU traffic; a fault takes out the whole group |
 | More replicas | Linear capacity and redundancy | Linear GPU cost; slow to add |
 
 Quantisation deserves a warning. vLLM supports several schemes, including AWQ, GPTQ and 8-bit floating point through its quantisation integrations. Published results for one model do not transfer to your task: run your own [evals](/learn/ai-systems/evals-and-llm-observability) before and after, especially on long inputs and structured output.
 
-Prefix caching works on full KV blocks: vLLM hashes each block together with every token before it, so a single changed token early in the prompt invalidates everything after it. Put stable content (system prompt, tool definitions, shared documents) first and per-request content last. In multi-tenant serving, vLLM documents a per-request `cache_salt` that limits cache reuse to requests with the same salt, which keeps tenants from sharing cached prefixes with each other. The API-side equivalent is covered in [cost and latency](/learn/ai-systems/llm-cost-and-latency).
+Prefix caching works on full KV blocks: vLLM hashes each block together with every token before it, so a single changed token early in the prompt invalidates everything after it. Put stable content (system prompt, tool definitions, shared documents) first and per-request content last. In multi-tenant serving, vLLM documents a per-request `cache_salt` that limits cache reuse to requests with the same salt, which keeps tenants from sharing cached prefixes with each other. The API-side equivalent was covered in [cost and latency](/learn/ai-systems/llm-cost-and-latency).
 
 ## Admit, route and scale on tokens
 
@@ -156,7 +159,7 @@ Requests to a model differ in cost by a factor of hundreds. A rate limit of 100 
 
 **Admission.** Estimate each request as input tokens plus `max_tokens`, charge it against per-tenant token budgets at the [model gateway](/learn/ai-systems/model-gateway), and give each request a deadline. If the projected wait in the queue exceeds the deadline, reject it now with a 429 rather than serve it late. Separate interactive and batch traffic into different priorities or different pools.
 
-**Routing.** Route by load the server reports (waiting requests, KV cache usage), not round robin, because request costs vary so widely. Routing requests that share a prefix to the same replica raises prefix cache hits, at the price of less even load.
+**Routing.** Route by load the server reports (waiting requests, KV cache usage), not round robin, because request costs vary so widely. Routing requests that share a prefix to the same replica raises prefix cache hits, at the price of less even load. At larger scale, teams also split prefill and decode onto separate GPU pools (disaggregated serving, which vLLM documents and projects such as llm-d and NVIDIA Dynamo build on), and the Kubernetes Gateway API Inference Extension standardises this kind of model-aware, cache-aware routing in front of a model server pool.
 
 **Autoscaling.** CPU is the wrong signal: the process is GPU-bound and CPU stays low while the queue grows. GPU utilisation is also weak, because it reads high long before you run out of headroom. Scale on requests waiting or tokens in flight per replica, which lead latency instead of lagging it, as covered in [autoscaling](/learn/scaling/autoscaling-and-serverless).
 

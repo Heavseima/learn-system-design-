@@ -1,6 +1,6 @@
 export const reviewed = "2026-12";
 
-The order service has run on `ddl-auto=update` since its first day. Now staging has a `currency` column that production lacks, nobody knows which build added it, and the next release renames a field, which `update` cannot do at all. The task: put the schema under version control, so every environment is built by the same reviewed scripts, in the same order, and a mismatch stops the deploy instead of corrupting data.
+The order service from the JPA lesson creates its own tables with `ddl-auto=update`, and the reviewer of the merge request blocks it there. Teams that ship like that end up with a `currency` column in staging that production lacks and no record of which build added it, and the first release that renames a field finds that `update` cannot do it at all. The task: put the schema under version control, so every environment is built by the same reviewed scripts, in the same order, and a mismatch stops the deploy instead of corrupting data.
 
 By the end the service will create its own schema with Flyway from two versioned SQL files, refuse to start when the entities and the schema disagree, and you will have seen the checksum error Flyway raises when someone edits a migration that already ran. It starts from the service built in [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories). Written against Spring Boot 4.2 with the Flyway 12.11 it manages, Java 25 and PostgreSQL 18. PostgreSQL 19 was released in November 2026; Flyway 12.11 runs against it but logs that the latest version it has been verified with is 18, which is why this lesson uses 18.
 
@@ -143,6 +143,43 @@ Locks are the other half. A plain `create index` blocks writes to the table for 
 With Flyway's default transactional lock on Postgres, a `create index concurrently` migration can hang forever: the build waits for every open transaction to finish, including the one holding Flyway's own lock. In this lesson's project the service stopped at `Migrating schema "public" to version "4 - index orders status" [non-transactional]` and ignored SIGTERM. Set `spring.flyway.postgresql.transactional-lock=false` before your first concurrent index, as Flyway's documentation advises. If a concurrent build is interrupted, it leaves an `INVALID` index behind; drop it before retrying.
 </Callout>
 
+## The same local database for everyone
+
+Versioned migrations make every database the same schema; the database itself still starts with a `docker run` line each developer types from memory. Spring Boot can start it for you. With `spring-boot-docker-compose` on the classpath, Boot looks for a `compose.yaml` in the working directory, runs `docker compose up` at startup, creates the connection details for the containers it recognises (they override `spring.datasource.*`), and runs `docker compose stop` at shutdown, so the data survives restarts. In `pom.xml`, inside `<dependencies>`:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-docker-compose</artifactId>
+    <scope>runtime</scope>
+    <optional>true</optional>
+</dependency>
+```
+
+And in `compose.yaml`:
+
+```yaml
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: orders
+      POSTGRES_PASSWORD: orders
+      POSTGRES_DB: orders
+    ports:
+      - "5432"
+```
+
+`"5432"` without a host port lets Docker pick a free one, and Boot reads it back from Compose, so two projects never fight over 5432. Flyway then migrates that database at startup like any other. It never reaches production: the Boot Maven plugin leaves it out of the packaged jar, and it is skipped during tests unless `spring.docker.compose.skip.in-tests=false`. The other option is Testcontainers at development time, which [transactions in Spring](/learn/spring-data/transactions-in-spring) sets up with the test suite.
+
+| Local database | Started by | Data after a restart | Good for |
+| --- | --- | --- | --- |
+| `docker run` by hand | You | Kept until you remove the container | Following this track |
+| Docker Compose support | `./mvnw spring-boot:run` | Kept (`stop`, not `down`) | Day-to-day work, several services |
+| Testcontainers at dev time | `./mvnw spring-boot:test-run` | Gone | A clean database every run, as in the tests |
+
+This track keeps the `orders-db` container so its `docker exec` commands work as written; on a team, commit `compose.yaml` instead.
+
 ## Flyway or Liquibase
 
 Spring Boot auto-configures both, and both solve the same problem.
@@ -230,7 +267,9 @@ Migration checksum mismatch for migration version 1
 Either revert the changes to the migration, or run repair to update the schema history.
 ```
 
-The service does not start. Revert the edit and it starts again. If the column really needs widening, that is `V4`.
+The service does not start. Revert the edit and it starts again. If the column really needs widening, that is a new migration with the next free version.
+
+Keep all three files. The rest of the track runs on `validate` against `V1` to `V3`, the next two lessons change no tables, and [queries and projections](/learn/spring-data/queries-and-projections) adds the next schema change as `V4`.
 
 ## Common mistakes
 
@@ -255,7 +294,7 @@ The service does not start. Revert the edit and it starts again. If the column r
 - [ ] Production migrations run as a separate pipeline step, or the team has decided startup migration is acceptable for its instance count.
 - [ ] The service's runtime database user cannot run DDL when migrations run separately.
 - [ ] `baseline-on-migrate` is off once every environment has a history table.
-- [ ] A test starts the service against a real Postgres, so a broken migration fails the build, not the deploy.
+- [ ] A test starts the service against a real Postgres, so a broken migration fails the build, not the deploy ([transactions in Spring](/learn/spring-data/transactions-in-spring) adds one).
 
 ## Check yourself
 
@@ -275,12 +314,12 @@ The service does not start. Revert the edit and it starts again. If the column r
     {
       q: "A teammate fixes a typo in a comment in V2__add_currency.sql, already applied in production. What happens on the next deploy?",
       options: [
+        "Startup fails with a checksum mismatch for version 2",
         "Nothing, Flyway ignores comments",
         "Flyway reapplies V2",
-        "Startup fails with a checksum mismatch for version 2",
         "Flyway applies V2 as a new version",
       ],
-      answer: 2,
+      answer: 0,
       why: "The checksum covers the file's contents and the comment is part of them, so validation fails before any migration runs. This is the one case where flyway repair, after checking the diff, is appropriate.",
     },
     {
@@ -288,10 +327,10 @@ The service does not start. Revert the edit and it starts again. If the column r
       options: [
         "Hibernate adds the column at startup",
         "The service starts and fails on the first insert",
-        "The service refuses to start: Schema validation: missing column [paid_at] in table [orders]",
         "Flyway creates the column from the entity",
+        "The service refuses to start: Schema validation: missing column [paid_at] in table [orders]",
       ],
-      answer: 2,
+      answer: 3,
       why: "validate checks mapped tables and columns against the database at startup and creates nothing. That is the point: the mismatch stops the deploy instead of reaching users.",
     },
     {
@@ -315,3 +354,4 @@ The service does not start. Revert the edit and it starts again. If the column r
 - [PostgreSQL transactional lock](https://documentation.red-gate.com/fd/reference/configuration/flyway-namespace/flyway-postgresql-namespace/flyway-postgresql-transactional-lock-setting), Flyway documentation. Why the default lock conflicts with `create index concurrently`.
 - [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html), PostgreSQL documentation. What a normal index build locks, and how concurrent builds work and fail.
 - [Liquibase documentation](https://docs.liquibase.com/). Changelogs, changesets and rollback, for comparison.
+- [Development-time services](https://docs.spring.io/spring-boot/reference/features/dev-services.html), Spring Boot reference. Docker Compose support, its lifecycle settings, and Testcontainers at development time.

@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service is moving into a shared cluster, in its own namespace `shop`. Security review hands you three findings before launch: the CI pipeline deploys with a `cluster-admin` kubeconfig, every pod in the namespace has a mounted API token it never uses, and the container runs as root with a writable filesystem. You have a week to fix all three without breaking the deploy.
 
-By the end you will have a pipeline identity that can ship the order service and nothing else, an application identity that can read one ConfigMap, a namespace that refuses pods which could escape their container, and the commands to prove each claim. Written against Kubernetes 1.37 (the current minor release in December 2026, at patch 1.37.3), `kubectl` 1.37 and `kind` 0.33. Nothing in this lesson needs a cloud account.
+By the end you will have a pipeline identity that can ship the order service and nothing else, an application identity that can read one ConfigMap, a namespace that refuses pods which could escape their container, and the commands to prove each claim. Written against Kubernetes 1.37 (the current minor release in December 2026, at patch 1.37.4), `kubectl` 1.37 and `kind` 0.33. Nothing in this lesson needs a cloud account.
 
 ## How the API server decides whether to accept a request
 
@@ -39,7 +39,7 @@ Every `kubectl` command, every controller and every pipeline step is an HTTPS re
 
 **Authorization** asks whether that username or any of its groups may perform this verb on this resource in this namespace. With RBAC the answer comes from bindings you write. RBAC is purely additive, so there are no deny rules: if nothing grants the request, it is refused with `403 Forbidden`. One exception overrides everything: members of the group `system:masters` bypass RBAC entirely, and you cannot revoke that by deleting a binding.
 
-**Admission** sees the object itself. Mutating admission can change it (inject defaults, add a sidecar); validating admission can only accept or reject. Pod Security Admission, ValidatingAdmissionPolicy, ResourceQuota and any webhooks run here. Admission only applies to writes: a `get` or `list` that RBAC allows is never checked by it.
+**Admission** sees the object itself. Mutating admission can change it (inject defaults, add a sidecar); validating admission can only accept or reject. Pod Security Admission, ValidatingAdmissionPolicy, ResourceQuota and any webhooks run here. Admission only applies to requests that create, update, delete or connect (such as `exec`): a `get` or `list` that RBAC allows is never checked by it.
 
 ## RBAC in four objects
 
@@ -366,7 +366,7 @@ Both pods reach `Running` with `READY 1/1`. Then confirm the service runs as use
 kubectl exec -n shop deploy/orders -- id
 ```
 
-The output starts with `uid=10001(orders) gid=10001(orders)`. If your image is distroless and has no `id` binary, skip this; [Debugging workloads in Kubernetes](/learn/kubernetes/debugging-kubernetes) shows how to look inside such a container. When you are done, remove the namespace and everything in it with `kubectl delete namespace shop`, and keep the cluster.
+The output starts with `uid=10001(orders) gid=10001(orders)`. If your image is distroless and has no `id` binary, skip this; [Debugging workloads in Kubernetes](/learn/kubernetes/debugging-kubernetes), the last lesson in this track, shows how to look inside such a container. When you are done, remove the namespace and everything in it with `kubectl delete namespace shop`, and keep the cluster.
 
 ## Common mistakes
 

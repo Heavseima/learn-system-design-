@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service needs an image for the pipeline. The first Dockerfile anyone writes works: copy the project in, run Maven, start the jar. On this lesson's test machine it also produced a 786 MB image that runs as root, took 65 seconds to rebuild after a one-line change because it downloaded every Maven dependency again, and took 10 seconds to stop on every deploy.
 
-By the end you will have replaced it with a multi-stage Dockerfile that builds the same service into a smaller image, runs as a non-root user, stops in under half a second, and rebuilds a source change in about a third of the time by reusing cached layers. You will measure each of those claims yourself. Written against Docker Engine 29.9.3 (with its built-in BuildKit 0.34) and Dockerfile syntax 1.29, Eclipse Temurin 25.0.5 images on Ubuntu 26.04, Spring Boot 4.2 and Java 25; sizes and times are from one machine on 6 December 2026.
+By the end you will have replaced it with a multi-stage Dockerfile that builds the same service into a smaller image, runs as a non-root user, stops in under half a second, and rebuilds a source change in about a third of the time by reusing cached layers. Written against Docker Engine 29.9.3 (with its built-in BuildKit 0.34) and Dockerfile syntax 1.29, Eclipse Temurin 25.0.5 images on Ubuntu 26.04, Spring Boot 4.2 and Java 25; sizes and times are from one machine on 6 December 2026.
 
 The application is the order service from [Building REST controllers](/learn/spring-core/rest-controllers), with `spring-boot-starter-actuator` added to `pom.xml` so it serves `/actuator/health/liveness` and `/actuator/health/readiness`: its source and Maven wrapper are all you need.
 
@@ -83,7 +83,7 @@ What each line buys:
 - **Exec-form `ENTRYPOINT`.** `java` runs as PID 1, so `docker stop`'s `SIGTERM` reaches the JVM and graceful shutdown runs ([how containers work](/learn/containers/how-containers-work) explains why a shell in between loses it).
 - **`-XX:MaxRAMPercentage=75`.** The heap follows the container's memory limit and leaves a quarter for non-heap memory.
 
-`HEALTHCHECK` makes Docker run the command every 10 s and mark the container `healthy` or `unhealthy`; the `start-period` gives Spring time to start before failures count. Exit 0 is healthy, 1 unhealthy, and 2 is reserved, hence `|| exit 1`. It probes readiness, so the container turns `healthy` only once Spring says it can take traffic. The JRE image has no HTTP client, so the runtime stage installs `curl`, an 11.5 MB layer here. Docker and Compose act on it; Kubernetes ignores it and uses its own probes, covered in [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
+`HEALTHCHECK` makes Docker run the command every 10 s and mark the container `healthy` or `unhealthy`; the `start-period` gives Spring time to start before failures count. Exit 0 is healthy, 1 unhealthy, and 2 is reserved, hence `|| exit 1`. It probes readiness, so the container turns `healthy` only once Spring says it can take traffic. The JRE image has no HTTP client, so the runtime stage installs `curl`, an 11.5 MB layer here. Docker and Compose act on it; Kubernetes ignores it and uses its own probes, which the Kubernetes track covers later in [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling).
 
 ## What rebuilds, and why
 
@@ -202,6 +202,27 @@ hadolint parses a Dockerfile and checks it against rules such as `DL3025` (use J
 Cache mounts live in the builder, so CI runners that start empty lose them and the layer cache. Export the layer cache to the registry with `--cache-to type=registry,ref=<registry>/orders:buildcache,mode=max` and the matching `--cache-from`, or use your CI provider's Docker cache integration; otherwise every pipeline build is a first build.
 </Callout>
 
+## Building for arm64 and amd64
+
+An image built on an amd64 laptop holds amd64 binaries only; on an arm64 node (AWS Graviton, an Apple silicon laptop) it dies with `exec format error`. A multi-platform image is an index listing one image per platform under one tag, and each machine pulls its own variant. `eclipse-temurin` is published this way, so the digests pinned above are index digests.
+
+Docker Engine 29 stores images in containerd by default, and that store holds multi-platform images, so one flag builds both:
+
+```bash
+docker build --platform linux/amd64,linux/arm64 -t orders:1.0.0 .
+docker images --tree orders
+```
+
+`--tree` lists one entry per platform. `RUN` steps for the non-native platform run under QEMU emulation, which is much slower. Docker Desktop ships QEMU; on Linux, if `docker buildx ls` does not list `linux/arm64`, Docker's documentation installs the emulators with `docker run --privileged --rm tonistiigi/binfmt --install all`.
+
+The jar is the same bytes on every platform, so pin the build stage to the builder's own architecture by changing its first line:
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk@sha256:eb239215d8ac266fa3bee3a79b24274dcfb53ce7e762d24d2147685435b1aaec AS build
+```
+
+Maven then runs natively, and only the runtime stage's short `apt-get` and `useradd` step is emulated. In CI, Docker recommends a native runner per platform (GitHub hosts Arm runners) merged into one index, or `docker/setup-qemu-action` on one runner when builds are short.
+
 ## Hands-on
 
 You need Docker Engine 29 (or Docker Desktop) and the order service source: `pom.xml`, `mvnw`, `.mvn/` and `src/`. No JDK is needed on your machine; the build stage brings one. Times below are from a 16-core machine under other load, so expect your numbers to differ and the ratios to hold.
@@ -315,6 +336,7 @@ A secret deleted in a later layer is still in the image. Layers are additive: an
 - [ ] No credential appears in `ARG`, `ENV` or any layer; build credentials use secret mounts.
 - [ ] `.dockerignore` excludes `target/`, `.git/` and local environment files.
 - [ ] CI builds reuse cache from the registry, and hadolint or `docker build --check` runs on every change.
+- [ ] The image is built for every architecture your nodes run (`linux/amd64`, `linux/arm64`), with the build stage on `$BUILDPLATFORM`.
 
 ## Check yourself
 
@@ -384,4 +406,5 @@ A secret deleted in a later layer is still in the image. Layers are additive: an
 - [Build cache invalidation](https://docs.docker.com/build/cache/invalidation/), Docker documentation. Exactly when `RUN`, `COPY` and secrets hit or miss the cache.
 - [Build secrets](https://docs.docker.com/build/building/secrets/), Docker documentation. Secret mounts from files and environment variables, and why build arguments are the wrong tool.
 - [Dockerfiles](https://docs.spring.io/spring-boot/reference/packaging/container-images/dockerfiles.html), Spring Boot reference. The `jarmode=tools` extraction and the AOT cache variant for Java 25.
+- [Multi-platform builds](https://docs.docker.com/build/building/multi-platform/), Docker documentation. Emulation, cross-compilation with `$BUILDPLATFORM` and native builder nodes.
 - [hadolint](https://github.com/hadolint/hadolint), the hadolint project. The rule list and how to run it in CI.

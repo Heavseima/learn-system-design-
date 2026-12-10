@@ -2,11 +2,11 @@ export const reviewed = "2026-12";
 
 The order service needs Postgres, and the platform team has offered a Kubernetes namespace instead of a managed database. Someone has already tried the obvious thing: a Deployment running `postgres:19` with no volume. It worked for a week. Then the node was drained for an upgrade, the pod started on another node with an empty data directory, and the orders table was gone.
 
-By the end of this lesson you will have a claim that outlives its pod, a single-instance Postgres StatefulSet with its own disk, a clear picture of what happens to that disk when a pod, a claim or a node goes away, and a decision table for whether this database belongs in the cluster at all. Written against Kubernetes 1.37, PostgreSQL 19 (the official `postgres:19` image) and CloudNativePG 1.30. The hands-on part needs a free local cluster: `kind` (used below) or `minikube`.
+By the end of this lesson you will have a claim that outlives its pod, a single-instance Postgres StatefulSet with its own disk, what happens to that disk when a pod, claim or node goes away, and a decision table for whether this database belongs in the cluster. Written against Kubernetes 1.37, PostgreSQL 19 (the official `postgres:19` image) and CloudNativePG 1.30 (PostgreSQL 19 support comes in 1.31, a release candidate).
 
 ## Why the container filesystem is the wrong place for data
 
-A container writes to a thin writable layer on top of its image. That layer belongs to one container instance: when the container is replaced, the layer goes with it. A restart after a crash keeps the same container in the same pod, but a rescheduled pod gets new containers and a fresh layer. Kubernetes reschedules pods for ordinary reasons: a node drain, a rollout, an eviction under memory pressure.
+A container writes to a thin writable layer on top of its image, and when the container is replaced, the layer goes with it. A restart after a crash keeps the same container in the same pod, but a rescheduled pod gets new containers and a fresh layer. Kubernetes reschedules pods for ordinary reasons: a node drain, a rollout, an eviction under memory pressure.
 
 Volumes declared in the pod spec change the lifetime, but only as far as their type allows:
 
@@ -295,7 +295,7 @@ The pods are force-deleted, the volumes detach immediately, and `postgres-0` sta
 
 ## Hands-on
 
-Start from the kind cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture); everything here goes in the `default` namespace beside the order service. Nothing here was run on a live cluster while writing; commands and manifests are checked against the Kubernetes 1.37 documentation, and the Postgres container behaviour was run locally with the same image.
+Start from the kind cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture); everything here goes in the `default` namespace beside the order service. That namespace has no Pod Security label: under the `restricted` level from [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security), this StatefulSet is rejected until its pod sets that lesson's security context fields. Nothing here was run on a live cluster while writing; commands and manifests are checked against the Kubernetes 1.37 documentation, and the Postgres container behaviour was run locally with the same image.
 
 1. Look at the cluster's default StorageClass, which kind installs:
 

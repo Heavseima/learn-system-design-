@@ -4,6 +4,8 @@ Your catalogue service peaks at 1,200 requests per second, and the business expe
 
 A load test is an experiment. It is worth running only if it answers a question you wrote down first, with a workload that resembles production, and with enough measurement to explain the result. This lesson covers designing that experiment, reading the curve it produces, and finding the one saturated resource before anyone changes code.
 
+It comes second in this track on purpose. The [previous lesson](/learn/scaling/stateless-services) made instances interchangeable; every lesson after this one (balancing, caching, the CDN, the database, autoscaling, the tail) proposes a change, and a load test is how you find out whether a change is needed and whether it worked.
+
 ## Start from a question
 
 Three questions cover most of what you need to know before a launch or a sale:
@@ -24,7 +26,7 @@ Different questions need different shapes of load:
 | Spike | A sudden jump, then back down | Do autoscaling, pools and queues absorb a step, and do we recover? |
 | Soak | Normal or peak load for hours | Do leaks, growing queues, log volume or slow drift appear over time? |
 
-Run smoke first, always. Most failed load tests are failed scripts. If you are sizing headroom for autoscaling, the spike test is the one that tells you whether your [lead time arithmetic](/learn/scaling/autoscaling-and-serverless) holds.
+Run smoke first, always. Most failed load tests are failed scripts. If you will rely on autoscaling, the spike test is the one that tells you whether new instances arrive in time. (Looking ahead: [autoscaling and serverless](/learn/scaling/autoscaling-and-serverless), later in this track, works out that lead time.)
 
 ## Generate load the way users do
 
@@ -34,7 +36,7 @@ A **closed** model has a fixed number of virtual users, each sending a request, 
 
 An **open** model sends requests at a set arrival rate regardless of how long earlier ones take. Users on the internet behave this way: a thousand people do not wait for each other's checkouts to finish before clicking.
 
-The closed model's back-off hides the latency you care about. The k6 documentation notes that this problem is known in testing literature as coordinated omission, the term Gil Tene uses in the wrk2 README to describe load generators that only send the next request after the previous response. The arithmetic shows how much it hides. Take one connection expecting a 10 ms response, a 60-second test, and a single 3-second stall:
+The closed model's back-off hides the latency you care about. It is the coordinated omission trap from [latency and throughput](/learn/foundations/latency-and-throughput), now inside your own tool. The k6 documentation notes that this problem is known in testing literature as coordinated omission, the term Gil Tene uses in the wrk2 README to describe load generators that only send the next request after the previous response. The arithmetic shows how much it hides. Take one connection expecting a 10 ms response, a 60-second test, and a single 3-second stall:
 
 ```text
 Closed, one connection:

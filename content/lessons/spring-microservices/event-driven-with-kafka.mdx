@@ -6,7 +6,7 @@ By the end you will have orders publishing to a real single-node Kafka broker in
 
 ## Kafka in five sentences
 
-A **topic** is a named, append-only log split into **partitions**; each partition is ordered, and a record's key decides its partition, so every event for one key lands in one partition in write order. Each record has an **offset**, its position in the partition, and stays for the retention period whether or not anyone has read it. A **consumer group** is a set of consumers sharing a `group.id`; Kafka assigns each partition to exactly one member, so the group reads every record once between them, and a second group reads everything again independently. A consumer records progress by **committing** the offset of the next record it wants, and after a crash or rebalance it resumes from the last commit, which is why delivery is at least once. Parallelism is capped by partitions: three partitions means at most three busy consumers in a group, however many instances you run.
+A **topic** is a named, append-only log split into **partitions**; each partition is ordered, and a record's key decides its partition, so every event for one key lands in one partition in write order. Each record has an **offset**, its position in the partition, and stays for the retention period whether or not anyone has read it. A **consumer group** is a set of consumers sharing a `group.id`; Kafka assigns each partition to exactly one member, so the group reads every record once between them, and a second group reads everything again independently. A consumer records progress by **committing** the offset of the next record it wants, and after a crash or rebalance it resumes from the last commit, which is why delivery is at least once. Parallelism is capped by partitions: three partitions means at most three busy consumers in a consumer group.
 
 [Queues and streams](/learn/distributed/queues-and-streams) covers when a log beats a queue. Locally, use the official `apache/kafka` image. With no configuration it starts a single combined broker and controller in KRaft mode (no ZooKeeper; Kafka 4.0 removed it) advertising `localhost:9092`. As soon as you set any `KAFKA_` variable, the image's README says you must set every required property yourself, so this is the minimal set:
 
@@ -102,7 +102,7 @@ public class OrderEvents {
 
 **`send` is asynchronous.** It appends to an in-memory batch and returns a `CompletableFuture`; the producer thread sends the batch after `linger.ms` (5 ms by default since Kafka 4.0). Ignore the future and a broker outage is silent.
 
-**Durability is on by default.** Since Kafka 3.0 (still in the 4.4 client) the producer defaults to `acks=all` and `enable.idempotence=true`: the leader waits for all in-sync replicas, and the broker discards a retried batch it already wrote, so producer retries create no duplicates. The log shows it as `ProducerId set to 0 with epoch 0`. Setting `acks=1` or `max.in.flight.requests.per.connection` above 5 silently turns idempotence off.
+**Durability is on by default.** Since Kafka 3.0 (still in the 4.4 client) the producer defaults to `acks=all` and `enable.idempotence=true`: the leader waits for all in-sync replicas, and the broker discards a retried batch it already wrote, so producer retries create no duplicates. Setting `acks=1` or `max.in.flight.requests.per.connection` above 5 silently turns idempotence off.
 
 Now call it from `OrderService.java`. Replace the field, the constructor and `place` with:
 
@@ -205,6 +205,8 @@ spring.kafka.listener.concurrency=3
 ```
 
 `auto-offset-reset=earliest` applies only when the group has no committed offset: a new group starts at the beginning instead of at the Kafka default, `latest`, which silently skips everything published before the first deploy. `ErrorHandlingDeserializer` wraps the JSON deserializer so that invalid bytes become a `DeserializationException` the error handler can route to the dead-letter topic, instead of an exception thrown out of the Kafka client mid-batch.
+
+**Newer group protocols.** The Java client still defaults to the classic rebalance protocol (kafka-clients 4.4), which stops the whole group on every join or leave. KIP-848's consumer protocol, generally available since Kafka 4.0, has the broker reassign partitions incrementally: set `spring.kafka.consumer.properties.group.protocol=consumer` and drop `session.timeout.ms`, `heartbeat.interval.ms` and `partition.assignment.strategy`, which it rejects. Share groups (KIP-932, production-ready since Kafka 4.2) let several consumers read one partition and acknowledge records singly, without ordering, for independent jobs, through Spring Kafka's `ShareKafkaListenerContainerFactory` (Boot 4.2 does not auto-configure it).
 
 ## Making the consumer idempotent
 
@@ -379,11 +381,11 @@ Producer and consumers deploy on different days, and a consumer may read a recor
 - **Additive changes only.** Add optional fields; never rename, remove or change the type of one. Jackson in Spring Boot ignores unknown properties, so old consumers skip new fields, and new consumers must treat a missing field as absent.
 - **A breaking change is a new type.** Publish `orderPlaced.v2` (a new token in the type mapping, or a new topic) alongside v1 until every consumer has moved, then stop producing v1.
 
-A schema registry enforces this instead of review: producers register an Avro, Protobuf or JSON Schema per topic, records carry a schema id, and the registry rejects a version that breaks the compatibility mode (Confluent Schema Registry's default is `BACKWARD`: new readers can read old data). Confluent's and the Apache-licensed Apicurio Registry are the common choices.
+A schema registry enforces this instead of review: producers register an Avro, Protobuf or JSON Schema per topic, records carry a schema id, and the registry rejects a version that breaks the compatibility mode (Confluent Schema Registry's default is `BACKWARD`: new readers can read old data).
 
 ## Lag, and what transactions do and do not give you
 
-The one number to watch is **consumer lag**: per partition, log-end offset minus the group's committed offset. Growing lag means consumers are slower than producers or stuck on a retrying record, long before customers notice. `kafka-consumer-groups.sh --describe` prints it per partition; in production you alert on lag in time (records behind divided by consume rate) rather than raw count.
+The one number to watch is **consumer lag**: per partition, log-end offset minus the group's committed offset. Growing lag means consumers are slower than producers or stuck on a retrying record. `kafka-consumer-groups.sh --describe` prints it per partition; in production you alert on lag in time (records behind divided by consume rate) rather than raw count.
 
 <Callout kind="failure">
 A listener that takes longer than `max.poll.interval.ms` (5 minutes by default) between polls is evicted from the group. Its partitions are reassigned, the record is redelivered to another consumer, which is also slow, and the group rebalances in a loop while lag climbs. Long blocking backoffs feed this: keep the total backoff of a `DefaultErrorHandler` well under the poll interval.
@@ -589,5 +591,5 @@ Clean up with `docker rm -f kafka`.
 - [Handling exceptions](https://docs.spring.io/spring-kafka/reference/kafka/annotation-error-handling.html), Spring for Apache Kafka. `DefaultErrorHandler`, the not-retryable exception list and `DeadLetterPublishingRecoverer`.
 - [Non-blocking retries](https://docs.spring.io/spring-kafka/reference/retrytopic.html), Spring for Apache Kafka. How `@RetryableTopic` names, creates and consumes retry topics.
 - [Apache Kafka for Spring Boot](https://docs.spring.io/spring-boot/reference/messaging/kafka.html), Spring Boot reference. The `spring.kafka.*` properties and what Boot auto-configures.
-- [Apache Kafka documentation](https://kafka.apache.org/documentation/). Producer and consumer configuration defaults, KRaft and transactions.
+- [Apache Kafka documentation](https://kafka.apache.org/documentation/). Client defaults, group protocols, KRaft and transactions.
 - [Apache Kafka Docker image examples](https://github.com/apache/kafka/blob/trunk/docker/examples/README.md). The environment-variable rules and the single-node compose files behind the `docker run` command.

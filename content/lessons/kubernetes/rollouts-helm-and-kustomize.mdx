@@ -238,7 +238,7 @@ The caveats come from templating text rather than objects. Indentation is your j
 | Built into `kubectl` | Yes | No, separate CLI | No |
 
 <Callout kind="decision">
-For your own services, start with Kustomize: one base, one small overlay per environment, nothing to learn beyond Kubernetes itself. Use Helm to install software other people package (ingress controllers, operators, metrics stacks), and publish a chart only when other teams must install your service with their own settings. A GitOps controller such as [Argo CD](/learn/cicd/gitops-with-argo-cd) renders either.
+For your own services, start with Kustomize: one base, one small overlay per environment, nothing to learn beyond Kubernetes itself. Use Helm to install software other people package (ingress controllers, operators, metrics stacks), and publish a chart only when other teams must install your service with their own settings. A GitOps controller renders either, and the next lesson, [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd), puts this lesson's overlays under one.
 </Callout>
 
 Whichever you choose, render in CI. A pipeline step runs `kubectl kustomize overlays/prod` or `helm template`, validates the output, and posts the diff against the previous render on the pull request. Reviewers then approve the YAML that will actually reach the cluster, not the templates that produce it, and a one-line values change that rewrites forty objects is visible before merge.

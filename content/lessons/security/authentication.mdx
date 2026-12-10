@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Your team is about to ship a new web dashboard. The prototype signs users in with a JSON Web Token that lives for 24 hours and sits in `localStorage`, and every API reads the user's roles straight out of it. Then someone asks the review question: a customer's admin fires an employee at 09:00, so when does that person lose access? The honest answer is "tomorrow morning, unless they log out", and any script injected into the page can read the token and use it from anywhere until then.
 
-This lesson gives you a default for first-party web apps, the cookie settings that make it hold, how to store and replace passwords, and how to wire OAuth 2 and OpenID Connect without the classic mistakes.
+This lesson gives you a default for first-party web apps, the cookie settings that make it hold, how to store and replace passwords, how to wire OAuth 2 and OpenID Connect without the classic mistakes, and why you should usually buy the identity provider rather than build one.
 
 ## Proving who someone is, and nothing more
 
@@ -120,6 +120,25 @@ OAuth 2.1 consolidates these practices: the implicit and password grants are gon
 
 The [JWT and OAuth 2 resource servers lesson](/learn/spring-production/jwt-and-oauth2) shows the validation configured in Spring.
 
+## Buy the identity provider, own the integration
+
+Most of this lesson so far is what an identity provider does for a living: password hashing at current parameters, breached-password checks, MFA and passkey enrolment, account recovery, the OAuth and OpenID Connect endpoints, signing key rotation and login rate limits. Build it yourself and you own every one of those for the life of the product, including the ones that move: NIST 800-63B-4 (2025) and RFC 10017 (2026) both changed the advice in this lesson. For almost every team the default is to run an existing provider and spend the effort on integrating it well.
+
+| Option | You run | Fits when | What it costs |
+| --- | --- | --- | --- |
+| Managed identity provider (a cloud's identity service or a dedicated vendor) | Configuration only | Most products, and enterprise single sign-on soon | Per-user pricing that grows with you; customisation within the vendor's limits; migrating away later |
+| Self-hosted open source, such as [Keycloak](https://www.keycloak.org/documentation) (a CNCF incubating project) | Servers, database, upgrades, on-call | Data must stay in your infrastructure, or user counts make per-user pricing expensive | You patch it, and it is a tier-one service: when it is down, nobody signs in |
+| Build your own | Everything | Identity is your product | All of the above, forever |
+
+Before you sign with a vendor, ask whether you can export your users, including password hashes in a documented format. Buying moves the protocol work off your plate, not the responsibility. You still own:
+
+- **Your session.** The provider proves identity once; the cookie, its lifetime and revocation in your app are yours, as in the sections above.
+- **Validation in every API.** Issuer, audience, expiry and allowed algorithms.
+- **Authorization.** The provider says who; your code decides what they may do.
+- **The account lifecycle.** Linking provider identities to your user records, and the opening question: when a customer's admin removes someone, how fast your app stops honouring them.
+- **Configuration.** Redirect URIs, enabled flows and MFA policy are settings, and a wrong setting is your incident.
+- **Its availability.** Sign-in depends on the provider, so it belongs in your dependency list, including which region it runs in for [disaster recovery](/learn/reliability/multi-region-and-dr).
+
 ## Service-to-service authentication in brief
 
 Services need identities too, and a shared static API key in an environment variable is the weakest option: it never expires and nobody knows who else has it.
@@ -131,6 +150,8 @@ Services need identities too, and a shared static API key in an environment vari
 | Mutual TLS | Both ends present certificates; the peer's identity comes from the certificate | Service mesh or internal traffic where every hop is authenticated |
 
 They combine: mutual TLS proves which workload is calling, and a forwarded token says which user the call is for. The [service-to-service security lesson](/learn/spring-microservices/securing-microservices) builds this in Spring, and [secrets and encryption](/learn/security/secrets-and-encryption) covers the keys underneath.
+
+Services, pipelines and AI agents need more than an authentication mechanism: an owner, least privilege and a clear answer to whose authority each call carries. The next lesson, [Authorization](/learn/security/authorization), covers these non-human identities.
 
 ## Failure modes
 

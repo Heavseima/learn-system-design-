@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service runs as three containers on three virtual machines, started by a shell script that calls `docker run`. When one VM died last month, the service ran on two thirds of its capacity until someone noticed, SSHed into a spare machine and ran the script by hand. The team has decided to move it to Kubernetes, and you are the one who has to explain to everyone else what Kubernetes will actually do.
 
-By the end of this lesson you will have a three-node cluster on your laptop, the order service running as three replicas, and the experience of deleting one of them and watching the cluster put it back without being asked. Written against Kubernetes 1.37 (1.37.3 is the current patch release as of late November 2026), kind 0.33, whose default node image is Kubernetes 1.37.0, and kubectl 1.37.
+By the end of this lesson you will have a three-node cluster on your laptop, the order service running as three replicas, and the experience of deleting one of them and watching the cluster put it back without being asked. Written against Kubernetes 1.37 (1.37.4, released on 8 December 2026, is the current patch release; 1.38 is planned for 16 December 2026), kind 0.33, whose default node image is Kubernetes 1.37.0, and kubectl 1.37.
 
 ## You declare the state, the cluster maintains it
 
@@ -81,7 +81,7 @@ The 300-second wait before Pods leave an unreachable node comes from tolerations
 
 You can drive a cluster in two ways. Imperative commands say what to do: `kubectl create deployment orders --image=orders:1.0.0`, then `kubectl scale deployment orders --replicas=5`. Declarative use says what should exist: a YAML file in Git and `kubectl apply -f`, which computes the difference between the file and the live object and sends only that.
 
-Use imperative commands to explore and to debug. Use files for anything that should survive a teammate asking "why is it like this?". Mixing the two on one object causes the classic surprise: someone runs `kubectl scale` during an incident, and the next `kubectl apply` of the file quietly puts the old replica count back. [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) takes the declarative idea to its end: a controller that reconciles the cluster against a Git repository.
+Use imperative commands to explore and to debug. Use files for anything that should survive a teammate asking "why is it like this?". Mixing the two on one object causes the classic surprise: someone runs `kubectl scale` during an incident, and the next `kubectl apply` of the file quietly puts the old replica count back. Later in this track, [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd) takes the declarative idea to its end: a controller that reconciles the cluster against a Git repository.
 
 ## Labels, selectors and namespaces
 

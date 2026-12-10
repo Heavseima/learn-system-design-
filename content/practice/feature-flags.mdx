@@ -148,6 +148,7 @@ Propagation lag from commit to applied, per process; version skew across the fle
 
 - **Polling only**, from a CDN every 10 s, is simpler than streaming and nearly as fast.
 - **A managed flag service** replaces all of this with a vendor SDK and a vendor on the change path, not the request path.
+- **Call sites written against OpenFeature**, the CNCF's vendor-neutral flag evaluation API, whichever backend you choose, so moving between this service and a vendor swaps a provider instead of touching 400 services.
 - **Evaluating client flags in the browser** with a filtered rule set suits apps without sensitive targeting.
 
 Related: [delivery and idempotency](/learn/distributed/delivery-and-idempotency) for version-ordered updates, and the [availability lab](/labs/availability) for why a dependency on every request multiplies downtime.

@@ -4,7 +4,7 @@ Users say the invoice assistant's answers are too long. An engineer adds "be con
 
 A prompt is code, a model identifier is a dependency version, and both change behaviour in ways you cannot see by reading the diff. The output is also non-deterministic, so six examples tell you almost nothing. You need what every other kind of code has: a test suite that runs before release, and telemetry that explains production.
 
-This lesson covers building an eval set, choosing graders, gating releases offline and measuring online without fooling yourself, evaluating retrieval and generation separately, and tracing every LLM request.
+This lesson covers building an eval set, choosing graders, gating releases offline and measuring online without fooling yourself, evaluating retrieval and generation separately, and tracing every LLM request. It comes second in this track on purpose: every later lesson changes a prompt, a model, retrieval or tools, and this is how you will know whether the change helped.
 
 ## Evals are the test suite
 
@@ -115,23 +115,24 @@ So on 200 cases, an 85% that becomes 82% is indistinguishable from noise. Three 
 
 ## Evaluate retrieval and generation separately
 
-In a retrieval-augmented system, a wrong answer has two possible causes, and an end-to-end score cannot tell you which.
+Many features do what the anatomy lesson called a retrieval step: search your documents for passages relevant to the question and put them in the prompt. This is retrieval-augmented generation (RAG). The pipeline that does it splits documents into passages called chunks and returns the top k most relevant ones; you will build it in [Retrieval-augmented generation, end to end](/learn/ai-systems/rag-pipelines) later in this track. Plan its evaluation now, because a wrong answer from such a system has two possible causes, and an end-to-end score cannot tell you which.
 
 - **Retrieval.** For each eval question, label which documents or chunks contain the answer. Measure recall at k (did the right chunk appear in the top k) and the rank of the first relevant result. These are cheap, deterministic metrics, and they catch a chunking or embedding change before any model call.
 - **Generation.** Fix the context to known-good retrieved chunks and grade the answer for correctness and faithfulness to that context. This isolates the prompt and model from retrieval quality.
 - **End to end.** Run the full pipeline on a smaller set to catch interaction effects.
 
-When the end-to-end score drops, the component scores tell you which team owns the fix. The pipeline itself is covered in [Retrieval-augmented generation, end to end](/learn/ai-systems/rag-pipelines).
+When the end-to-end score drops, the component scores tell you which team owns the fix. The RAG lesson applies these metrics stage by stage.
 
 ## Trace every LLM request
 
-Logs of the final answer do not explain a bad answer. Instrument each request as a trace, following [Observability: metrics, logs and traces](/learn/reliability/observability): a root span for the request, a child span for retrieval (query, top k, document ids, scores), a span for every model call and a span for every tool call.
+Logs of the final answer do not explain a bad answer. Instrument each request as a trace, following [Observability: metrics, logs and traces](/learn/reliability/observability): a root span for the request, a child span for retrieval (query, top k, document ids, scores), a span for every model call and a span for every tool call. A tool is a function your code offers the model, which the model can ask you to run, such as looking up an order; the [agents lesson](/learn/ai-systems/agents-and-tools) later in this track builds the loop around them.
 
 On every model-call span record the requested and returned model identifiers, the prompt name and version, input, cached and output tokens, cost, time to first token and total latency, finish reason, and the tenant and feature. OpenTelemetry defines semantic conventions for generative AI. As of December 2026 they live in their own repository, had a first standalone release (v0.1.0) in November 2026, and are marked Development, so names can still change; pin the version your instrumentation targets.
 
 ```text
 span "chat model-x-2026-09-01"
   gen_ai.operation.name               chat
+  gen_ai.provider.name                example-provider
   gen_ai.request.model                model-x-2026-09-01
   gen_ai.response.model               model-x-2026-09-01
   gen_ai.prompt.name                  invoice-extract
@@ -156,7 +157,7 @@ Watch these per feature, per model and per prompt version:
 
 - **User feedback**: thumbs, edits to the output, regenerate clicks, abandonment, escalation to a human. Explicit ratings are sparse and skewed toward unhappy users; behavioural signals are denser.
 - **Refusal rate** and **fallback rate** (requests served by a secondary model or a canned response).
-- **Guardrail triggers** and **output validation failures**: schema failures, policy blocks, repair retries.
+- **Guardrail triggers** and **output validation failures**: schema failures, policy blocks, repair retries. Guardrails are the classifiers that screen input and output, covered in [Prompt injection, guardrails and data boundaries](/learn/ai-systems/llm-security).
 - **Output length distribution** and **finish reason**: a jump in `length` means truncation.
 - **Online grader scores** on a sample of live traffic.
 

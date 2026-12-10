@@ -2,11 +2,11 @@ export const reviewed = "2026-12";
 
 The order list endpoint is fine in the demo. Then the mobile team raises the page size from 20 to 100, and the endpoint's latency moves with it. The SQL log explains why: one query for the page of orders, one for the count, and then one more for every order on the page, to load its line items. Twenty orders cost 22 statements; a hundred cost 102. Each one is a network round trip and a trip through the connection, and none of them is visible in the Java code.
 
-This lesson starts from the service built in [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), whose `Order` already maps its line items. By the end you will have reproduced that N+1 pattern against Postgres, counted the statements with Hibernate's own metrics, and brought them down to three with two different fixes. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), Java 25 and PostgreSQL 18.
+This lesson starts from the service as [database migrations](/learn/spring-data/database-migrations) left it: the `Order` entity from [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), which already maps its line items, on a schema Flyway owns. By the end you will have reproduced that N+1 pattern against Postgres, counted the statements with Hibernate's own metrics, and brought them down to three with two different fixes. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), Java 25 and PostgreSQL 18.
 
 ## Owning side, inverse side and what cascades
 
-Two fields in `Order.java` from the previous lesson describe one foreign key. The collection, on `Order`:
+Two fields in `Order.java` from the JPA lesson describe one foreign key. The collection, on `Order`:
 
 ```java
     @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
@@ -148,7 +148,7 @@ Read it as a report, not a bug: some code used data that the transactional metho
 
 ## Hands-on
 
-Start from the finished project of [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), with its Postgres container running.
+Start from the finished project of [database migrations](/learn/spring-data/database-migrations), with its Postgres container running.
 
 1. Add the two statistics lines to `application.properties`, and delete the `logging.level.org.hibernate.orm.jdbc.bind=trace` line so the log stays readable.
 
@@ -248,7 +248,7 @@ select o1_0.id,o1_0.created_at,o1_0.customer_id,li1_0.order_id,li1_0.id,li1_0.qu
 	1396358 ns executing 1 JDBC statements
 ```
 
-Three statements for the page at any page size, and one for a single order where the previous lesson needed two. Try `size=100`: still three. Keep `default_batch_fetch_size` in production as well, as the safety net for the lazy loads you did not plan.
+Three statements for the page at any page size, and one for a single order where the JPA lesson needed two. Try `size=100`: still three. Keep `default_batch_fetch_size` in production as well, as the safety net for the lazy loads you did not plan.
 
 ## Common mistakes
 

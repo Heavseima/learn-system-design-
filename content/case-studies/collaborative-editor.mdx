@@ -87,7 +87,7 @@ HTTP handles documents, permissions and history; one WebSocket per open document
 | Named versions | Postgres | `(doc_id, version)` | Points at a snapshot; kept forever |
 | Ownership leases | Coordination store (etcd or similar) | `doc/{doc_id}` | Which session server owns the document, with an epoch |
 
-The log is partitioned by `doc_id` because every read and write is for one document ([partitioning and sharding](/learn/data/partitioning-and-sharding)). Each row stores the owner's epoch, so a log append is `INSERT ... (doc_id, version, epoch, ...)`, and the session server only appends `version = last + 1` under its current epoch.
+The log is partitioned by `doc_id` because every read and write is for one document ([partitioning and sharding](/learn/data/partitioning-and-sharding)). Each row stores the owner's epoch, so a log append is `INSERT ... (doc_id, version, epoch, ...)`, and the session server only appends `version = last + 1` under its current epoch. The primary key alone does not stop a stale owner that gets its append in first, so the append runs in one transaction with a check: lock the document's row in a small `doc_heads (doc_id, epoch, version)` table, refuse if its epoch is higher than the writer's, insert the op, and advance the head.
 
 ## Architecture
 

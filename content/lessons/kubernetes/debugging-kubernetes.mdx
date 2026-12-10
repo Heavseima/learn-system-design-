@@ -127,14 +127,14 @@ Exit codes follow the shell convention: above 128 means the process died from si
 kubectl debug -it <pod-name> -n shop --image=eclipse-temurin:25-jdk --target=orders --profile=restricted -- jcmd 1 Thread.print
 ```
 
-`--profile=restricted` makes the debug container satisfy the `restricted` Pod Security Standard, which matters because Pod Security Admission checks ephemeral containers too. The pod-level `runAsUser` applies to the debug container, so it runs as the same user as the JVM, which `jcmd` requires to attach. PID 1 is the JVM when the Dockerfile uses an exec-form `ENTRYPOINT`.
+`--profile=restricted` makes the debug container satisfy the `restricted` Pod Security Standard, which matters because Pod Security Admission checks ephemeral containers too. A pod-level `runAsUser: 10001`, as in the Deployment from [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security), applies to the debug container too, so it runs as the same user as the JVM, which `jcmd` requires to attach. Without it the JDK image runs as root, which the restricted profile refuses; set the user in a `--custom` partial container spec instead. PID 1 is the JVM when the Dockerfile uses an exec-form `ENTRYPOINT`.
 
 For memory, `jcmd 1 GC.heap_info` prints the heap's generations and use. Without any JDK, send SIGQUIT: `kill -3 1` from a debug container makes the JVM print a full thread dump and a heap summary to its standard output, so it appears in `kubectl logs` and the process keeps running. A heap dump (`jcmd 1 GC.heap_dump /tmp/orders.hprof`) can be gigabytes; write it to an `emptyDir` and copy it out with `kubectl cp` before the pod goes away. Actuator's `threaddump` and `heapdump` endpoints do the same over HTTP if you expose them on a management port that is never routed publicly; see [Actuator, metrics and tracing](/learn/spring-production/actuator-and-observability).
 
 `kubectl port-forward -n shop pod/<pod-name> 8080:8080` then `curl localhost:8080/actuator/health` tests one pod directly. If that works and the Service does not, the fault is in routing, not the application.
 
 <Callout kind="production">
-Adding an ephemeral container is an update on `pods/ephemeralcontainers`, which the built-in `edit` and `admin` roles deliberately exclude. Decide who gets it before the incident, not during it: see [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security).
+Adding an ephemeral container is an update on `pods/ephemeralcontainers`, which the built-in `edit` and `admin` roles do not include. Decide who gets it before the incident, not during it: see [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security).
 </Callout>
 
 ## When to stop debugging and replace the pod
@@ -347,7 +347,7 @@ spec:
 
 **Diagnosis:** both pods are `Running` with `READY 0/1` and `RESTARTS 0`. `kubectl get endpointslices -n debug-lab -l kubernetes.io/service-name=orders-e` lists the pod IPs as not ready, and `describe pod` repeats `Readiness probe failed: HTTP probe failed with statuscode: 404`. Port-forward to a pod and `curl localhost:8080/actuator/health/readiness` returns `{"status":"UP"}`: the application is fine and the probe path is missing `/actuator`. **Fix:** `path: /actuator/health/readiness`; both pods turn `1/1` and the slice reports them ready.
 
-7. Clean up with `kubectl delete namespace debug-lab`, and keep the cluster for the last lesson.
+7. Clean up with `kubectl delete namespace debug-lab`, and keep the cluster: [Running production clusters](/learn/platform/running-production-clusters), in the platform track, drains one of its nodes.
 
 ## Common mistakes
 

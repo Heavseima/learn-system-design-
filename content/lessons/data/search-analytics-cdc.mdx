@@ -95,7 +95,7 @@ Kleppmann's 2015 essay on dual writes walks through exactly this race and draws 
 
 Both approaches make the database's own commit the single source of order.
 
-**Change data capture (CDC) from the write-ahead log.** Every committed change is already recorded, in commit order, in the database's log. Postgres exposes it through logical decoding. Debezium's Postgres connector reads it through a replication slot using the built-in `pgoutput` plugin, and publishes one Kafka topic per table, named by default `<prefix>.<schema>.<table>`. Each event carries the row `before` and `after` the change, an `op` code and `source` metadata including the log position. With the default `snapshot.mode` of `initial`, a new connector first snapshots existing rows, then streams changes from the point the snapshot ended.
+**Change data capture (CDC) from the write-ahead log.** Every committed change is already recorded, in commit order, in the database's log. Postgres exposes it through logical decoding. Debezium's Postgres connector reads it through a replication slot, usually with the built-in `pgoutput` plugin (set `plugin.name: pgoutput`; the connector's default, `decoderbufs`, must be installed on the server, and Debezium's documentation says Amazon RDS and Google Cloud SQL require `pgoutput`), and publishes one Kafka topic per table, named by default `<prefix>.<schema>.<table>`. Each event carries the row `before` and `after` the change, an `op` code and `source` metadata including the log position. With the default `snapshot.mode` of `initial`, a new connector first snapshots existing rows, then streams changes from the point the snapshot ended.
 
 <ArchDiagram
   title="One write, fanned out from the write-ahead log"
@@ -207,12 +207,12 @@ Alert when `behind` grows steadily or `active` is false. Postgres's `max_slot_wa
     {
       q: "The Debezium connector has been stopped for a weekend. Monday morning the Postgres primary's disk alarm fires. Why?",
       options: [
-        "Kafka filled up and pushed back on the database",
         "The replication slot stopped advancing, so Postgres retained all WAL since Friday",
+        "Kafka filled up and pushed back on the database",
         "Debezium's snapshot wrote temporary tables",
         "The search index was rebuilt on the primary",
       ],
-      answer: 1,
+      answer: 0,
       why: "A logical slot holds WAL until its consumer confirms it. With the connector stopped, nothing confirms, and with the default unlimited max_slot_wal_keep_size, WAL accumulates until the disk fills. Kafka is downstream and cannot affect the primary's disk.",
     },
     {

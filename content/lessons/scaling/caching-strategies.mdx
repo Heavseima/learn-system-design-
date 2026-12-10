@@ -122,7 +122,7 @@ A cache is finite. When it fills, the eviction policy decides what leaves.
 - **TTL only** evicts nothing early. When memory runs out, writes fail.
 
 <Callout kind="production">
-Redis ships with `maxmemory-policy noeviction`. A Redis used as a cache with that default returns errors on writes once it reaches `maxmemory`. Set `allkeys-lru` or `allkeys-lfu` explicitly, and alert on evictions per second so you learn the working set has outgrown the memory before the hit ratio tells you.
+The default depends on who runs Redis. Self-run Redis ships with `maxmemory-policy noeviction` and, on 64-bit systems, no `maxmemory` limit at all; once you set a limit, that default returns errors on commands that add data when it is reached. Amazon ElastiCache's default parameter groups (Redis OSS and Valkey, as of late 2026) use `volatile-lru` instead, which evicts only keys that have a TTL and, per the Redis documentation, behaves like `noeviction` when none do. Either way, set `allkeys-lru` or `allkeys-lfu` explicitly, and alert on evictions per second so you learn the working set has outgrown the memory before the hit ratio tells you.
 </Callout>
 
 Size the cache from the working set, not the dataset. If 1% of 10 million products take 90% of reads and an entry is 2 KB, then 100,000 entries, about 200 MB, gets you a hit ratio near 0.9. Doubling the memory after that buys only a few points, because the remaining reads are spread thinly across the long tail.

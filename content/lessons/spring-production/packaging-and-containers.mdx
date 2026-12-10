@@ -81,6 +81,17 @@ target/
 .git/
 ```
 
+**Optional: an AOT cache for faster starts.** Java 25 can record the classes a training run loads and links into a cache file and reuse it on every later start ([virtual threads and performance tuning](/learn/spring-production/virtual-threads-and-performance) explains the JEPs). The training run goes in the runtime stage, after the last `COPY`, and the `ENTRYPOINT` gains one flag:
+
+```dockerfile
+RUN java -XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh -jar application.jar
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-XX:AOTCache=app.aot", "-jar", "application.jar"]
+```
+
+`spring.context.exit=onRefresh` starts the context and exits, so the build needs no database or broker unless your beans connect during startup. The cost: the cache must come from the same JVM build and class path as the run, so it is a new layer of about 58 MB that rebuilds on every code change. In review, a minimal web and Actuator app built this way started in 1.7 to 1.8 s with `--cpus=2`, against 2.8 to 4.0 s without the cache (one machine's measurement, not a target).
+
 <ArchDiagram
   title="Which image layers rebuild after a change"
   nodes={[

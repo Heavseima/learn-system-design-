@@ -203,6 +203,36 @@ For log shippers, Boot writes structured JSON with one property, `logging.struct
   caption="Metrics are pulled, traces are pushed, logs go to stdout. The trace id is the thread that ties the three together."
 />
 
+## Log levels and JSON logs
+
+Every logger has a level, and a level set on a package applies to everything below it unless a more specific logger sets its own. The root logger is `INFO`. In `application.properties`:
+
+```properties
+logging.level.com.example.orders=debug
+logging.level.sql=debug
+logging.group.pool=com.zaxxer.hikari
+logging.level.pool=debug
+```
+
+`sql` and `web` are groups Boot predefines (`sql` covers Spring's `JdbcTemplate` logging and Hibernate's SQL statements); `logging.group.*` defines your own, so one line switches a set of loggers. Debug for your own package is a development setting: in production stay at `INFO` and raise one logger while you investigate.
+
+You can do that without a restart through the `loggers` endpoint, which is exactly why it belongs behind authentication:
+
+```bash
+curl -i -X POST localhost:8080/actuator/loggers/org.hibernate.SQL -H 'Content-Type: application/json' -d '{"configuredLevel":"DEBUG"}'
+curl -X POST localhost:8080/actuator/loggers/org.hibernate.SQL -H 'Content-Type: application/json' -d '{"configuredLevel":null}'
+```
+
+The first returns 204 and the next query is logged; the second clears the logger's level, so it inherits from its parent again. The change lives in that one instance's memory: other replicas are unaffected and a restart forgets it.
+
+For a log store, plain text is the wrong shape: it has to be parsed back into fields with a regular expression. `logging.structured.format.console` writes one JSON object per line instead, in one of three formats Boot 4.2 knows: `ecs` (Elastic Common Schema), `logstash` or `gelf` (Graylog). `logging.structured.format.file` does the same for a log file. With `logging.structured.format.console=ecs` and `logging.structured.ecs.service.environment=dev`, the startup line from this lesson's service:
+
+```text
+{"@timestamp":"2026-12-10T06:39:56.662856568Z","log":{"level":"INFO","logger":"com.example.orders.OrdersApplication"},"process":{"pid":3521314,"thread":{"name":"main"}},"service":{"name":"orders","version":"0.0.1-SNAPSHOT","environment":"dev"},"message":"Started OrdersApplication in 4.885 seconds (process running for 5.254)","tags":["COMMONS-LOGGING"],"ecs":{"version":"8.11"}}
+```
+
+`service.name` comes from `spring.application.name` and `service.version` from the jar's manifest. `logging.structured.json.exclude`, `rename` and `add` reshape the object without code: `logging.structured.json.exclude=process` drops the pid and thread, and `logging.structured.json.add.team=checkout` adds a constant member to every line. Pick the format your log pipeline already parses; switching later means rewriting its queries.
+
 ## Hands-on
 
 Start from the order service in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers). You need JDK 25, `curl` and, for the last steps, Docker. If you added Spring Security in the previous lessons, add `ManagementSecurityConfig` from the first section as well (with the `oauth2ResourceServer` line if you are on tokens).

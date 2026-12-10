@@ -201,7 +201,7 @@ A compensation that can fail is the worst bug in a saga. If "release reservation
 
 **Outbox table bloat.** Published rows are never deleted. The table grows by millions of rows a day and the relay's query slows down. Delete published rows in small batches, or partition by day and drop old partitions.
 
-**Stalled replication slot.** The CDC connector stops consuming. Postgres keeps every segment of write-ahead log the slot has not confirmed, and the disk fills. Alert on slot lag in bytes, and know how to drop and recreate the slot.
+**Stalled replication slot.** The CDC connector stops consuming. Postgres keeps every segment of write-ahead log the slot has not confirmed, and the disk fills. Alert on slot lag in bytes, and know how to drop and recreate the slot. Since Postgres 13, `max_slot_wal_keep_size` caps the log a slot may hold; past it the slot is invalidated instead of the disk filling, and the connector needs a fresh snapshot.
 
 **Lost ordering in the relay.** Several relay instances publish rows in parallel, or a polling relay tracks a high-water mark. Events for one order arrive out of order or not at all. Partition relay work by `aggregate_id`, and select unpublished rows rather than rows above a mark.
 

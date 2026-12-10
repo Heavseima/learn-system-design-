@@ -414,7 +414,7 @@ db_password = <sensitive>
 proxy_url = "http://localhost:8080"
 ```
 
-The first five start together and finish in a different order each run; the containers wait for them. `curl -I localhost:8080` answers `HTTP/1.1 200 OK` from `nginx/1.30.8`. Then look at what Terraform remembers, and find the "sensitive" password sitting in state in plain text:
+The first five start together and finish in a different order each run; the containers wait for them. `curl -I localhost:8080` answers `HTTP/1.1 200 OK`, with a `Server` header naming the current 1.30 patch (`nginx/1.30.9` since 9 December 2026). Then look at what Terraform remembers, and find the "sensitive" password sitting in state in plain text:
 
 ```bash
 tf state list

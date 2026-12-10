@@ -80,7 +80,7 @@ local wait = ok and 0 or math.ceil((cost - tokens) / rate)
 return { ok and 1 or 0, wait }                -- wait feeds Retry-After
 ```
 
-Using the server's `TIME` rather than a timestamp from each gateway keeps clock skew between gateways out of the arithmetic (see [time and ordering](/learn/distributed/time-and-ordering)).
+Using the server's `TIME` rather than a timestamp from each gateway keeps clock skew between gateways out of the arithmetic. (Looking ahead: [time and ordering](/learn/distributed/time-and-ordering), later in this track, explains why gateway clocks disagree.)
 
 <ArchDiagram
   title="A gateway limiter and a service concurrency limit"
@@ -132,7 +132,7 @@ RateLimit: default;a=50;w=30
 
 Here `q` is the quota, `w` the window in seconds and `a` the quota still available. Earlier drafts used different parameter names, so check which version a client library implements before relying on it.
 
-**The retry storm.** A limit that answers 429 only helps if callers wait. A client that retries immediately turns every refused request into several more. Retries also multiply through layers: if three services in a chain each make up to three attempts, one user request can become 3 times 3 times 3, or 27, attempts at the bottom. Google's SRE book describes capping this with up to three attempts per request plus a per-client retry budget, retrying only while retries stay under 10% of requests. Honour `Retry-After`, back off with jitter, and set budgets as covered in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
+**The retry storm.** A limit that answers 429 only helps if callers wait. A client that retries immediately turns every refused request into several more. The [previous lesson](/learn/distributed/delivery-and-idempotency) made those repeats safe; safe is not cheap, and only backoff makes them affordable. Retries also multiply through layers: if three services in a chain each make up to three attempts, one user request can become 3 times 3 times 3, or 27, attempts at the bottom. Google's SRE book describes capping this with up to three attempts per request plus a per-client retry budget, retrying only while retries stay under 10% of requests. Honour `Retry-After`, back off with jitter, and set budgets as covered in [timeouts, retries and circuit breakers](/learn/reliability/timeouts-retries-breakers).
 
 ## Load shedding, concurrency limits and adaptive limits
 

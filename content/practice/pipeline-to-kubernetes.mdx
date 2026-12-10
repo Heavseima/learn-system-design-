@@ -11,7 +11,7 @@ The order service builds on developers' laptops and is deployed by whoever remem
 
 The service is the one from [Build an order service with Spring Boot](/practice/spring-order-service): Spring Boot with Postgres, Flyway, and Actuator, which in Spring Boot 4 serves the `/actuator/health/liveness` and `/actuator/health/readiness` groups by default. Any Spring Boot service with those health groups works.
 
-What you need, all free: a GitHub account and a repository for the service (public, or private within the free Actions minutes), Docker, `kubectl`, and a local kind cluster: the three-node cluster from [Kubernetes architecture](/learn/kubernetes/kubernetes-architecture). The model answer uses kind v0.33.0, whose default node image runs Kubernetes 1.37. Nothing runs in a cloud.
+What you need, all free: a GitHub account and a repository for the service (public, or private within the free Actions minutes), Docker, `kubectl`, and a local kind cluster: the three-node cluster from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture). The model answer uses kind v0.33.0, whose default node image runs Kubernetes 1.37. Nothing runs in a cloud.
 
 The lessons behind each part: [writing good Dockerfiles](/learn/containers/writing-dockerfiles), [GitHub Actions in practice](/learn/cicd/github-actions), [artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning), [securing the pipeline](/learn/cicd/pipeline-security), [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services), [probes, resources and autoscaling](/learn/kubernetes/health-resources-and-autoscaling) and [rollouts](/learn/kubernetes/rollouts-helm-and-kustomize).
 
@@ -281,6 +281,6 @@ The command exits 1, `kubectl get deploy orders -o yaml` shows a `Progressing` c
 
 ### Where reasonable engineers differ
 
-Many teams let CI stop at the registry and deploy through GitOps instead of `kubectl set image` ([GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd)); Argo Rollouts can then roll back automatically on `ProgressDeadlineExceeded`. Some scan in a separate job that uploads SARIF to code scanning rather than failing the build. Buildpacks replace the Dockerfile entirely. And on a real cluster the database is a managed service, not a Deployment.
+Many teams let CI stop at the registry and deploy through GitOps instead of `kubectl set image` ([GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd)); Argo Rollouts can then roll back automatically on `ProgressDeadlineExceeded`. Some scan in a separate job that uploads SARIF to code scanning rather than failing the build. Buildpacks replace the Dockerfile entirely. And on a real cluster the database is a managed service, not a Deployment.
 
 </ModelAnswer>

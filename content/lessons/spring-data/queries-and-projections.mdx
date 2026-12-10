@@ -4,7 +4,7 @@ The support team wants a screen that lists one customer's orders by status, newe
 
 By the end you will have `GET /orders?customerId=c-2&status=PAID` running against a million rows in Postgres: a record projection that selects four columns, keyset pagination with an opaque cursor, the SQL Hibernate sends in your log, and an `EXPLAIN` that shows why it stays at a fraction of a millisecond on page 1,000. Written against Spring Boot 4.2 (Spring Data JPA 4.2, Hibernate ORM 7.4), PostgreSQL 18 with the pgjdbc 42.7 driver, and Java 25.
 
-It continues the service as [database migrations](/learn/spring-data/database-migrations) left it: `Order` with its `LineItem` entities, the fetch-joined list from [relationships and fetching](/learn/spring-data/relationships-and-fetching), and a schema at Flyway version 3.
+It continues the service as [transactions in Spring](/learn/spring-data/transactions-in-spring) left it: `Order` with its `LineItem` entities, the fetch-joined list from [relationships and fetching](/learn/spring-data/relationships-and-fetching), a schema at Flyway version 3 from [database migrations](/learn/spring-data/database-migrations), and a test suite that runs against Postgres.
 
 ## Choosing the query tool: climb only as far as you need
 
@@ -346,7 +346,7 @@ Read plans against production-sized data. On a table of 500 rows every query is 
 
 ## Hands-on
 
-You need JDK 25, Docker, and the service and `orders-db` container from [database migrations](/learn/spring-data/database-migrations). Allow 25 minutes.
+You need JDK 25, Docker, and the service and `orders-db` container from the earlier lessons in this track. Allow 25 minutes.
 
 1. Create the files from the sections: the new top of `OrderRepository.java` and the methods each section adds, `V4__add_customer_status_index.sql`, `OrderSpecifications.java`, `OrderReports.java`, `OrderView.java`, `OrderSummary.java`, `OrderCursor.java`, `OrderSlice.java`, `search` in `OrderService.java` and `search` in `OrderController.java`.
 

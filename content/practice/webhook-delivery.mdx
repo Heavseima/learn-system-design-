@@ -120,7 +120,7 @@ The unique constraint makes fan-out idempotent: if the fan-out worker crashes an
   steps={[
     { title: "First delivery", text: "The event row commits with the invoice. A relay publishes it, fan-out inserts one delivery per subscribed endpoint, and a worker claims the due row and posts it through the egress proxy.", path: ["app", "stream", "fanout", "db", "workers", "proxy", "endpoint"] },
     { title: "Failure and retry", text: "The endpoint times out. The worker records the attempt and sets next_attempt_at from the schedule; the row returns to the due index and nothing else waits on it.", path: ["workers", "proxy", "endpoint", "proxy", "workers", "db"] },
-    { title: "Replay", text: "The customer replays an event. A new delivery row with a fresh schedule is inserted, and the payload is read back from object storage by event id.", path: ["dash", "db", "workers", "proxy", "endpoint"] },
+    { title: "Replay", text: "The customer replays an event. The unique key on event and endpoint means the existing delivery row is reset to pending with a fresh schedule rather than duplicated; earlier attempts stay in the attempt log, and the payload is read back from object storage by event id.", path: ["dash", "db", "workers", "proxy", "endpoint"] },
   ]}
   caption="Every hop before the network call is durable, so a crash anywhere leads to a retry, never a lost event."
 />

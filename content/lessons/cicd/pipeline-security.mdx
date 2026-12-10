@@ -1,8 +1,10 @@
 export const reviewed = "2026-12";
 
-The order service's pipeline can push images to the registry, assume a cloud role that deploys to production, and commit to the configuration repository that Argo CD syncs. Whoever controls one step of that pipeline controls production. In March 2026 that stopped being hypothetical for many teams: according to Aqua Security's advisory GHSA-69fq-xp46-6x23, an attacker with stolen credentials force-pushed 76 of the 77 version tags of the `aquasecurity/trivy-action` GitHub Action to malicious commits that stole secrets from runners. Workflows referencing a tag such as `trivy-action@0.33.0` ran the attacker's code with no change in their own repository. Workflows that referenced a commit SHA did not.
+The order service's pipeline can push images to the registry, assume a cloud role that deploys to production, and commit to the configuration repository that a GitOps controller syncs. Whoever controls one step of that pipeline controls production. In March 2026 that stopped being hypothetical for many teams: according to Aqua Security's advisory GHSA-69fq-xp46-6x23, an attacker with stolen credentials force-pushed 76 of the 77 version tags of the `aquasecurity/trivy-action` GitHub Action to malicious commits that stole secrets from runners. Workflows referencing a tag such as `trivy-action@0.33.0` ran the attacker's code with no change in their own repository. Workflows that referenced a commit SHA did not.
 
 Your task is to harden the order service's pipeline, from job permissions to a signature the cluster checks before running anything. By the end you will have scanned the order service image and read the findings, and the `ci.yml` pipeline from earlier lessons will attest and sign what it builds. Written against Trivy 0.77.0, cosign 3.1.6, `actions/attest` 4.2.2 and the SLSA specification 1.2 (December 2026).
+
+The last step of the chain, a policy that makes a Kubernetes cluster refuse unsigned images, is a look-ahead: you read it here and apply the idea once the Kubernetes track has covered Pods and [admission](/learn/kubernetes/rbac-and-cluster-security). The hands-on needs Docker and a GitHub repository, no cluster.
 
 ## Why the pipeline is a target
 
@@ -25,7 +27,7 @@ Each job receives a `GITHUB_TOKEN` whose default permissions are a repository se
 - **OIDC over stored keys.** A job with `id-token: write` exchanges a GitHub-signed token for cloud credentials that expire with the job. Restrict the cloud role's trust policy to one repository and one environment, as shown in [continuous delivery](/learn/cicd/continuous-delivery).
 - **Environment-scoped secrets.** A secret stored on the `production` environment is readable only by jobs that name that environment, and only after its required reviewers approve.
 - **Protected workflow files.** A workflow file is code that runs with the repository's credentials. Require review on `main` with a ruleset, and add a `CODEOWNERS` entry such as `/.github/ @acme/platform`.
-- **Narrow tokens for cross-repository writes.** The commit to the configuration repository in [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd) needs write access to that one repository: use a GitHub App installation or fine-grained token limited to it.
+- **Narrow tokens for cross-repository writes.** The commit to the configuration repository that the Kubernetes track sets up in [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd) needs write access to that one repository: use a GitHub App installation or fine-grained token limited to it.
 
 ## Untrusted code in CI
 
@@ -38,7 +40,7 @@ on: pull_request_target
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,7 +113,7 @@ permissions:
 
 jobs:
   review:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,8 +141,8 @@ The `image` job of `ci.yml` from [GitHub Actions in practice](/learn/cicd/github
   image:
     name: Build and push image
     needs: build
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read

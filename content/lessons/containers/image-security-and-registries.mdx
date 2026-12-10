@@ -2,11 +2,11 @@ export const reviewed = "2026-12";
 
 The security team's quarterly report lands: the order service image has 985 known vulnerabilities, it runs as root, the production deployment pulls `orders:latest`, and nobody can say which commit that tag was built from. Meanwhile a contractor's build log shows an npm token in `docker history`. You are asked to fix all of it before the next audit.
 
-By the end you will have found a secret in an image layer and removed it properly with a BuildKit secret mount, run the order service with a hardened set of `docker run` flags, scanned an old and a current base image and compared real counts, and pushed to a local registry and pulled by digest. Written against, and the outputs captured on, Docker Engine 29.9.3 with Buildx 0.39, Trivy 0.77.0 and the CNCF Distribution registry 3.1 (`registry:3`); the cosign commands are for cosign 3.1 and were not run.
+By the end you will have found a secret in an image layer and removed it properly with a BuildKit secret mount, run the order service with a hardened set of `docker run` flags, scanned an old and a current base image and compared real counts, and pushed to a local registry and pulled by digest. Written against, and the outputs captured on, Docker Engine 29.9.3 with Buildx 0.39, Trivy 0.77.0 and the CNCF Distribution registry 3.1 (`registry:3`).
 
 ## The image is your supply chain
 
-An image is everything your service runs on: a base distribution with hundreds of packages, a JVM, your dependencies, your jar. Any of them can carry a known vulnerability, and every step that produced them (base image publisher, build machine, registry, tag) is a place where something can be swapped. Each control in this lesson closes one of those gaps; [securing the pipeline](/learn/cicd/pipeline-security) covers the CI side.
+An image is everything your service runs on: a base distribution with hundreds of packages, a JVM, your dependencies, your jar. Any of them can carry a known vulnerability, and every step that produced them (base image publisher, build machine, registry, tag) is a place where something can be swapped. This lesson covers the controls on the image itself: how it runs, what is in it, what a scan of it means and how the registry names it. Gating the pipeline on scans, SBOMs, build provenance and signatures belong to the CI side, in [securing the pipeline](/learn/cicd/pipeline-security), later in the CI/CD track.
 
 In March 2026 an attacker with stolen credentials published a malicious Trivy release, pushed compromised images to Docker Hub under new version tags, and force-pushed most of the `trivy-action` tags to malicious commits; the project's advisory (GHSA-69fq-xp46-6x23) lists images referenced by digest as not affected. Your scanner is part of your supply chain too.
 
@@ -30,7 +30,7 @@ Caused by: org.springframework.boot.web.server.WebServerException: Unable to cre
 Caused by: java.nio.file.FileSystemException: /tmp/tomcat.8080.14400201354943781043: Read-only file system
 ```
 
-Tomcat needs a scratch directory: `--tmpfs /tmp:size=64m` gives it a sized in-memory one. The same four settings appear in Kubernetes as the pod's `securityContext` (`runAsNonRoot`, `readOnlyRootFilesystem`, `capabilities.drop`, `allowPrivilegeEscalation: false`), and the restricted Pod Security Standard requires most of them; [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security) takes it from there.
+Tomcat needs a scratch directory: `--tmpfs /tmp:size=64m` gives it a sized in-memory one. The same four settings appear in Kubernetes as the pod's `securityContext` (`runAsNonRoot`, `readOnlyRootFilesystem`, `capabilities.drop`, `allowPrivilegeEscalation: false`), and the restricted Pod Security Standard requires most of them; [RBAC and cluster security](/learn/kubernetes/rbac-and-cluster-security), in the Kubernetes track, takes it from there.
 
 ## Fewer packages, fewer findings
 
@@ -76,7 +76,7 @@ Build it with `--secret id=npm_token,env=NPM_TOKEN`, which reads your shell's `N
 
 ## Scan, and act on what you find
 
-This lesson uses Trivy (Aqua Security, Apache 2.0) because its official image runs without an account; Docker Scout is the common alternative. Trivy's documentation runs `aquasec/trivy` with the Docker socket mounted, to read local images, and a cache volume for its database. The socket gives the container control of the daemon, so mount it only for an image you trust, pinned to a version.
+This lesson uses Trivy (Aqua Security, Apache 2.0) because its official image runs without an account; Docker Scout is the common alternative. Trivy's documentation runs `aquasec/trivy` with the Docker socket mounted, to read local images, and a cache volume for its database. The socket gives the container control of the daemon, so mount it only for an image you trust, pinned to a version (and, in CI, to a digest: the March 2026 advisory above is why).
 
 A scan lists each finding with its package, installed version, fixed version and severity. What to do with it:
 
@@ -84,55 +84,36 @@ A scan lists each finding with its package, installed version, fixed version and
 - **A fix exists in your dependency.** Upgrade it in `pom.xml` and rebuild.
 - **No fix yet.** Decide whether the vulnerable code is reachable, record the decision with an expiry date (Trivy reads a `.trivyignore` file of CVE ids), and revisit. An ignore without an expiry is how a finding becomes permanent.
 
-Fail the pipeline on new critical and high findings with a fix available (`--severity CRITICAL,HIGH --ignore-unfixed --exit-code 1`), and report the rest. Scanning in CI catches what you build; rescanning images already in the registry catches vulnerabilities published after the build, which is most of them.
-
-## SBOMs, provenance and signatures
-
-**A software bill of materials** (SBOM) is the list of every package in the image, with versions. BuildKit generates one with `--sbom=true`, using a Syft-based scanner image, and attaches it to the image index as an in-toto attestation. When the next widely exploited library vulnerability lands, "which images contain it" becomes a query.
-
-**Provenance** records how the image was built: the source, the Dockerfile, the builder and its parameters, in SLSA format. BuildKit adds minimal provenance by default; `--provenance=mode=max` records more. Both attestations need the containerd image store (the default for new Engine 29 installs) or a `docker-container` builder, and they travel with the image when you push.
-
-**A signature** proves that a known identity approved an image digest. In keyless mode, cosign creates a throwaway key pair and obtains an OpenID Connect token (in CI, the workflow's own), and Sigstore's Fulcio certificate authority issues a certificate binding that identity to the key, valid for 10 minutes according to the Fulcio documentation. The signing is recorded in Rekor, a public transparency log, so it can be verified after the certificate expires; your identity (an email address or workflow path) is public there. These commands were not run for this lesson, because they publish to the public log:
-
-```bash
-cosign sign --yes ghcr.io/example/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e
-cosign verify ghcr.io/example/orders@sha256:e7811d4501c4706cba5caabecd58a1fd39f95cedf1952b3804f308ac6c05b92e --certificate-identity-regexp '^https://github.com/example/orders/\.github/workflows/release\.yml@refs/heads/main$' --certificate-oidc-issuer https://token.actions.githubusercontent.com
-```
-
-Sign the digest, not a tag. `verify` checks the signature, the chain to Fulcio, and that identity and issuer match. A signature only helps if something checks it at deploy time: in Kubernetes, an admission controller such as Sigstore's policy-controller or Kyverno rejects pods whose image is unsigned or signed by the wrong identity.
-
-<ArchDiagram
-  title="From build to a verified deploy"
-  nodes={[
-    { id: "build", label: "CI build", kind: "worker", col: 1, row: 2, note: "SBOM, provenance" },
-    { id: "scan", label: "Scan", kind: "service", col: 2, row: 2, note: "fail on fixable high" },
-    { id: "sign", label: "Sign digest", kind: "service", col: 3, row: 2, note: "keyless, cosign" },
-    { id: "registry", label: "Registry", kind: "storage", col: 4, row: 2, note: "immutable tags" },
-    { id: "laptop", label: "Manual push", kind: "client", col: 4, row: 1 },
-    { id: "verify", label: "Admission check", kind: "gateway", col: 5, row: 2, note: "verify signature" },
-    { id: "cluster", label: "Running pods", kind: "service", col: 5, row: 3 },
-  ]}
-  edges={[
-    { from: "build", to: "scan", label: "image", both: false },
-    { from: "scan", to: "sign", label: "pass", both: false },
-    { from: "sign", to: "registry", label: "push", both: false },
-    { from: "laptop", to: "registry", label: "docker push", both: false },
-    { from: "registry", to: "verify", label: "pull", both: false },
-    { from: "verify", to: "cluster", label: "admit", both: false },
-  ]}
-  steps={[
-    { title: "Release path", text: "CI builds with attestations, the scan passes, cosign signs the digest with the workflow's identity, and the push lands it in the registry. At deploy, the admission check verifies the signature and admits the pod.", path: ["build", "scan", "sign", "registry", "verify", "cluster"] },
-    { title: "Blocked at the scan", text: "A critical finding with a fix available fails the job. Nothing is signed or pushed; the fix is a rebuild on the patched base.", path: ["build", "scan"] },
-    { title: "Blocked at deploy", text: "Someone pushes an image from a laptop under a release tag. It has no signature from the release workflow, so the admission check rejects the pod and the running version stays.", path: ["laptop", "registry", "verify"] },
-  ]}
-  caption="Each control catches a different failure; the signature check is the one that makes the others mandatory."
-/>
+A count alone means little. Severity says how bad a flaw is in general, not whether your service reaches it, and "fixed version available" is what makes a finding actionable today. Scanning at build time catches what you build; rescanning images already in the registry catches vulnerabilities published after the build, which is most of them. Wiring the scan into CI as a gate, with an SBOM, provenance and a signature on every release, is the subject of [securing the pipeline](/learn/cicd/pipeline-security).
 
 ## Registries: tags, digests and traceability
 
 A tag is a mutable pointer; a digest is the SHA-256 of the manifest and cannot change. Push a different image under `orders:1.0.0` and every later pull of the tag gets the new one, while a pull of the old digest still returns exactly the old bytes. The hands-on shows it.
 
-A traceable scheme gives every image two tags at build time, the semantic version (`1.0.0`) for humans and the commit (`sha-3f9c2e1`) for machines, and deploys by digest, so what runs traces to a commit and cannot change under you. Never deploy `latest`. In GitHub Container Registry the order service is `ghcr.io/<owner>/orders`; the local registry in the hands-on stands in for it. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning) develops the promotion side.
+<ArchDiagram
+  title="A tag moves, a digest does not"
+  nodes={[
+    { id: "ci", label: "CI push", kind: "worker", col: 1, row: 2, note: "1.0.0 and sha-3f9c2e1" },
+    { id: "registry", label: "Registry", kind: "storage", col: 3, row: 2, note: "tags point at digests" },
+    { id: "laptop", label: "Manual push", kind: "client", col: 3, row: 1, note: "reuses tag 1.0.0" },
+    { id: "bydigest", label: "Deploy by digest", kind: "service", col: 5, row: 1, note: "same bytes forever" },
+    { id: "bytag", label: "Deploy by tag", kind: "service", col: 5, row: 3, note: "whatever is newest" },
+  ]}
+  edges={[
+    { from: "ci", to: "registry", label: "push digest A" },
+    { from: "laptop", to: "registry", label: "push B" },
+    { from: "registry", to: "bydigest", label: "pull @sha256:A" },
+    { from: "registry", to: "bytag", label: "pull :1.0.0", via: "v" },
+  ]}
+  steps={[
+    { title: "Release push", text: "CI pushes one image under a version tag and a commit tag. Both tags point at digest A, the hash of the manifest.", path: ["ci", "registry"] },
+    { title: "Tag overwritten", text: "Someone pushes a different image as 1.0.0. The tag now points at digest B, and the next node that pulls by tag runs B without any manifest changing.", path: ["laptop", "registry", "bytag"] },
+    { title: "Pinned by digest", text: "A deployment that names digest A keeps getting exactly A, whatever happens to the tags. That is why deploys reference digests.", path: ["registry", "bydigest"] },
+  ]}
+  caption="Humans find images by tag; deployments pin them by digest. Tag immutability in the registry closes the gap from the other side."
+/>
+
+A traceable scheme gives every image two tags at build time, the semantic version (`1.0.0`) for humans and the commit (`sha-3f9c2e1`) for machines, and deploys by digest, so what runs traces to a commit and cannot change under you. Never deploy `latest`. In GitHub Container Registry the order service is `ghcr.io/<owner>/orders`; the local registry in the hands-on stands in for it. [Artifacts, versioning and immutable builds](/learn/cicd/artifacts-and-versioning), in the CI/CD track, develops the promotion side.
 
 Registry settings worth turning on:
 
@@ -147,8 +128,7 @@ Registry settings worth turning on:
 | Minimal, freshly rebuilt base | Known vulnerabilities in packages you did not need | Dockerfile, scheduled rebuilds |
 | Secret mounts | Credentials in layers, history and provenance | Dockerfile and build command |
 | Vulnerability scan | Shipping fixable critical findings | CI gate, plus registry rescans |
-| SBOM and provenance | Not knowing what is in an image or how it was built | Build (BuildKit attestations) |
-| Signature verification | Running an image that the release pipeline did not produce | Admission controller at deploy |
+| SBOM, provenance, signature | Not knowing what is in an image, or running one your pipeline did not build | CI and admission ([securing the pipeline](/learn/cicd/pipeline-security)) |
 | Digests and immutable tags | A tag silently pointing at different bytes | Deployment manifests, registry settings |
 
 ## Hands-on
@@ -246,23 +226,7 @@ docker buildx imagetools inspect localhost:5000/orders:1.0.0
 
 The push reports a new digest for `1.0.0` (`sha256:91fa47e3...` here), and `imagetools inspect` of the tag shows it; inspecting the old digest still returns the order service. Anything deployed by tag would now run the wrong image.
 
-8. Build with attestations straight into the registry and read the SBOM:
-
-```bash
-docker buildx build --secret id=npm_token,env=NPM_TOKEN --sbom=true --provenance=mode=max -t localhost:5000/attested:1.0.0 --push fixed
-docker buildx imagetools inspect localhost:5000/attested:1.0.0 --format '{{ range .SBOM.SPDX.packages }}{{ .name }} {{ .versionInfo }}{{ "\n" }}{{ end }}'
-```
-
-```text
-alpine-baselayout 3.8.0-r0
-alpine-baselayout-data 3.8.0-r0
-alpine-keys 2.6-r0
-alpine-release 3.25.0-r0
-apk-tools 3.0.11-r0
-busybox 1.38.0-r9
-```
-
-Those are the first lines; the list goes on through the rest of the Alpine packages. Plain `imagetools inspect` shows the index holding the image manifest and a second manifest with platform `unknown/unknown` annotated `attestation-manifest`. Clean up with `docker rm -f registry` and `docker volume rm registry-data trivy-cache`.
+Clean up with `docker rm -f registry` and `docker volume rm registry-data trivy-cache`.
 
 ## Common mistakes
 
@@ -291,8 +255,7 @@ The fastest win is not a new tool: it is a scheduled rebuild of every service on
 - [ ] No secret is passed as `ARG` or `ENV`, and `docker history --no-trunc` of a release image shows none.
 - [ ] Base images are rebuilt at least weekly and the pipeline fails on fixable critical and high findings.
 - [ ] Every ignored finding has an owner, a reason and an expiry date.
-- [ ] Release images carry an SBOM and provenance attestation.
-- [ ] Release images are signed by the pipeline's identity, and the cluster verifies signatures at admission.
+- [ ] Someone owns reading scan results: fixable findings trigger a rebuild, unfixed ones a recorded decision.
 - [ ] Images are tagged with a version and a commit SHA, deployed by digest, and release tags are immutable.
 - [ ] CI pulls are authenticated or go through a pull-through cache.
 
@@ -345,15 +308,15 @@ The fastest win is not a new tool: it is a scheduled rebuild of every service on
       why: "A tag is a pointer that was moved. Nodes that pull again get the new digest; nodes with the old image cached keep it. Most registries allow overwriting unless immutability is turned on. Deploy by digest.",
     },
     {
-      q: "Your pipeline signs every release image with cosign, but nothing else changed. Which attack does that stop today?",
+      q: "Two candidate runtime bases for the order service scan as follows. A: 119 findings, 0 high, 0 critical. B: 28 findings, 9 high, 0 critical. What can you conclude?",
       options: [
-        "None yet, because nothing verifies the signature at deploy time",
-        "A compromised base image",
-        "An attacker pushing an unsigned image to the registry and getting it deployed",
-        "A vulnerable dependency in the jar",
+        "B is safer, because it has a quarter of the findings",
+        "A is safer in every respect, because it has no high findings",
+        "Neither count says whether the service is exposed; check which high findings have fixes and whether the vulnerable code is reachable",
+        "The scanner is broken, because a smaller image cannot have more high findings",
       ],
-      answer: 0,
-      why: "A signature only matters where it is verified. Until an admission controller or deploy step checks it against the release workflow's identity, an unsigned image deploys as easily as a signed one. Signing also never vouches for the contents being safe, only for who produced them.",
+      answer: 2,
+      why: "Fewer packages lowers the count, not necessarily the severity, and severity describes the flaw in general, not your use of it. Fixability and reachability decide what to do; a raw count decides nothing.",
     },
   ]}
 />
@@ -361,8 +324,6 @@ The fastest win is not a new tool: it is a scheduled rebuild of every service on
 ## Further reading
 
 - [Build secrets](https://docs.docker.com/build/building/secrets/), Docker documentation. Secret mounts as files and environment variables, and why build args are not for secrets.
-- [Build attestations](https://docs.docker.com/build/metadata/attestations/), Docker documentation. SBOM and provenance attestations, storage in the image index and image store requirements.
 - [Trivy documentation](https://trivy.dev/docs/latest/), Aqua Security. Scanners, severity filters, ignore files and running from the container image.
-- [Signing containers](https://docs.sigstore.dev/cosign/signing/signing_with_containers/), Sigstore documentation. Keyless signing with cosign, and the [verification guide](https://docs.sigstore.dev/cosign/verifying/verify/) for identity and issuer checks.
 - [Trivy supply chain compromise advisory](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23), GitHub. A 2026 incident in which mutable tags and stolen credentials turned a security tool into an attack.
 - [Docker Hub usage and limits](https://docs.docker.com/docker-hub/usage/), Docker documentation. Current pull rate limits by account type.

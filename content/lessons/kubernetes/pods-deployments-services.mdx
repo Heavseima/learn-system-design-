@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The order service is running in the cluster as three Pods, and the checkout team wants to call it. They ask for an address. You could give them a Pod IP, and it would work until the next deploy, node failure or `kubectl delete pod`, at which point their calls would go to an IP that no longer exists or, worse, now belongs to someone else.
 
-This lesson gives the order service a production-shaped Deployment, scales it, puts a stable name in front of it with a Service, and calls it from your laptop. Then you break the link between the two on purpose and diagnose it the way you will at 3 a.m. Written against Kubernetes 1.37 (current patch 1.37.3 as of late November 2026), kind 0.33 and kubectl 1.37. It starts from the cluster and the `orders:1.0.0` image from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture).
+This lesson gives the order service a production-shaped Deployment, scales it, puts a stable name in front of it with a Service, and calls it from your laptop. Then you break the link between the two on purpose and diagnose it the way you will at 3 a.m. Written against Kubernetes 1.37 (current patch 1.37.4, released 8 December 2026), kind 0.33 and kubectl 1.37. It starts from the cluster and the `orders:1.0.0` image from [How Kubernetes works](/learn/kubernetes/kubernetes-architecture).
 
 ## The Pod is the unit, and it is disposable
 

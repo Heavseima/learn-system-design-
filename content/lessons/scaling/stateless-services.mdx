@@ -158,7 +158,7 @@ N = 64: 64 / (1 + 3.15 + 4.032) = 64 / 8.182 = 7.8
 peak near N = sqrt((1 - α) / β) = sqrt(950), about 31
 ```
 
-Doubling from 32 to 64 instances buys less than nothing. The numbers are made up; the shape is not. Measure throughput at 1, 2, 4 and 8 instances under a [load test](/learn/scaling/load-testing-and-profiling), fit α and β, and you learn where your ceiling is before production finds it. Then cut the shared work: fewer database round trips per request, no all-to-all chatter between instances, no single global lock.
+Doubling from 32 to 64 instances buys less than nothing. The numbers are made up; the shape is not. Measure throughput at 1, 2, 4 and 8 instances under a load test (the [next lesson](/learn/scaling/load-testing-and-profiling) shows how to run one that measures what you think it does), fit α and β, and you learn where your ceiling is before production finds it. Then cut the shared work: fewer database round trips per request, no all-to-all chatter between instances, no single global lock.
 
 ## Failure modes
 

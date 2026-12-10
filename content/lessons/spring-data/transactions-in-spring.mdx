@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Operations asks for a bulk import: a partner sends a JSON array of orders, and either all of them go in or none do, because a half-imported file is worse than a rejected one. A colleague has written it, put `@Transactional` on the method that saves, and tested it with a good file. You send a file whose third order has no items. The response is an error, and the first two orders are in the database anyway.
 
-This lesson explains why, by following what `@Transactional` actually does. By the end you will have reproduced two classic bugs against Postgres (a self-invocation that silently runs without a transaction, and a checked exception that commits instead of rolling back), watched the rows each one leaves, and fixed both. It starts from the service built in [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories). Written against Spring Boot 4.2 (Spring Framework 7.1, Hibernate ORM 7.4), Java 25 and PostgreSQL 18.
+This lesson explains why, by following what `@Transactional` actually does. By the end you will have reproduced two classic bugs against Postgres (a self-invocation that silently runs without a transaction, and a checked exception that commits instead of rolling back), watched the rows each one leaves, and fixed both. You will also add an update endpoint whose lost updates become a 409, and rebuild the test suite against a real Postgres, so the next person who breaks the import finds out from the build. It continues the service as [relationships and fetching](/learn/spring-data/relationships-and-fetching) left it, with Flyway owning the schema. Written against Spring Boot 4.2 (Spring Framework 7.1, Hibernate ORM 7.4), Java 25 and PostgreSQL 18.
 
 ## What @Transactional does, through a proxy
 
@@ -38,7 +38,7 @@ Repositories join whatever transaction is bound to the thread. `SimpleJpaReposit
 
 ## Where the boundary goes, and what readOnly changes
 
-Put `@Transactional` on service methods: one service call is one unit of work, a business operation that must succeed or fail as a whole. Not on controllers (HTTP concerns would hold a connection), not on repositories alone (each call would commit separately and two writes would not be atomic). A common pattern, used by `OrderService` in the previous lesson, is `@Transactional(readOnly = true)` on the class and a plain `@Transactional` on each method that writes.
+Put `@Transactional` on service methods: one service call is one unit of work, a business operation that must succeed or fail as a whole. Not on controllers (HTTP concerns would hold a connection), not on repositories alone (each call would commit separately and two writes would not be atomic). A common pattern, used by `OrderService` since the JPA lesson, is `@Transactional(readOnly = true)` on the class and a plain `@Transactional` on each method that writes.
 
 `readOnly = true` is not a comment. With Hibernate and Postgres it does three concrete things, all confirmed in this lesson's project:
 
@@ -92,7 +92,7 @@ class TransactionConfig {
 
 ## Isolation and optimistic locking
 
-Each transaction runs at an isolation level; Postgres defaults to Read Committed, and `@Transactional(isolation = ...)` changes it per transaction. [Transactions and isolation](/learn/data/transactions-and-isolation) covers what each level allows. In practice, most Spring services stay at Read Committed and protect the read-modify-write cycle with the `@Version` column from the previous lesson.
+Each transaction runs at an isolation level; Postgres defaults to Read Committed, and `@Transactional(isolation = ...)` changes it per transaction. [Transactions and isolation](/learn/data/transactions-and-isolation) covers what each level allows. In practice, most Spring services stay at Read Committed and protect the read-modify-write cycle with the `@Version` column from the JPA lesson.
 
 Every update Hibernate sends for `Order` ends in `where id=? and version=?`. If another transaction changed the row since you read it, the version no longer matches, the update touches zero rows, and Hibernate throws. What arrives in your code, captured by cancelling one order from two overlapping transactions:
 
@@ -101,6 +101,84 @@ org.springframework.orm.ObjectOptimisticLockingFailureException: Batch update re
 ```
 
 Spring translates Hibernate's `StaleStateException` into `ObjectOptimisticLockingFailureException`, a subclass of `OptimisticLockingFailureException`. Catch the parent type at the edge and return 409 Conflict, or retry the whole transaction (reload, reapply, save) a bounded number of times. Retrying only the `save` inside the failed transaction does not work: the persistence context still holds the stale version.
+
+## An update endpoint where the race ends in 409
+
+Nothing yet moves an order to `PAID` or `SHIPPED`. The warehouse needs that, and it is where lost updates happen: a customer cancels while the warehouse marks the same order shipped. Both requests read `PAID`, both transitions are legal from `PAID`, and without a version check the second commit silently overwrites the first, leaving a shipped parcel on a cancelled order.
+
+The transition rules belong to the entity, next to `cancel`. Add this method to `Order.java`, after `cancel`:
+
+```java
+    public void changeStatus(Status target) {
+        boolean allowed = switch (status) {
+            case NEW -> target == Status.PAID || target == Status.CANCELLED;
+            case PAID -> target == Status.SHIPPED || target == Status.CANCELLED;
+            case SHIPPED, CANCELLED -> false;
+        };
+        if (!allowed) {
+            throw new IllegalOrderStateException(id, status, target);
+        }
+        status = target;
+    }
+```
+
+The request body, in `UpdateOrderRequest.java`:
+
+```java
+package com.example.orders;
+
+import jakarta.validation.constraints.NotNull;
+
+public record UpdateOrderRequest(@NotNull Order.Status status) {}
+```
+
+The use case, in `OrderService.java`, before `delete`. Like `cancel`, it relies on dirty checking, so there is no `save`:
+
+```java
+    @Transactional
+    public OrderResponse changeStatus(long id, Order.Status target) {
+        Order order = orders.findById(id).orElseThrow(() -> new OrderNotFoundException(id));
+        order.changeStatus(target);
+        return OrderResponse.from(order);
+    }
+```
+
+The endpoint, in `OrderController.java`, before `delete`, with `import org.springframework.web.bind.annotation.PatchMapping;`. It is a `PATCH` because the body changes one field of the order, not the whole resource:
+
+```java
+    @PatchMapping("/{id}")
+    public OrderResponse update(@PathVariable long id, @Valid @RequestBody UpdateOrderRequest request) {
+        return orders.changeStatus(id, request.status());
+    }
+```
+
+<SequenceDiagram
+  title="Cancel and ship race for order 1"
+  actors={["Warehouse", "Customer", "OrderService", "Postgres"]}
+  messages={[
+    { from: "Warehouse", to: "OrderService", label: "PATCH status SHIPPED" },
+    { from: "OrderService", to: "Postgres", label: "select: PAID, version 1" },
+    { from: "Customer", to: "OrderService", label: "POST cancel" },
+    { from: "OrderService", to: "Postgres", label: "select: PAID, version 1" },
+    { from: "OrderService", to: "Postgres", label: "update ... where version=1" },
+    { from: "OrderService", to: "Customer", label: "200 CANCELLED", kind: "reply" },
+    { from: "OrderService", to: "Postgres", label: "update ... where version=1", kind: "fail" },
+    { from: "OrderService", to: "Warehouse", label: "409 concurrent-update", kind: "reply" },
+  ]}
+  caption="The cancel commits first and moves the version to 2. The shipment's update matches no row, so it fails instead of overwriting the cancellation."
+/>
+
+Today that failure reaches the catch-all in `ApiExceptionHandler` and becomes a 500 with `internal-error`, which tells the warehouse nothing useful. Add a handler to `ApiExceptionHandler.java`, before the catch-all, with `import org.springframework.dao.OptimisticLockingFailureException;`:
+
+```java
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    ProblemDetail concurrentUpdate(OptimisticLockingFailureException ex) {
+        return problem(HttpStatus.CONFLICT, "concurrent-update", "Concurrent update",
+                "The order was changed by another request. Read it again and retry.");
+    }
+```
+
+Its own problem `type` lets a client tell "read and retry" apart from `illegal-state-transition`, where retrying is pointless. The exception surfaces at commit, when the proxy around `changeStatus` flushes, so it can only be handled outside the method.
 
 ## Keep remote calls out of the transaction
 
@@ -127,9 +205,246 @@ When the boundary does not match a whole method, use `TransactionTemplate`, whic
 
 It needs a `private final TransactionTemplate transactions;` field set from the constructor, and the import `org.springframework.transaction.support.TransactionTemplate`.
 
+## Tests that prove it against a real Postgres
+
+The JPA lesson set three test classes aside, and the two left pass only while `orders-db` happens to be running. Rollback, the commit-time flush and the version check all happen in the database, so the suite comes back here against a throwaway Postgres from Testcontainers, with Flyway building the schema from the migrations production runs.
+
+Add the four test dependencies and `TestcontainersConfiguration.java` (a `postgres:18` container bean with `@ServiceConnection`) exactly as the [testing lesson's look-ahead](/learn/spring-core/testing-spring-applications) shows them.
+
+A repository slice first. `@DataJpaTest` starts JPA, Flyway and the repositories, runs each test in a transaction and rolls it back. In `src/test/java/com/example/orders/OrderRepositoryTest.java`, the setup:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jpa.test.autoconfigure.TestEntityManager;
+import org.springframework.context.annotation.Import;
+
+@DataJpaTest
+@Import(TestcontainersConfiguration.class)
+class OrderRepositoryTest {
+
+    @Autowired
+    private OrderRepository orders;
+
+    @Autowired
+    private TestEntityManager entityManager;
+
+    private static Order order(String customerId, String createdAt) {
+        return new Order(customerId,
+                List.of(new Order.LineItem("BOOK-1", 2, new BigDecimal("12.50"))),
+                Instant.parse(createdAt));
+    }
+```
+
+And the two tests, which close the class:
+
+```java
+    @Test
+    void savesAnOrderWithItsLineItems() {
+        Long id = orders.save(order("c-42", "2026-12-01T10:00:00Z")).id();
+        entityManager.flush();
+        entityManager.clear();
+
+        Order found = orders.findWithLineItemsById(id).orElseThrow();
+
+        assertThat(found.lineItems()).extracting(Order.LineItem::sku).containsExactly("BOOK-1");
+        assertThat(found.total()).isEqualByComparingTo("25.00");
+        assertThat(found.status()).isEqualTo(Order.Status.NEW);
+    }
+
+    @Test
+    void recentOrdersAreNewestFirstAndOnlyForThatCustomer() {
+        orders.save(order("c-1", "2026-12-01T10:00:00Z"));
+        orders.save(order("c-1", "2026-12-03T10:00:00Z"));
+        orders.save(order("c-2", "2026-12-04T10:00:00Z"));
+        orders.save(order("c-1", "2026-12-02T10:00:00Z"));
+
+        assertThat(orders.findTop10ByCustomerIdOrderByCreatedAtDesc("c-1"))
+                .extracting(Order::createdAt)
+                .containsExactly(Instant.parse("2026-12-03T10:00:00Z"),
+                        Instant.parse("2026-12-02T10:00:00Z"),
+                        Instant.parse("2026-12-01T10:00:00Z"));
+    }
+}
+```
+
+`flush` sends the inserts and `clear` empties the persistence context, so the read that follows builds new objects from what is in the database. Without them it hands back the object you saved, which proves nothing about the database.
+
+The import test must see real commits and rollbacks, so it uses the full context and no test transaction. In `src/test/java/com/example/orders/OrderImportTest.java`:
+
+```java
+package com.example.orders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.math.BigDecimal;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+
+@SpringBootTest
+@Import(TestcontainersConfiguration.class)
+class OrderImportTest {
+
+    @Autowired
+    private OrderImportService imports;
+
+    @Autowired
+    private OrderRepository orders;
+
+    private static final CreateOrderRequest GOOD = new CreateOrderRequest("c-1",
+            List.of(new CreateOrderRequest.Item("BOOK-1", 1, new BigDecimal("12.50"))));
+    private static final CreateOrderRequest NO_ITEMS = new CreateOrderRequest("c-3", List.of());
+```
+
+The tests, which close the class:
+
+```java
+    @Test
+    void oneBadOrderRollsBackTheWholeFile() {
+        long before = orders.count();
+
+        assertThatThrownBy(() -> imports.importAll(List.of(GOOD, GOOD, NO_ITEMS)))
+                .isInstanceOf(InvalidOrderException.class)
+                .hasMessage("order 3 has no items");
+
+        assertThat(orders.count()).isEqualTo(before);
+    }
+
+    @Test
+    void aGoodFileIsSavedInFull() throws InvalidOrderException {
+        long before = orders.count();
+
+        List<Long> ids = imports.importAll(List.of(GOOD, GOOD));
+
+        assertThat(ids).hasSize(2);
+        assertThat(orders.count()).isEqualTo(before + 2);
+    }
+}
+```
+
+Counting before and after keeps the test correct when other classes share the cached context and its database.
+
+Last, replace `OrdersApiIntegrationTest.java` so it runs against the container and covers the new endpoint. The setup and a helper that creates an order:
+
+```java
+package com.example.orders;
+
+import java.net.URI;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.client.RestTestClient;
+
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@AutoConfigureRestTestClient
+@Import(TestcontainersConfiguration.class)
+class OrdersApiIntegrationTest {
+
+    @Autowired
+    private RestTestClient client;
+
+    private URI create(String customerId) {
+        return client.post().uri("/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("""
+                        {"customerId":"%s",
+                         "items":[{"sku":"MUG-3","quantity":1,"unitPrice":8.00}]}
+                        """.formatted(customerId))
+                .exchange()
+                .expectStatus().isCreated()
+                .returnResult(String.class)
+                .getResponseHeaders().getLocation();
+    }
+```
+
+The tests, which close the class:
+
+```java
+    @Test
+    void createdOrderCanBeFetchedFromItsLocation() {
+        URI location = create("c-7");
+
+        client.get().uri(location)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.customerId").isEqualTo("c-7")
+                .jsonPath("$.total").isEqualTo(8.00);
+    }
+
+    @Test
+    void statusChangesAreStoredAndIllegalOnesGet409() {
+        URI location = create("c-8");
+
+        client.patch().uri(location)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"status\":\"PAID\"}")
+                .exchange()
+                .expectStatus().isOk();
+
+        client.patch().uri(location)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"status\":\"NEW\"}")
+                .exchange()
+                .expectStatus().isEqualTo(409)
+                .expectBody()
+                .jsonPath("$.type").isEqualTo("https://api.example.com/problems/illegal-state-transition");
+
+        client.get().uri(location)
+                .exchange()
+                .expectBody()
+                .jsonPath("$.status").isEqualTo("PAID");
+    }
+}
+```
+
+Add `@Import(TestcontainersConfiguration.class)` to the generated `OrdersApplicationTests` too, so it shares `OrderImportTest`'s cached context and container.
+
+<Callout kind="failure">
+Do not put `@Transactional` on a test that checks commit or rollback. `importAll` then joins the test's transaction, its rollback only marks that shared transaction, and the count in the same transaction still sees the rows: the correct code fails with `expected: 0L but was: 2L`.
+</Callout>
+
+The container bean also works outside tests. A second main class in the test tree starts the real service with it, in `src/test/java/com/example/orders/TestOrdersApplication.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.SpringApplication;
+
+public class TestOrdersApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.from(OrdersApplication::main)
+                .with(TestcontainersConfiguration.class)
+                .run(args);
+    }
+}
+```
+
+`./mvnw spring-boot:test-run` runs it: a fresh Postgres, migrated by Flyway, on every start, removed when you stop the service. [Database migrations](/learn/spring-data/database-migrations) compares it with Boot's Docker Compose support.
+
 ## Hands-on
 
-Start from the finished project of [JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories), with its Postgres container running.
+Start from the finished project of [relationships and fetching](/learn/spring-data/relationships-and-fetching), with its Postgres container running.
 
 1. Add the import's checked exception, in `InvalidOrderException.java`:
 
@@ -281,6 +596,63 @@ Rolling back JPA transaction on EntityManager [SessionImpl(1910134203<open>)]
 
 The `-com.example.orders.InvalidOrderException` in the transaction description is the rollback rule. Send the first two orders on their own and both rows appear. Their ids skip a block of numbers: sequence values handed out to a rolled-back transaction are never returned, which is normal.
 
+8. Add the update endpoint: the `changeStatus` methods in `Order.java` and `OrderService.java`, `UpdateOrderRequest.java`, the `PATCH` handler and the 409 handler, all from the sections above. To make the race easy to hit by hand, temporarily widen it: in `OrderService.changeStatus`, after the `findById` line, add
+
+```java
+        try { Thread.sleep(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+```
+
+9. Restart, create an order and pay for it, then ship and cancel it at the same time:
+
+```bash
+ID=$(curl -s -X POST localhost:8080/orders -H 'Content-Type: application/json' -d '{"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}]}' | grep -o '"id":[0-9]*' | cut -d: -f2)
+curl -s -X PATCH localhost:8080/orders/$ID -H 'Content-Type: application/json' -d '{"status":"PAID"}' -o /dev/null -w '%{http_code}\n'
+curl -s -w ' %{http_code}\n' -X PATCH localhost:8080/orders/$ID -H 'Content-Type: application/json' -d '{"status":"SHIPPED"}' &
+sleep 0.5
+curl -s -w ' %{http_code}\n' -X POST localhost:8080/orders/$ID/cancel
+wait
+docker exec orders-db psql -U orders -c "select id, status, version from orders where id = $ID"
+```
+
+The cancel wins and the shipment gets the 409 (your id and time will differ):
+
+```text
+200
+{"id":2,"customerId":"c-42","items":[{"sku":"BOOK-1","quantity":2,"unitPrice":12.50}],"status":"CANCELLED","total":25.00,"createdAt":"2026-12-10T06:44:58.373636Z"} 200
+{"detail":"The order was changed by another request. Read it again and retry.","status":409,"title":"Concurrent update","type":"https://api.example.com/problems/concurrent-update"} 409
+ id |  status   | version 
+----+-----------+---------
+  2 | CANCELLED |       2
+(1 row)
+```
+
+Remove the `sleep` line.
+
+10. Add the test files from the testing section (and `@Import` on `OrdersApplicationTests`), make sure Docker is running, and run the suite:
+
+```bash
+./mvnw verify | grep -E 'Tests run:|BUILD'
+```
+
+```text
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.278 s -- in com.example.orders.OrdersApplicationTests
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.990 s -- in com.example.orders.OrdersApiIntegrationTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.222 s -- in com.example.orders.OrderRepositoryTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.033 s -- in com.example.orders.OrderImportTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+11. Put the second bug back: change `importAll`'s annotation to a plain `@Transactional` and run `./mvnw test -Dtest=OrderImportTest`. The build now fails where the partner file would have half-imported:
+
+```text
+[ERROR]   OrderImportTest.oneBadOrderRollsBackTheWholeFile:36 
+expected: 0L
+ but was: 2L
+```
+
+Restore `rollbackFor`.
+
 ## Common mistakes
 
 | Pitfall | Symptom | Fix |
@@ -372,3 +744,4 @@ The `-com.example.orders.InvalidOrderException` in the transaction description i
 - [Rolling back a declarative transaction](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html), Spring Framework reference. Default rollback rules and how to configure them.
 - [Programmatic transaction management](https://docs.spring.io/spring-framework/reference/data-access/transaction/programmatic.html), Spring Framework reference. `TransactionTemplate` and when to prefer it.
 - [Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html), PostgreSQL documentation. What Read Committed, Repeatable Read and Serializable guarantee in Postgres.
+- [Testcontainers](https://docs.spring.io/spring-boot/reference/testing/testcontainers.html), Spring Boot reference. Container beans, `@ServiceConnection` and their lifecycle in cached test contexts.

@@ -149,6 +149,8 @@ Take `hedgeAfterMs` from a recent per-endpoint p95 rather than a constant, and e
 
 **Reducing fan-out** is often the cheapest fix because it changes N. Fetching 1,000 keys as one batched call per server rather than one call per key, or replicating a small lookup table into every shard, removes calls that could have been slow.
 
+**Where the rest of this track meets.** This lesson closes the scaling track because every earlier one reappears here as a source of slow calls. A cache miss after a restart, a new instance still warming up after a scale-out, a request waiting for a pooled database connection, a balancer still sending traffic to a degraded host: each is one slow call, and fan-out turns it into the endpoint's p99. So judge a tail fix the way the [load testing lesson](/learn/scaling/load-testing-and-profiling) judges any change: an open-model test at production fan-out, one change per run, with p99 and p99.9 recorded before and after. A closed-model test under-records exactly the stalls hedging is meant to cover, so it cannot tell you whether hedging helped.
+
 ## Failure modes
 
 **Watching averages.** Dashboards show backend p50 and mean latency, both fine, while users see the fanned-out tail. Chart p99 and p99.9 per dependency and end to end, and compute what the fan-out turns them into.

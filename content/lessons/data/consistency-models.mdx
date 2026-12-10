@@ -21,7 +21,7 @@ A consistency model is a promise about which values a read may return. Stronger 
 
 The last column follows Jepsen's map of consistency models, which draws on Bailis and colleagues' "Highly Available Transactions" (VLDB 2014): nothing at or above sequential can stay available on both sides of a partition, and read your writes and causal can only if each client keeps talking to replicas that have its writes ("sticky"). Read your writes and monotonic reads are session guarantees, from Terry and colleagues' 1994 Bayou work: they promise nothing about other users, only that one user's own view is not absurd.
 
-The delivery-address bug is a read-your-writes violation, and fixing it does not need a linearizable database. And "eventual" says nothing about how long: a replica 400 ms behind and one six hours behind both satisfy it. Ask for the lag distribution, not the label.
+The delivery-address bug is a read-your-writes violation, the same one the [replication lesson](/learn/data/replication) fixes with Postgres log positions, and fixing it does not need a linearizable database. And "eventual" says nothing about how long: a replica 400 ms behind and one six hours behind both satisfy it. Ask for the lag distribution, not the label.
 
 <Callout kind="rule">
 Most user-facing bugs blamed on "eventual consistency" are missing session guarantees. Give each user read your writes and monotonic reads before reaching for anything stronger. They are cheap: route a user's reads to the primary for a few seconds after they write, or pin a session to one replica.
@@ -63,7 +63,7 @@ Abadi classifies the default configurations of Dynamo, Cassandra and Riak as PA/
 
 ## Tunable consistency: quorum reads and writes
 
-Leaderless stores in the Dynamo family replicate each key to `N` nodes. A write succeeds when `W` of them acknowledge it; a read asks `R` of them and returns the newest version it sees. When `R + W > N`, every read set overlaps every write set in at least one node, so a read contacts at least one replica that has the latest acknowledged write.
+Leaderless stores in the Dynamo family, introduced in [replication](/learn/data/replication), replicate each key to `N` nodes. A write succeeds when `W` of them acknowledge it; a read asks `R` of them and returns the newest version it sees. When `R + W > N`, every read set overlaps every write set in at least one node, so a read contacts at least one replica that has the latest acknowledged write.
 
 | Setting (N = 3) | Read sees latest write | Writes survive one node down | Reads survive one node down | Relative latency |
 | --- | --- | --- | --- | --- |

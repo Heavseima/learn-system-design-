@@ -38,9 +38,9 @@ Exact search compares the query with every vector. For 20 million vectors of 1,5
 
 Everything else uses approximate nearest neighbour (ANN) search, which examines a small fraction of the vectors and accepts that it will sometimes miss a true neighbour. The quality measure is **recall at k**: the share of the true top k that the index returns. The two index families you will meet are graphs (HNSW) and clustered lists (IVF).
 
-**HNSW** (Malkov and Yashunin, 2016) builds a layered proximity graph. A search starts at the sparse top layer, greedily walks towards the query, and drops a layer at a time. Its knobs: `m`, the number of neighbours per node (more is better recall, more memory); `ef_construction`, the candidate list size while building (better graph, slower build); and `ef_search`, the candidate list size per query (better recall, slower query). In pgvector the defaults are `m = 16`, `ef_construction = 64` and `hnsw.ef_search = 40`, as of version 0.8.7.
+**HNSW** (Malkov and Yashunin, 2016) builds a layered proximity graph. A search starts at the sparse top layer, greedily walks towards the query, and drops a layer at a time. Its knobs: `m`, the number of neighbours per node (more is better recall, more memory); `ef_construction`, the candidate list size while building (better graph, slower build); and `ef_search`, the candidate list size per query (better recall, slower query). In pgvector the defaults are `m = 16`, `ef_construction = 64` and `hnsw.ef_search = 40`, unchanged in version 1.0.0 (released 8 December 2026).
 
-**IVF** clusters the vectors into `lists` partitions with k-means, then searches only the `probes` partitions whose centroids are closest to the query. The pgvector README suggests about rows / 1,000 lists up to a million rows and the square root of rows above that, and starting with `probes` near the square root of `lists`. Because the centroids are learned from the data, build an IVF index after the data is loaded, and rebuild it when the distribution shifts.
+**IVF** clusters the vectors into `lists` partitions with k-means, then searches only the `probes` partitions whose centroids are closest to the query. The pgvector README suggests about rows / 1,000 lists up to a million rows and the square root of rows above that, and starting with `probes` near the square root of `lists`; since 1.0.0 that is also the default when `ivfflat.probes` is not set (it was 1 before). Because the centroids are learned from the data, build an IVF index after the data is loaded, and rebuild it when the distribution shifts.
 
 | | HNSW | IVF (flat lists) |
 | --- | --- | --- |
@@ -82,20 +82,20 @@ halfvec  vectors  20e6 * 1,536 * 2   =  61.4 GB      total  ~64 GB
 binary   vectors  20e6 * 1,536 / 8   =   3.8 GB      plus full vectors on disk for rerank
 ```
 
-Three conclusions for the 64 GB database in the opening. At float32 the index cannot stay in memory, and an HNSW search that pages from disk is many times slower. At float16 it barely fits and leaves nothing for the rest of the database. Binary quantisation with reranking, a shorter embedding, or a dedicated cluster are the real options. Also check hard limits: as of pgvector 0.8.7, HNSW and IVFFlat index `vector` columns of up to 2,000 dimensions and `halfvec` of up to 4,000, so a 3,072-dimension model must be indexed as `halfvec` or shortened.
+Three conclusions for the 64 GB database in the opening. At float32 the index cannot stay in memory, and an HNSW search that pages from disk is many times slower. At float16 it barely fits and leaves nothing for the rest of the database. Binary quantisation with reranking, a shorter embedding, or a dedicated cluster are the real options. Also check hard limits: as of pgvector 1.0.0, HNSW and IVFFlat index `vector` columns of up to 2,000 dimensions and `halfvec` of up to 4,000, so a 3,072-dimension model must be indexed as `halfvec` or shortened.
 
 ## Filtering: the hard part
 
 Real queries are never "nearest 10 chunks in the corpus". They are "nearest 10 chunks this tenant may read, in English, updated this year". There are two naive ways to combine a filter with ANN, and both break.
 
-**Post-filter.** Run ANN for the top candidates, then drop those that fail the filter. Fast, but if the filter matches a small share of rows, few or no candidates survive. The pgvector README gives the example: with the default `ef_search` of 40 and a filter that matches 10% of rows, about 4 rows come back on average.
+**Post-filter.** Run ANN for the top candidates, then drop those that fail the filter. Fast, but if the filter matches a small share of rows, few or no candidates survive. The pgvector 0.8 README gave the example: with the default `ef_search` of 40 and a filter that matches 10% of rows, about 4 rows come back on average (40 * 0.1).
 
 **Pre-filter.** Apply the filter first, then search only the survivors. Correct, but an HNSW graph is navigated through neighbours, and if most neighbours are excluded the walk gets stuck in disconnected islands. Pre-filtering works well with exact search on a small filtered set, and badly inside a graph.
 
 That is why filtered ANN is hard: the index was built for the whole set, and the filter carves an arbitrary subset out of it at query time. The practical fixes, from cheapest:
 
 - **Exact search for selective filters.** If the filter leaves a few thousand rows, a B-tree on the filter column and an exact scan beat ANN.
-- **Iterative scans.** pgvector 0.8 added `hnsw.iterative_scan`, which keeps scanning the index until enough rows pass the filter or a limit (`hnsw.max_scan_tuples`) is reached. It is off by default in 0.8.x; the unreleased 1.0 changelog enables it by default for HNSW.
+- **Iterative scans.** pgvector 0.8 added `hnsw.iterative_scan`, which keeps scanning the index until enough rows pass the filter or a limit (`hnsw.max_scan_tuples`, 20,000 tuples by default) is reached. It is off by default in 0.8.x; pgvector 1.0.0 (December 2026) turns it on by default for HNSW, and its upgrade notes warn that queries with a distance condition in `WHERE` can regress and should move that condition outside a materialized CTE. Check which version your managed Postgres actually runs.
 - **Partition by the dominant filter.** Partial indexes for a few distinct values, table partitioning for many, a separate index per large tenant. Each search then runs on a graph that only contains eligible rows.
 - **An engine with filter-aware traversal**, which evaluates the filter during the graph walk. Several dedicated vector databases document this; test it with your selectivity.
 
@@ -130,7 +130,7 @@ The diagram shows the path for both writes and queries when the vectors live nex
   steps={[
     { title: "Query", text: "The API embeds the query with the same pinned model, then runs one SQL query that filters by tenant and orders by vector distance. The HNSW index answers in milliseconds when it fits in memory.", path: ["client", "api", "embed", "api", "pg", "api", "client"] },
     { title: "Write", text: "A changed document is chunked and embedded, and its rows are upserted in the same transaction that updates the document's other columns, so the vector is never out of step with the row.", path: ["docs", "ingest", "embed", "ingest", "pg"] },
-    { title: "Filter starves results", text: "A small tenant's filter matches a tiny share of rows. Post-filtering after 40 candidates returns almost nothing; iterative scans, a per-tenant partition or an exact scan restore the results.", path: ["client", "api", "pg", "api", "client"] },
+    { title: "Filter starves results", text: "A small tenant's filter matches a tiny share of rows. Without iterative scans (the default before pgvector 1.0), post-filtering 40 candidates returns almost nothing; iterative scans, a per-tenant partition or an exact scan restore the results.", path: ["client", "api", "pg", "api", "client"] },
     { title: "Model upgrade", text: "Every row is re-embedded with the new model into a new column with its own index. Reads switch to the new column only after the backfill completes and recall is checked.", path: ["docs", "ingest", "embed", "ingest", "pg"] },
   ]}
   caption="Keeping vectors in the system of record buys transactional consistency and SQL filters; the price is that the index competes with everything else for that database's memory."
@@ -157,7 +157,8 @@ CREATE INDEX chunks_tenant_idx ON chunks (tenant_id);
 CREATE INDEX chunks_doc_idx    ON chunks (doc_id);
 CREATE INDEX chunks_tsv_idx    ON chunks USING gin (body_tsv);
 
--- Per query: wider candidate list, keep scanning until the filter is satisfied.
+-- Per query: wider candidate list, keep scanning until the filter is satisfied
+-- (iterative scans must be switched on before pgvector 1.0; 1.0 enables them by default).
 SET hnsw.ef_search = 100;
 SET hnsw.iterative_scan = strict_order;
 
@@ -248,7 +249,7 @@ Recall is not reported by the database. Keep a few hundred labelled queries with
       why: "Vectors are 50e6 * 768 * 4 = 153.6 GB, and the graph adds 50e6 * 16 * 2 * 4 = 6.4 GB, about 160 GB in total. Forgetting the 4 bytes per float gives about 40 GB; counting only the graph gives about 6 GB.",
     },
     {
-      q: "A multi-tenant search returns 2 results instead of 10 for small tenants and 10 for large ones. The HNSW index has default settings and the query filters by tenant_id. What is happening?",
+      q: "A multi-tenant search returns 2 results instead of 10 for small tenants and 10 for large ones. The HNSW index runs on pgvector 0.8 with default settings and the query filters by tenant_id. What is happening?",
       options: [
         "Small tenants have too few documents to fill 10 results",
         "The ANN scan returns its candidate list first and the tenant filter removes most of it",
@@ -285,7 +286,7 @@ Recall is not reported by the database. Keep a few hundred labelled queries with
 
 ## Further reading
 
-- [pgvector](https://github.com/pgvector/pgvector), README and changelog. Index types, dimension limits, tuning parameters, iterative scans, quantisation and hybrid search in Postgres; checked against version 0.8.7.
+- [pgvector](https://github.com/pgvector/pgvector), README and changelog. Index types, dimension limits, tuning parameters, iterative scans, quantisation and hybrid search in Postgres, with upgrade notes for the 1.0 default changes; checked against version 1.0.0.
 - [Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs](https://arxiv.org/abs/1603.09320) (Malkov and Yashunin). The HNSW paper and the meaning of its parameters.
 - [The Faiss library](https://arxiv.org/abs/2401.08281) (Douze et al., 2024). A survey of IVF, product quantisation and graph indexes, with the trade-offs between them.
 - [Faiss indexes](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes), Faiss wiki. The catalogue of index types with their memory and accuracy characteristics.

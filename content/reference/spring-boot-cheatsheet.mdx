@@ -77,7 +77,7 @@ Taught in [Spring Security fundamentals](/learn/spring-production/spring-securit
 
 ## Test slices and what each loads
 
-Taught in [testing Spring applications](/learn/spring-core/testing-spring-applications). In Boot 4 each slice lives in its technology's test module, pulled in by that starter's `-test` companion (for example `spring-boot-starter-webmvc-test`).
+Taught in [testing Spring applications](/learn/spring-core/testing-spring-applications), and against Postgres in [transactions in Spring](/learn/spring-data/transactions-in-spring). In Boot 4 each slice lives in its technology's test module, pulled in by that starter's `-test` companion (for example `spring-boot-starter-webmvc-test`).
 
 | Annotation | Loads | Use for |
 | --- | --- | --- |
@@ -93,7 +93,8 @@ Taught in [testing Spring applications](/learn/spring-core/testing-spring-applic
 | --- | --- | --- |
 | `@MockitoBean`, `@MockitoSpyBean` | Replace or spy on a bean in the test context (Spring Framework) | `@MockBean` was removed in Boot 4; this is the replacement |
 | `@AutoConfigureMockMvc` | Adds MockMvc to a `@SpringBootTest` | Without it, injecting `MockMvcTester` into a full test fails |
-| `@ServiceConnection` on a container `@Bean` | Points the `DataSource` (or Redis, Kafka) at a Testcontainers container | Overrides any `spring.datasource.*` you set |
+| `@ServiceConnection` on a container `@Bean` | Points the `DataSource` (or Redis, Kafka) at a Testcontainers container | Overrides any `spring.datasource.*` you set; a `GenericContainer` needs `name`, such as `"redis"` |
+| `@Transactional` on a test | Runs each test in a transaction rolled back at the end | Leave it off tests that check commit or rollback: the code under test joins the test's transaction |
 | `@AutoConfigureTestDatabase` | Controls whether a slice swaps in an embedded database | Default `Replace.NON_TEST` keeps a connection the test defined |
 
 Every distinct set of mocks, profiles or properties starts a new cached context, so vary them as little as possible across test classes.
@@ -119,7 +120,7 @@ Taught in [configuration and profiles](/learn/spring-core/configuration-and-prof
 
 ### Data, JPA and Jackson
 
-Taught in [JPA and repositories](/learn/spring-data/jpa-and-repositories) and [connection pools and performance](/learn/spring-data/connection-pools-and-performance). Pool defaults are HikariCP's own (7.1.0), which Boot does not override.
+Taught in [JPA and repositories](/learn/spring-data/jpa-and-repositories), [database migrations](/learn/spring-data/database-migrations) and [connection pools and performance](/learn/spring-data/connection-pools-and-performance). Pool defaults are HikariCP's own (7.1.0), which Boot does not override.
 
 | Property | Default | Note |
 | --- | --- | --- |
@@ -131,6 +132,7 @@ Taught in [JPA and repositories](/learn/spring-data/jpa-and-repositories) and [c
 | `spring.jpa.open-in-view` | `true` | Holds a connection for the whole request and logs a warning; set `false` |
 | `spring.jpa.hibernate.ddl-auto` | `create-drop` for an embedded database with no migration tool, otherwise `none` | Use Flyway or Liquibase in production, `validate` at most |
 | `spring.jpa.show-sql` | `false` | Prints to stdout; prefer `logging.level.org.hibernate.SQL=debug` |
+| `spring.docker.compose.lifecycle-management` | `start-and-stop` | Needs `spring-boot-docker-compose`; runs `compose up` and `stop`, skipped in tests, left out of the packaged jar |
 | `spring.jackson.default-property-inclusion` | not set (Jackson includes all) | `non_null` drops null fields |
 | `spring.jackson.use-jackson2-defaults` | `false` | `true` restores Boot's Jackson 2 defaults during an upgrade |
 
@@ -148,14 +150,16 @@ Taught in [Actuator and observability](/learn/spring-production/actuator-and-obs
 | `management.endpoint.health.probes.enabled` | `true` | Serves `/actuator/health/liveness` and `/actuator/health/readiness` |
 | `management.endpoint.health.probes.add-additional-paths` | `false` | `true` also serves `/livez` and `/readyz` on the main port; the lessons probe the `/actuator/health/...` paths instead |
 | `management.tracing.sampling.probability` | `0.1` | One trace in ten; set it on purpose |
-| `management.opentelemetry.tracing.export.otlp.endpoint` | none | Boot 4 name; Boot 3's `management.otlp.tracing.endpoint` no longer binds and nothing warns |
+| `management.opentelemetry.tracing.export.otlp.endpoint` | none | Boot 4 name; Boot 3's `management.otlp.tracing.endpoint` no longer binds, and nothing warns at runtime unless `spring-boot-properties-migrator` is on the classpath |
 | `logging.level.<logger>` | root at `INFO` | `logging.level.com.example.orders=debug` |
-| `logging.structured.format.console` | not set (plain text) | `ecs`, `gelf` or `logstash` for JSON logs |
+| `logging.group.<name>` | `web` and `sql` predefined | One name for several loggers: `logging.level.sql=debug` |
+| `logging.structured.format.console` | not set (plain text) | `ecs`, `gelf` or `logstash` for JSON logs; `.file` for a log file |
+| `logging.structured.json.exclude`, `.add.<member>` | not set | Drop members such as `process`, add constants such as `team` |
 | `logging.file.name` | not set (console only) | Containers should log to stdout |
 
 ## Maven wrapper commands of daily use
 
-Taught in [project setup and structure](/learn/spring-core/project-setup-and-structure).
+Taught in [structuring a growing project](/learn/spring-core/project-setup-and-structure).
 
 | Command | What it does | Sharp edge |
 | --- | --- | --- |

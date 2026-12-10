@@ -177,7 +177,7 @@ That writable layer is deleted with the container. Anything worth keeping goes i
   steps={[
     { title: "Pull the image", text: "dockerd asks containerd for alpine:3.25. containerd resolves the tag to a digest at the registry, downloads the manifest and any layers it does not already have, and unpacks them into overlayfs snapshots.", path: ["cli", "dockerd", "containerd", "registry", "containerd"] },
     { title: "Create and start", text: "containerd writes an OCI runtime bundle (a config.json plus the root filesystem) and starts a shim. The shim runs runc, which creates the namespaces and cgroup, mounts the root filesystem, execs your entrypoint and exits. The shim stays as the parent.", path: ["cli", "dockerd", "containerd", "shim", "runc", "app"] },
-    { title: "docker stop", text: "The request travels down to the shim, which sends SIGTERM to PID 1, waits the grace period (10 s by default) and then sends SIGKILL. The shim collects the exit status and reports it back up.", path: ["cli", "dockerd", "containerd", "shim", "app", "shim", "containerd", "dockerd", "cli"] },
+    { title: "docker stop", text: "dockerd asks containerd to deliver SIGTERM, and the shim signals PID 1. dockerd waits the grace period (10 s by default) and, if the process is still running, sends SIGKILL down the same path. The shim collects the exit status and reports it back up.", path: ["cli", "dockerd", "containerd", "shim", "app", "shim", "containerd", "dockerd", "cli"] },
   ]}
   caption="runc does the kernel work and leaves. The shim is why the container survives a dockerd or containerd restart."
 />

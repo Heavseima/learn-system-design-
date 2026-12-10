@@ -51,6 +51,8 @@ logging.level.org.hibernate.orm.jdbc.bind=trace
 
 The three `spring.datasource` lines are all Boot needs to build the pool; it infers the driver from the URL. `spring.jpa.properties.*` passes any setting straight to Hibernate, here turning on JDBC batching of up to 50 statements. The last two lines make Hibernate log every statement and every bound parameter. The remaining two settings get their own section below.
 
+`ddl-auto=update` is a shortcut for this lesson only. It lets Hibernate create the tables from your entities so you can see the mapping work before meeting a migration tool. Teams add migrations with the first entity, and so does this track: the next lesson, [database migrations with Flyway](/learn/spring-data/database-migrations), replaces this line with `validate`, starts the database over, and from then on every schema change is a versioned script.
+
 ## Mapping the order as entities
 
 The exemplar's `Order` is a record, and JPA cannot use one: an entity needs a no-argument constructor and mutable state that Hibernate fills in after it creates the object. So `Order` becomes a class. The trick that keeps every API record unchanged is to give the class the same accessor names a record would have: `id()`, `customerId()`, `lineItems()`. `CreateOrderRequest`, `OrderResponse` and `OrderPage` compile against it untouched.
@@ -360,7 +362,7 @@ For a method you declare, Spring Data parses the name: `findTop10By` limits to 1
 | `update` | Creates missing tables and columns; never drops or alters types | Local experiments only |
 | `create-drop` | Creates the schema at start, drops it at shutdown | Tests; Boot's default for embedded H2 |
 
-This lesson uses `update` so you can see a running service in minutes. It is not a migration tool: it never renames a column, never changes a type, never backfills data, and nobody reviews what it ran. Production schemas change through versioned scripts, which is [database migrations](/learn/spring-data/database-migrations).
+This lesson uses `update` so you can see a running service in minutes, and only until the next lesson. It is not a migration tool: it never renames a column, never changes a type, never backfills data, and nobody reviews what it ran. Production schemas change through versioned scripts, which is [database migrations](/learn/spring-data/database-migrations).
 
 `spring.jpa.open-in-view` is `true` by default, and Boot logs a warning saying so at startup. Open-in-view keeps the persistence context open for the whole HTTP request, including JSON serialisation in the controller. Lazy loading then works anywhere, which is the trap: queries fire from the controller or the serialiser, outside any transaction, and once the request has touched the database it keeps that pooled connection until the response is written (Spring configures Hibernate to acquire a connection lazily and hold it until the persistence context closes). With it off, the persistence context closes when the service method returns. Touch an unloaded collection after that and you get a `LazyInitializationException` at once, in development, which is the point. That is why `OrderService` maps to `OrderResponse` before returning.
 
@@ -378,7 +380,7 @@ Start from the order service as the Spring core track leaves it: the [REST lesso
 
 2. Replace `Order.java` (its four blocks in order), `OrderRepository.java` and `OrderService.java` (two blocks), and delete `InMemoryOrderRepository.java`. Leave `CreateOrderRequest.java`, `OrderResponse.java` and `OrderPage.java` exactly as they are. `DevDataLoader` from the configuration lesson still compiles, because `place` keeps its parameters.
 
-The tests from [testing Spring applications](/learn/spring-core/testing-spring-applications) were written against the in-memory repository: `OrderBuilder`, `OrderServiceTest` and `OrderControllerTest` no longer compile, so `./mvnw verify` fails while `./mvnw spring-boot:run` (which compiles no tests) works. Delete those three files for now; that lesson's Testcontainers section is how you test this version against Postgres.
+The tests from [testing Spring applications](/learn/spring-core/testing-spring-applications) were written against the in-memory repository: `OrderBuilder`, `OrderServiceTest` and `OrderControllerTest` no longer compile, so `./mvnw verify` fails while `./mvnw spring-boot:run` (which compiles no tests) works. Delete those three files for now. `OrdersApiIntegrationTest` and the generated `OrdersApplicationTests` still compile, but they now need a database and only pass while `orders-db` is running. [Transactions in Spring](/learn/spring-data/transactions-in-spring) rebuilds the suite against a throwaway Postgres with Testcontainers.
 
 3. The service now returns records, so the controller gets simpler. It keeps every constraint from the validation lesson. Replace `OrderController.java`; the imports and the first two methods:
 
@@ -524,7 +526,7 @@ docker exec orders-db psql -U orders -c 'select id, customer_id, status, version
 (1 row)
 ```
 
-Stop and restart the service and fetch order 1 again: it is still there. When you are done with the track, `docker rm -f -v orders-db` removes the container and its data.
+Stop and restart the service and fetch order 1 again: it is still there. Keep the container: the next lesson empties it and hands the schema to Flyway.
 
 ## Common mistakes
 

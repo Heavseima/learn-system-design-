@@ -182,7 +182,7 @@ This table orients you; it is not a compliance checklist and not legal advice. W
         "Publish a tombstone event and rely on consumers to ignore earlier events",
       ],
       answer: 0,
-      why: "Crypto-shredding makes every stored copy unreadable without touching the immutable log. Rewriting a topic per request is impractical, and a tombstone leaves the data readable by anyone replaying the log.",
+      why: "Crypto-shredding makes every stored copy unreadable without touching the immutable log. Rewriting a topic per request is impractical, a tombstone leaves the data readable by anyone replaying the log, and a 30-day retention discards the history the infinite log exists to keep while still holding the data for up to a month.",
     },
     {
       q: "Analytics replaces user IDs with HMAC-SHA-256 of the ID under a key the data team holds, and calls the dataset anonymous. Is it?",

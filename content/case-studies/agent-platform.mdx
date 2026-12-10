@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Five hundred tenant organisations submit tasks to an agent: "fix this failing test and open a pull request", "research these five vendors and write a comparison". A run lasts minutes to hours, makes dozens of model calls, runs code the model wrote, and touches the tenant's real systems. The platform has to run thousands of these at once.
 
-What makes it hard is that a run is a long, expensive process with side effects, steered by a non-deterministic model that reads untrusted text, and it must survive worker crashes and deploys without repeating a side effect or losing an hour of work. This case study designs the run loop, the sandbox, the tool layer and the scheduler around that. It builds on [agents, tool use and MCP](/learn/ai-systems/agents-and-tools), [long-running agents](/learn/ai-systems/durable-agents-and-memory) and [durable workflows](/learn/distributed/durable-workflows).
+What makes it hard is that a run is a long, expensive process with side effects, steered by a non-deterministic model that reads untrusted text, and it must survive worker crashes and deploys without repeating a side effect or losing an hour of work. This case study designs the run loop, the sandbox, the tool layer and the scheduler around that. It builds on [agents, tool use and MCP](/learn/ai-systems/agents-and-tools), [long-running agents](/learn/ai-systems/durable-agents-and-memory) and [durable workflows](/learn/distributed/durable-workflows). It is the build side of the build-or-buy choice in the agents lesson: a company selling agents to 500 tenants needs control over tenancy, sandboxes, data retention and cost that a hosted agent platform would otherwise hold.
 
 ## Requirements
 

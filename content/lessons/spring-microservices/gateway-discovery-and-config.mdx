@@ -17,6 +17,8 @@ What belongs there is the work that is the same for every service:
 
 What does not belong there is **business logic**. A gateway that checks stock, merges responses into a domain view or knows order states has become a service that every team must change and release, which is the coupling microservices were meant to remove. If clients need an aggregated view, build a small backend-for-frontend service and route to it.
 
+A gateway does not have to be a Spring application. On Kubernetes, path routing, TLS termination, header rules and often rate limits are commonly handled by the cluster's Gateway API implementation (Envoy Gateway, Istio, a cloud provider's load balancer) or a managed API gateway, with no Java to deploy; [Networking, Ingress and the Gateway API](/learn/kubernetes/networking-and-ingress) covers that layer. Spring Cloud Gateway earns its place when edge logic needs code your team already writes: Spring Security token handling, a token relay for a browser client, or custom filters with tests. Many teams run both, the platform gateway at the edge and a Spring gateway or backend-for-frontend behind it.
+
 ## Spring Cloud Gateway: two variants, new names
 
 Spring Cloud Gateway comes in two server variants. Their artifacts and property prefixes were renamed in Spring Cloud 2025.0 (Gateway 4.3), and the old names have no 5.x releases on Maven Central, so tutorials that use `spring-cloud-starter-gateway` describe the old line.

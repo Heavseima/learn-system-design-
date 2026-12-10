@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 The mobile app needs to reach the order service at `https://orders.example.com/orders`, and the security review came back with one line: only the edge gateway may talk to the order service, nothing else in the cluster. Today the service has a ClusterIP and nothing more, and every Pod in every namespace can reach it.
 
-This lesson traces how packets actually move in a cluster, gets HTTP traffic in through a Gateway, and then locks the order service down with NetworkPolicies, testing both the allowed and the blocked path. Written against Kubernetes 1.37 (current patch 1.37.3 as of late November 2026), the Gateway API standard channel (v1.7.0 is the latest release, October 2026; Envoy Gateway 1.10 installs v1.6.1, and every resource used here is `v1` in both), Envoy Gateway 1.10 and kind 0.33. It continues from [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services).
+This lesson traces how packets actually move in a cluster, gets HTTP traffic in through a Gateway, and then locks the order service down with NetworkPolicies, testing both the allowed and the blocked path. Written against Kubernetes 1.37 (current patch 1.37.4, released 8 December 2026), the Gateway API standard channel (v1.7.0 is the latest release, October 2026; Envoy Gateway 1.10 installs v1.6.1, and every resource used here is `v1` in both), Envoy Gateway 1.10 and kind 0.33. It continues from [Pods, Deployments and Services](/learn/kubernetes/pods-deployments-services).
 
 ## The network model in three rules
 
@@ -20,7 +20,7 @@ The rules say nothing about isolation. A flat network where everything reaches e
 
 A ClusterIP is not assigned to any interface. Nothing listens on it, and it typically does not answer `ping`. It exists only as packet-rewriting rules on every node.
 
-kube-proxy, running on every node, watches Services and EndpointSlices. In the default `iptables` mode (the default in 1.37) it writes rules that match packets sent to the ClusterIP and port, pick one ready endpoint at random, and rewrite the destination to that Pod's IP and port (destination NAT). The reply is rewritten back on the way out. The `nftables` mode does the same with the newer kernel API and handles large numbers of Services better; the documentation says a future release will make it the default. The `ipvs` mode is deprecated since 1.35, will be disabled by default in 1.40 and removed in 1.43. Some plugins, such as Cilium, replace kube-proxy entirely and do this rewriting in eBPF.
+kube-proxy, running on every node, watches Services and EndpointSlices. In the default `iptables` mode (the default in 1.37) it writes rules that match packets sent to the ClusterIP and port, pick one ready endpoint at random, and rewrite the destination to that Pod's IP and port (destination NAT). The reply is rewritten back on the way out. The `nftables` mode does the same with the newer kernel API and handles large numbers of Services better; the documentation says a future release will make it the default. The `ipvs` mode is deprecated since 1.35, and SIG Network's November 2026 post on the Kubernetes blog schedules its removal for 1.40; the project recommends `nftables` to `ipvs` users on 1.36 or later with Linux 5.13 or later. Some plugins, such as Cilium, replace kube-proxy entirely and do this rewriting in eBPF.
 
 What this means when you debug:
 
@@ -53,7 +53,7 @@ With `ndots: 2`, a name with two or more dots is tried as written first. Short n
 
 ## Getting traffic in: LoadBalancer, Ingress and the Gateway API
 
-There are three built-in ways to receive traffic from outside, and their status changed in the last year:
+There are three ways to receive traffic from outside, and their status changed in the last year:
 
 - A **`LoadBalancer` Service** gets a cloud load balancer per Service. It works at layer 4: no hostnames, no paths, no TLS handling, and one load balancer bill per service.
 - **Ingress** (`networking.k8s.io/v1`, stable since 1.19) routes HTTP by host and path to Services through an ingress controller you install. The Kubernetes documentation now says the Ingress API is frozen: it stays generally available with no plans to remove it, but it will not change again, and the project recommends Gateway instead. Anything beyond host and path (rewrites, timeouts, header matching) lives in controller-specific annotations that do not port between controllers.
@@ -144,6 +144,19 @@ spec:
 ```
 
 **TLS** in either API is terminated at the proxy. A Gateway listener with `protocol: HTTPS` and `tls.mode: Terminate` names a Secret in `tls.certificateRefs` holding the certificate and key. cert-manager automates that Secret: with its Gateway API support enabled in its configuration, an annotation such as `cert-manager.io/cluster-issuer` on the Gateway makes it create a Certificate for each HTTPS listener's hostname, obtain it (for example from Let's Encrypt over ACME), store it in the referenced Secret and renew it before expiry. Ingress uses the same annotation on the Ingress object.
+
+## Custom resources and operators
+
+`Gateway` and `HTTPRoute` are not built into the API server the way Pod, Service and Ingress are. They are custom resources. A **CustomResourceDefinition** (CRD, itself an object of kind `CustomResourceDefinition` in `apiextensions.k8s.io/v1`) registers a new kind with the API server: its group, versions, schema and whether it is namespaced. From then on `kubectl apply`, `kubectl get`, RBAC and watches work for that kind exactly as for a Deployment. Apply a Gateway to a cluster without the CRDs and `kubectl` refuses with `no matches for kind "Gateway" in version "gateway.networking.k8s.io/v1"`, which is why step 1 of the hands-on installs them first. After that step:
+
+```bash
+kubectl get crds | grep gateway.networking.k8s.io
+kubectl explain httproute.spec.rules.backendRefs
+```
+
+A CRD only stores objects. Something has to act on them: a **controller** that watches the kind and reconciles, the same loop as in [How Kubernetes works](/learn/kubernetes/kubernetes-architecture). Here that is Envoy Gateway, which turns a Gateway into Envoy pods and a Service. The Kubernetes documentation calls a controller plus its custom resources, managing an application, an **operator**. You will meet more: Argo CD's `Application` later in this track, CloudNativePG's `Cluster` for databases, and the Prometheus Operator's `ServiceMonitor` in the platform track.
+
+Two facts from the CRD documentation matter in production. CRDs are cluster-scoped, shared by every namespace, so installing or upgrading one is a cluster-wide change. And deleting a CRD deletes every object of that kind in every namespace, so uninstalling a tool by deleting its manifest can delete other teams' routes with it.
 
 ## NetworkPolicies: deny by default, then allow
 

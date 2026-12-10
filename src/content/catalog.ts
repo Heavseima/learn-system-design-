@@ -49,7 +49,7 @@ export const exercises: ExerciseMeta[] = [
 
 export const sheets: SheetMeta[] = [
   { slug: "numbers-to-know", title: "Numbers to know", summary: "Latency, size and throughput figures worth memorising, with their sources and the year they hold for." },
-  { slug: "estimation-formulas", title: "Estimation formulas", summary: "The dozen formulas behind every back-of-envelope estimate, each with a worked example." },
+  { slug: "estimation-formulas", title: "Estimation formulas", summary: "The formulas behind every back-of-envelope estimate, each with a worked example." },
   { slug: "datastore-chooser", title: "Datastore chooser", summary: "Access pattern to store type, with the failure mode you sign up for in each case." },
   { slug: "failure-modes", title: "Failure mode catalogue", summary: "How distributed systems actually break, what each failure looks like in telemetry, and the standard fix." },
   { slug: "design-review-checklist", title: "Design review checklist", summary: "The questions a senior reviewer asks of any design, grouped by concern." },

@@ -132,7 +132,7 @@ The database is the single writer for that row. The opening bug disappears: the 
 
 **Per-partition offsets.** Kafka and similar logs give every record an offset that is strictly increasing within one partition, and promise nothing across partitions. Partition by the key whose events must stay in order (the order id, the account id) and you get a total order per key for free. See [queues and streams](/learn/distributed/queues-and-streams).
 
-**Database-assigned ids.** A sequence or identity column is unique and increases in the order values are handed out, not the order transactions commit. Transaction 1 takes id 100, transaction 2 takes id 101 and commits first, and for a moment 101 is visible while 100 is not. PostgreSQL's documentation also notes that `nextval` is never rolled back, so gaps are normal. A poller that says "give me ids greater than the last one I saw" will skip 100 forever.
+**Database-assigned ids.** A sequence or identity column is unique and increases in the order values are handed out, not the order transactions commit. Transaction 1 takes id 100, transaction 2 takes id 101 and commits first, and for a moment 101 is visible while 100 is not. PostgreSQL's documentation also notes that `nextval` is never rolled back, so gaps are normal. A poller that says "give me ids greater than the last one I saw" will skip 100 forever; the [outbox lesson](/learn/distributed/outbox-and-sagas) walks through that bug in an outbox relay and its fix.
 
 **Time-sortable ids.** These put a timestamp in the high bits so ids sort roughly by creation time and index well.
 
@@ -163,7 +163,7 @@ RFC 9562 lets one generator stay monotonic within a millisecond with a counter, 
 
 **Timeouts and leases on the wall clock.** A lease checked with `Date.now()` lasts longer or shorter than intended when the clock steps. It looks like rare double processing after an NTP correction. Measure lease time with the monotonic clock, and do not let lease expiry alone guard correctness (see [consensus and locks](/learn/distributed/consensus-and-coordination) for fencing).
 
-**Pollers that skip rows.** A job that reads `WHERE id > :last` or `WHERE created_at > :last` misses rows whose transaction committed after a higher id or later timestamp was already visible. It looks like a handful of orders never reaching the warehouse. Poll with an overlap window and deduplicate, or read the database's change log instead of the table.
+**Pollers that skip rows.** A job that reads `WHERE id > :last` or `WHERE created_at > :last` misses rows whose transaction committed after a higher id or later timestamp was already visible. It looks like a handful of orders never reaching the warehouse. Poll with an overlap window and deduplicate, or read the database's change log instead of the table, as in the [outbox relay](/learn/distributed/outbox-and-sagas).
 
 **Treating Lamport order as causality.** Code that assumes a smaller Lamport timestamp "caused" a larger one merges unrelated updates as if one superseded the other. Use version vectors when you need to know whether two writes conflict.
 
@@ -209,15 +209,15 @@ RFC 9562 lets one generator stay monotonic within a millisecond with a counter, 
       why: "If b had happened before a, b's timestamp would be smaller. So b did not cause a. But a may or may not have caused b, which is why Lamport clocks cannot detect concurrency and vector clocks can.",
     },
     {
-      q: "An outbox relay polls SELECT * FROM outbox WHERE id > :last ORDER BY id, using a sequence-backed id. Once a week a message is never published. What is happening?",
+      q: "Account events go to a Kafka topic with 12 partitions, keyed by a random event id. A consumer occasionally applies a withdrawal before the deposit that funded it. What fixes the ordering?",
       options: [
-        "The sequence wrapped around",
-        "Kafka dropped the message after it was published",
-        "The relay's clock drifted",
-        "Two transactions committed out of id order, and the relay advanced past the id that became visible later",
+        "Add a timestamp to each event and sort in the consumer",
+        "Use one consumer per partition",
+        "Switch the event ids to UUIDv7",
+        "Key the events by account id, so every event for one account lands in one partition in offset order",
       ],
       answer: 3,
-      why: "Ids are allocated in order but committed in any order. If 101 commits before 100, the relay reads 101, moves its cursor, and never looks at 100 again. Poll with an overlap and deduplicate, or read the change log.",
+      why: "Kafka orders records only within a partition. Random keys scatter one account across all 12, so nothing orders them. Sorting by producer timestamps trusts skewed clocks and cannot wait for a late event; UUIDv7 ids inherit the same skew.",
     },
     {
       q: "A team wants Spanner-style externally consistent ordering in their own database across three regions, using ordinary NTP with an uncertainty of about 100 ms. Using the commit-wait rule, what does each write cost?",

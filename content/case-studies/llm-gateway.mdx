@@ -81,11 +81,11 @@ The numbers say this is not a throughput problem. The design is driven by concur
 
 ## Interface
 
-The data plane mirrors the most widely supported chat-completions shape. Uber's 2024 write-up on its GenAI Gateway describes the same choice: mirroring OpenAI's HTTP interface so teams can use existing clients and reach other vendors' models through it. The cost is a translation layer per provider, and provider-specific features need gateway extensions.
+The data plane mirrors the most widely supported chat-completions shape. OpenAI itself now recommends its newer Responses API for new projects, but Chat Completions remains the shape most SDKs, open-source servers and other providers' compatibility layers accept, so it is the safer common denominator for a gateway; a Responses-compatible endpoint can be added beside it. Uber's 2024 write-up on its GenAI Gateway describes the same choice: mirroring OpenAI's HTTP interface so teams can use existing clients and reach other vendors' models through it. The cost is a translation layer per provider, and provider-specific features need gateway extensions.
 
 | Call | Key fields | Notes |
 | --- | --- | --- |
-| `POST /v1/chat/completions` | `model` names a route, e.g. `route:ticket-summary`; `stream`; `max_tokens` | `Authorization: Bearer gwk_...` tenant key; optional `Idempotency-Key` for non-streaming calls |
+| `POST /v1/chat/completions` | `model` names a route, e.g. `route:ticket-summary`; `stream`; `max_completion_tokens` (OpenAI deprecated `max_tokens` on this endpoint; accept both) | `Authorization: Bearer gwk_...` tenant key; optional `Idempotency-Key` for non-streaming calls |
 | Response headers | `x-gw-route`, `x-gw-target`, `x-gw-request-id`, rate-limit state | Callers see which target served them |
 | `429` | `reason`: `tenant_tokens`, `tenant_requests`, `budget` | `Retry-After` from the limiter; never a provider's 429 passed through raw |
 | `503` | `reason`: `all_targets_unavailable` | Distinct from 429, so callers can tell their own quota from a provider outage |

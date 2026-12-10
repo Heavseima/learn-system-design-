@@ -47,7 +47,9 @@ Assume TTFT 0.7 s and 60 output tokens/s
 12-step agent, 250 tokens per step, TTFT 0.9 s: 12 * (0.9 + 250 / 60) = 12 * 5.1 = about 61 s plus tool time
 ```
 
-Output length dominates total time, which is why OpenAI's latency guide lists generating fewer tokens among its first principles and attributes long input mainly to a delayed first token. Input size shows up in TTFT; output size shows up in everything after it. For agents, the step count multiplies both.
+Output length dominates total time, which is why OpenAI's latency guide lists generating fewer tokens among its first principles and notes that a long prompt can delay the first token. Input size shows up in TTFT; output size shows up in everything after it. For agents, the step count multiplies both.
+
+Reasoning models add a third term. As of late 2026 most frontier models think before answering, and the major providers bill those reasoning tokens as output tokens and generate them before the first visible token. A request whose visible answer is 350 tokens can bill several times that, and the user sees nothing while the model thinks. Read reasoning tokens from the usage field separately, and treat the provider's effort or reasoning setting as a cost and latency lever that, like routing, needs an eval gate.
 
 <ArchDiagram
   title="Where cost and latency accrue on one request"
@@ -85,6 +87,7 @@ Output length dominates total time, which is why OpenAI's latency guide lists ge
 | Prompt caching | Provider reuses processing of an identical prompt prefix; cached input is billed at a discount | Needs a byte-identical prefix above a minimum length; entries expire; writes may cost more than plain input |
 | Batch processing | Submit requests asynchronously, results within hours, at a discount | Only for work nobody is waiting for; you handle partial failures and result collection |
 | Routing to smaller models | A classifier or rule sends easy requests to a cheaper model | Misrouted hard requests lose quality; each route needs its own eval gate |
+| Lower reasoning effort | Use the provider's effort or reasoning setting per route; easy tasks rarely need deep thinking | Hard requests lose accuracy; measure each route on its eval slice |
 | Shorter and structured output | Ask for less, set the output token limit from measured lengths, use a schema instead of prose | Too tight a limit truncates answers; check the finish reason |
 | Trimming context | Fewer, better retrieved chunks; summarised history; small tool results | Dropped context can remove the fact the answer needed; measure retrieval recall |
 | Response or semantic caching | Return a stored answer for a repeated or similar question | A near-match can be the wrong answer; cross-user leaks if keys ignore tenant and permissions |
@@ -161,17 +164,7 @@ Provider-side spend caps are a backstop, not a budget. When an organisation-wide
 
 ## When self-hosting changes the equation
 
-Running open-weight models on your own GPUs changes the cost unit from tokens to GPU hours. The marginal token is nearly free; the idle hour is not.
-
-```text
-cost per million output tokens = hourly cost / (tokens per second * 3,600 * utilisation / 1e6)
-
-Assume an 8-GPU server serving a large model at $30/hour, 3,000 output tokens/s aggregate when well batched
-  at 60% utilisation: 30 / (3,000 * 3,600 * 0.6 / 1e6) = 30 / 6.48 = about $4.60 per million
-  at 15% utilisation: 30 / 1.62 = about $18.50 per million
-```
-
-The same hardware is cheap at steady high load and expensive at low or spiky load, before counting engineering time, on-call and the quality gap between models. Hosting tends to pay off for high, steady volume on a model you have evaluated as good enough, or when data cannot leave your network. Batching, sizing and autoscaling for that case are in [Serving models yourself](/learn/ai-systems/inference-serving).
+Running open-weight models on your own GPUs changes the cost unit from tokens to GPU hours. The marginal token is nearly free; the idle hour is not. The same hardware is cheap at steady high load and expensive at low or spiky load, before counting engineering time, on-call and the quality gap between models. Hosting tends to pay off for high, steady volume on a model you have evaluated as good enough, or when data cannot leave your network. The cost formula with worked numbers, and the rest of that decision, are in [Serving models yourself](/learn/ai-systems/inference-serving), the next lesson but one.
 
 ## Failure modes
 

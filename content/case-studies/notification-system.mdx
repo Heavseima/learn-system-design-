@@ -210,6 +210,8 @@ Email to large audiences also has rules set by the mailbox providers. As of late
 
 **Duplicate sends.** A sender crash in the window sends one duplicate per affected job. Users may see two codes; both work. Monitored as duplicate rate per channel.
 
+**SMS pumping.** Attackers drive the public "send me a code" endpoint with premium-rate numbers they share revenue on, and the SMS bill is the attack (Twilio's documentation calls this SMS pumping or traffic pumping fraud). Rate-limit code requests per phone number, number prefix, IP and account, allow only the destination countries you serve, and alert on code requests that are never followed by a sign-in.
+
 **Stale tokens and addresses.** Without handling 410s and hard bounces, broadcast push and email spend grows on users who are gone, and mailbox providers begin to treat the sender as a spammer.
 
 **Wrong template shipped to everyone.** A broadcast cannot be recalled once sent. Bulk sends require a test send to an internal segment, and the expansion job ramps up over the first minutes so a kill switch stops most of the damage.
@@ -237,5 +239,6 @@ Email to large audiences also has rules set by the mailbox providers. As of late
 - [Sending notification requests to APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns), Apple Developer documentation. Priority, collapse identifiers, expiry, and the responses for dead tokens.
 - [Set and manage Android message priority](https://firebase.google.com/docs/cloud-messaging/android-message-priority), Firebase documentation. Normal and high priority, and when high-priority messages are deprioritised.
 - [Tracking outbound message status](https://www.twilio.com/docs/messaging/guides/track-outbound-message-status), Twilio documentation. Status callbacks, their states, and why they can arrive out of order.
+- [Preventing messaging fraud](https://www.twilio.com/docs/messaging/guides/preventing-messaging-fraud), Twilio documentation. SMS pumping, geographic permissions and number lookups before sending.
 - [Email sender guidelines](https://support.google.com/a/answer/81126), Google Workspace Admin Help. One-click unsubscribe and spam-rate thresholds for bulk senders.
 - [RFC 8058: Signaling one-click functionality for list email headers](https://www.rfc-editor.org/rfc/rfc8058). The `List-Unsubscribe-Post` mechanism the adapter implements.

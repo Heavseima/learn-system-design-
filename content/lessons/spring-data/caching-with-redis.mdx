@@ -19,7 +19,7 @@ Spring's cache abstraction is cache-aside implemented as an aspect: `@EnableCach
 
 Keys come from the arguments. With no `key`, a single argument is the key and several are combined into a `SimpleKey`. A `key` attribute is a SpEL expression over the parameters: `key = "#id"`, or `key = "#customerId + ':' + #status"`. Parameter names work because Spring Boot compiles with `-parameters`; without it, write `#p0`. In Redis the stored key is the cache name, two colons and the key: `orders::42`.
 
-In `OrderService.java`, add the two imports and annotate the read and both writes that change an order. The method bodies stay as they are:
+In `OrderService.java`, add the two imports and annotate the read and the three writes that change an order. The method bodies stay as they are:
 
 ```java
 import org.springframework.cache.annotation.CacheEvict;
@@ -40,12 +40,18 @@ import org.springframework.cache.annotation.Cacheable;
 ```java
     @Transactional
     @CacheEvict(cacheNames = "orders", key = "#id")
+    public OrderResponse changeStatus(long id, Order.Status target) {
+```
+
+```java
+    @Transactional
+    @CacheEvict(cacheNames = "orders", key = "#id")
     public boolean delete(long id) {
 ```
 
-The abstraction unwraps `Optional`: it stores the `OrderResponse` inside, and `#result` in `unless` refers to that value, so an empty result is not cached and the controller still answers 404 with its problem detail. Every request for a missing id then reaches Postgres, the penetration case in the design lesson. Forget the evict on `cancel` and clients can see `NEW` for up to ten minutes after a cancellation.
+The abstraction unwraps `Optional`: it stores the `OrderResponse` inside, and `#result` in `unless` refers to that value, so an empty result is not cached and the controller still answers 404 with its problem detail. Every request for a missing id then reaches Postgres, the penetration case in the design lesson. Forget the evict on `cancel` or `changeStatus` and clients can see the old status for up to ten minutes after the change.
 
-Because the cache is a proxy, only calls that arrive through it are cached. If another method of `OrderService` calls `this.get(id)`, the interceptor never sees the call and every one reaches the database; the same rule silently drops `@Transactional` on self-calls, as [transactions in Spring](/learn/spring-data/transactions-in-spring) explains. Call the cached method from another bean.
+Because the cache is a proxy, only calls that arrive through it are cached. If another method of `OrderService` calls `this.find(id)`, the interceptor never sees the call and every one reaches the database; the same rule silently drops `@Transactional` on self-calls, as [transactions in Spring](/learn/spring-data/transactions-in-spring) explains. Call the cached method from another bean.
 
 Cache the DTO, not the entity. An entity carries lazy associations, Hibernate's collection types and columns you would never publish; `OrderResponse` is exactly what the endpoint returns.
 
@@ -367,7 +373,39 @@ c.e.orders.DegradingCacheErrorHandler    : Cache put failed for orders::7: Unabl
 
 `curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/actuator/health` returns 503 meanwhile, and `/actuator/health/readiness` returns 200. A `POST /orders/8/cancel` succeeds and logs `Cache evict failed for orders::8, stale until the TTL expires`.
 
-Start Redis again with `docker start orders-redis`; the next read misses, refills the key and the warnings stop. Keep both containers for the next lessons, or stop them with `docker stop orders-db orders-redis`.
+Start Redis again with `docker start orders-redis`; the next read misses, refills the key and the warnings stop.
+
+8. Run the test suite from [transactions in Spring](/learn/spring-data/transactions-in-spring). It still passes, but with Redis on the classpath and nothing else configured, the tests talk to `orders-redis` on port 6379: they write their orders into your development cache, and a test that reads an id your development service has already cached gets the development order back. Give the tests their own Redis. Replace `src/test/java/com/example/orders/TestcontainersConfiguration.java`:
+
+```java
+package com.example.orders;
+
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.annotation.Bean;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfiguration {
+
+    @Bean
+    @ServiceConnection
+    PostgreSQLContainer postgres() {
+        return new PostgreSQLContainer("postgres:18");
+    }
+
+    @Bean
+    @ServiceConnection(name = "redis")
+    GenericContainer<?> redis() {
+        return new GenericContainer<>("redis:8").withExposedPorts(6379);
+    }
+}
+```
+
+For a plain `GenericContainer`, `name = "redis"` tells `@ServiceConnection` which connection details to create. Run `./mvnw verify` again: the log shows `Container redis:8 started` next to each Postgres container, all seven tests pass, and `orders-redis` gets no new keys. `TestOrdersApplication` picks up the same Redis.
+
+Keep both containers for the next lessons, or stop them with `docker stop orders-db orders-redis`.
 
 ## Common mistakes
 

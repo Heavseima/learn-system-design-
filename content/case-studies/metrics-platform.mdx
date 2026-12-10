@@ -76,7 +76,7 @@ add customer_id with 10,000 values:
   21 M x 10,000 = 210 billion series. The platform is down.
 ```
 
-The first line is a reasonable metric and already 40% of the platform's budget. Pod is the label that hurts quietly: every deployment replaces the pods, so their series stop and new ones start. That churn means the index holds more series over a two-hour block than are active at any instant. The defence is limits, enforced at ingestion per tenant, which the deep dives cover.
+The first line is a reasonable metric and already 40% of the platform's budget. Native histograms, stable since Prometheus 3.8 (late 2025), store each histogram as one series with sparse exponential buckets instead of one series per bucket, which takes the 14 down to 1 for teams that adopt them; plan for both kinds during the migration. Pod is the label that hurts quietly: every deployment replaces the pods, so their series stop and new ones start. That churn means the index holds more series over a two-hour block than are active at any instant. The defence is limits, enforced at ingestion per tenant, which the deep dives cover.
 
 ## Interface
 
@@ -180,7 +180,7 @@ The cost is that a chunk must be decoded from its start to read any sample in it
 
 ### Downsampling and retention tiers
 
-A dashboard showing 90 days at 1,000 pixels wide needs about one point per 2 hours; reading 15-second samples for it decodes 480 times more data than it draws. The compactor therefore merges small blocks into larger ones (the Prometheus documentation caps compacted blocks at 10% of the retention period or 31 days) and writes downsampled copies at 5-minute and 1-hour resolution. Each downsampled point keeps count, sum, min, max and the counter's last value, so `rate`, averages and extremes remain correct; percentiles from histograms keep working because buckets are counters.
+A dashboard showing 90 days at 1,000 pixels wide needs about one point per 2 hours; reading 15-second samples for it decodes 480 times more data than it draws. The compactor therefore merges small blocks into larger ones (the Prometheus documentation caps compacted blocks at 10% of the retention period or 31 days) and writes downsampled copies at 5-minute and 1-hour resolution. Mimir's compactor does not downsample; this tier is the design the Thanos compactor documents, so either run Thanos-style downsampling or accept raw blocks with recording rules for long ranges. Each downsampled point keeps count, sum, min, max and a counter aggregate, so `rate`, averages and extremes remain correct; percentiles from histograms keep working because buckets are counters.
 
 | Tier | Resolution | Retention | Used for |
 | --- | --- | --- | --- |
@@ -249,4 +249,5 @@ Set the alerting path's SLO tighter than the dashboards', as in [SLOs and error 
 - [Metric and label naming](https://prometheus.io/docs/practices/naming/), Prometheus documentation. Why high-cardinality label values such as user ids must not be labels.
 - [Gorilla: A fast, scalable, in-memory time series database](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf) (Pelkonen et al., VLDB 2015). Delta-of-delta timestamps, XOR values and 1.37 bytes per point.
 - [Prometheus TSDB: the head block](https://ganeshvernekar.com/blog/prometheus-tsdb-the-head-block/) (Ganesh Vernekar, 2020). Chunks, memory mapping and when the head becomes a block.
+- [Compactor: downsampling](https://thanos.io/tip/components/compact.md/#downsampling), Thanos documentation. The 5-minute and 1-hour resolutions and the aggregates kept per point.
 - [About the Grafana Mimir architecture](https://grafana.com/docs/mimir/latest/get-started/about-grafana-mimir-architecture/), Grafana documentation. Remote write with tenant ids, per-tenant TSDBs and blocks in object storage.

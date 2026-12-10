@@ -86,7 +86,7 @@ Automatic retries hide flakiness instead of fixing it. If you allow one retry, r
 
 The pipeline should get the same result as a developer's machine and as last week's run of the same commit. That means pinning everything that can drift:
 
-- **The build tool.** The Maven wrapper's `.mvn/wrapper/maven-wrapper.properties` names an exact Maven version (`apache-maven-3.10.2` in a project generated today), downloaded on first use. Nobody's installed Maven matters.
+- **The build tool.** The Maven wrapper's `.mvn/wrapper/maven-wrapper.properties` names an exact Maven version (`apache-maven-3.10.2` in a project generated in early December 2026), downloaded on first use. Nobody's installed Maven matters.
 - **The JDK.** `<java.version>25</java.version>` sets the language level; CI installs the same major version explicitly.
 - **Base images.** `FROM eclipse-temurin:25-jre` floats to new patch releases, and in 2026 it moved from Ubuntu 24.04 to 26.04; pin by digest (`@sha256:...`) where you need exact repeatability, with a bot proposing updates.
 - **Hermetic steps.** A step that fetches "latest" of anything from the network, or reads the clock, gives a different answer tomorrow. Maven 3.10 sets a fixed `project.build.outputTimestamp` by default, and two clean builds of the order service jar produced byte-identical files when this lesson was tested.

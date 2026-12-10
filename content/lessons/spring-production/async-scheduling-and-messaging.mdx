@@ -293,6 +293,8 @@ spring.rabbitmq.listener.simple.default-requeue-rejected=false
 - **Retries**: in-process, 1 attempt plus 2 retries a second apart. In Boot 4 the property is `max-retries`, not Boot 3's `max-attempts`.
 - **Dead letters**: when retries run out, Boot's default recoverer rejects without requeue, and RabbitMQ routes the message to the queue's dead-letter target. Without `default-requeue-rejected=false` and a dead-letter queue, a poison message loops forever.
 
+Two things change between this lab and production. The lab's single broker uses classic queues; a production cluster declares them with `QueueBuilder.durable(...).quorum()`, because quorum queues are RabbitMQ's replicated queue type (classic queue mirroring was removed in RabbitMQ 4.0), and since 4.0 they also cap redeliveries with a default delivery limit of 20. And `convertAndSend` returns before the broker has stored anything: set `spring.rabbitmq.publisher-confirm-type=correlated` and check the confirm (pass a `CorrelationData` and wait on its future, or register a `ConfirmCallback`), so a message the broker never stored is noticed and resent instead of silently lost.
+
 ## Scheduled jobs on more than one instance
 
 `@Scheduled` runs on every instance that has the bean. On two replicas, a nightly job runs twice. In `StaleOrderSweeper.java`:

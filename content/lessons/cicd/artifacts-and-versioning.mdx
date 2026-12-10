@@ -19,7 +19,7 @@ The fix is a rule: configuration that differs per environment lives in the envir
 <ArchDiagram
   title="One image promoted through environments"
   nodes={[
-    { id: "git", label: "Git tag v1.0.0", kind: "client", col: 1, row: 2 },
+    { id: "git", label: "Commit on main", kind: "client", col: 1, row: 2 },
     { id: "ci", label: "CI build", kind: "worker", col: 2, row: 2, note: "runs once" },
     { id: "registry", label: "Registry", kind: "storage", col: 3, row: 2, note: "sha256:943f3fe1" },
     { id: "staging", label: "Staging", kind: "service", col: 4, row: 1, note: "tag staging" },
@@ -111,7 +111,7 @@ This needs `spring-boot-starter-actuator`; generate with `dependencies=web,actua
 
 **Retention.** Every push to `main` creates an image, so registries fill up. A workable policy: keep release tags for as long as you might need to roll back or audit (often the supported lifetime plus a margin), keep `sha-` tags for a few weeks, delete untagged manifests, and never delete a digest that is currently deployed. Express it as the registry's lifecycle or cleanup policy, not a script someone runs by hand; on the self-hosted `registry` image, deleting a manifest only marks it, and disk is reclaimed by its garbage collector.
 
-**Promotion.** Promoting is changing which digest an environment runs: by updating a deployment manifest to the new digest (the [GitOps](/learn/cicd/gitops-with-argo-cd) way), or by moving an environment tag such as `prod` that a deploy job resolves to a digest. Either way, nothing is rebuilt. That digest is also what signatures and build provenance attach to; [securing the pipeline](/learn/cicd/pipeline-security) shows how to sign it and prove where it was built.
+**Promotion.** Promoting is changing which digest an environment runs: by updating a deployment manifest to the new digest (the GitOps way, built later in [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd)), or by moving an environment tag such as `prod` that a deploy job resolves to a digest. Either way, nothing is rebuilt. That digest is also what signatures and build provenance attach to; [securing the pipeline](/learn/cicd/pipeline-security) shows how to sign it and prove where it was built.
 
 <Callout kind="rule">
 If a deploy step contains `docker build` or `mvn package`, it is not a promotion. Search your deploy jobs for those two commands; every hit is a place where production can differ from what you tested.

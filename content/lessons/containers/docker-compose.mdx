@@ -10,7 +10,7 @@ The service is the order service from [building REST controllers](/learn/spring-
 
 Compose reads one YAML file describing a set of containers (services), their networks and their volumes, and makes the running state match it. `docker compose up` creates what is missing, recreates what changed and leaves the rest alone, so versions, ports and wiring live in Git instead of in someone's shell history.
 
-It is a single-host tool: it does not reschedule containers when a machine dies, roll out without downtime, or scale on load. Those are an orchestrator's jobs ([pods, Deployments and Services](/learn/kubernetes/pods-deployments-services)). Use Compose for local development, CI integration tests and small single-machine tools.
+It is a single-host tool: it does not reschedule containers when a machine dies, roll out without downtime, or scale on load. Those are an orchestrator's jobs, which the Kubernetes track takes on later, starting with [pods, Deployments and Services](/learn/kubernetes/pods-deployments-services). Use Compose for local development, CI integration tests and small single-machine tools.
 
 Three conventions are current as of December 2026, all from the Compose documentation on docs.docker.com:
 

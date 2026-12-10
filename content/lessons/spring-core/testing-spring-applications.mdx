@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 A refactor of the order service changed how the `Location` header is built, every test passed, and the mobile app broke in production because it follows that header after a create. The existing tests were all `@SpringBootTest`: slow enough that people ran them only in CI, and none of them looked at headers. You are asked to fix both problems: tests that catch this class of bug, and a suite fast enough to run before every push.
 
-By the end you will have a unit test for `OrderService`, a web slice test for `OrderController` that asserts status codes and the `Location` header, and one full-context test over real HTTP, plus the Testcontainers setup for when a real database arrives. Written against Spring Boot 4.2 (Spring Framework 7.1), JUnit 6.1 (the Jupiter API, successor to JUnit 5), Mockito 5.24, AssertJ 3.27, Testcontainers 2.0 and Java 25.
+By the end you will have a unit test for `OrderService`, a web slice test for `OrderController` that asserts status codes and the `Location` header, and one full-context test over real HTTP, plus a preview of the Testcontainers setup you build once the service has a real database. Written against Spring Boot 4.2 (Spring Framework 7.1), JUnit 6.1 (the Jupiter API, successor to JUnit 5), Mockito 5.24, AssertJ 3.27, Testcontainers 2.0 and Java 25.
 
 You start from the order service built in [Building REST APIs with Spring MVC](/learn/spring-core/rest-controllers).
 
@@ -291,7 +291,9 @@ When we added two copies of `OrdersApiIntegrationTest`, one identical and one wi
 To find out how many contexts your suite starts, run `./mvnw test -Dlogging.level.org.springframework.test.context.cache=debug` and read the last `cache statistics` line. Then move mocks into a shared base class or a `@TestConfiguration`, so that classes with the same needs have the same key.
 </Callout>
 
-## A real Postgres with Testcontainers
+## Looking ahead: a real Postgres with Testcontainers
+
+This section is a look-ahead. The order service has no database yet: JPA and Postgres arrive in the persistence track, and [transactions in Spring](/learn/spring-data/transactions-in-spring) has you create these files and run them against the persisted service. Read it now for the shape; there is nothing to run until then.
 
 An embedded database accepts SQL that Postgres rejects, and the reverse. Once the order service stores orders in Postgres ([JPA, Hibernate and repositories](/learn/spring-data/jpa-and-repositories) gets it there), test against Postgres. Testcontainers starts a container in Docker for the test and removes it afterwards; Spring Boot's `@ServiceConnection` reads the container's host, port and credentials and defines the connection details bean that the `DataSource` auto-configuration uses, overriding any `spring.datasource.*` properties.
 
@@ -373,7 +375,7 @@ class PostgresSmokeTest {
 
 ## Hands-on
 
-Start from the order service as [validation and error handling](/learn/spring-core/validation-and-error-handling) left it; the tests also pass on the plain [REST lesson](/learn/spring-core/rest-controllers) project. You need JDK 25. Docker is not needed: the Testcontainers section above is for the project that has Postgres.
+Start from the order service as [validation and error handling](/learn/spring-core/validation-and-error-handling) left it; the tests also pass on the plain [REST lesson](/learn/spring-core/rest-controllers) project. You need JDK 25. Docker is not needed: the Testcontainers section above is a look-ahead, built in [transactions in Spring](/learn/spring-data/transactions-in-spring).
 
 1. Create `OrderBuilder.java`, `OrderServiceTest.java`, `OrderControllerTest.java` (its two blocks in order) and `OrdersApiIntegrationTest.java` under `src/test/java/com/example/orders/`. The generated `OrdersApplicationTests.java` stays.
 

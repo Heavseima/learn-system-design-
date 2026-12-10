@@ -136,7 +136,7 @@ For a live database, a file copy can capture a half-written state. Stop the cont
 
 Design as if any container can be deleted at any moment, because orchestrators do exactly that on every deploy, node drain and crash. Then sort the state:
 
-- **Durable business data** belongs in a database. In production that is usually a managed service or a dedicated cluster, not a container on someone's laptop volume. [Storage and stateful workloads](/learn/kubernetes/storage-and-stateful-workloads) covers when a database belongs in Kubernetes.
+- **Durable business data** belongs in a database. In production that is usually a managed service or a dedicated cluster, not a container on someone's laptop volume. [Storage and stateful workloads](/learn/kubernetes/storage-and-stateful-workloads), later in the Kubernetes track, covers when a database belongs in Kubernetes.
 - **Files users upload** belong in object storage, not on a local disk that exists on one host.
 - **Caches** may live in a container with no volume, if starting empty is acceptable.
 - **Configuration and secrets** are injected at start, never written by the application into its own filesystem.

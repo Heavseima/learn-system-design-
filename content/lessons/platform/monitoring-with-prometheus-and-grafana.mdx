@@ -77,6 +77,35 @@ spec:
 
 `port: http` is the **name** of a port on the Service, not a number, and the `Prometheus` resource only picks up ServiceMonitors that match its `serviceMonitorSelector`. Get either wrong and the target silently never appears. This manifest was checked against the Prometheus Operator documentation, not run here.
 
+### Receiving pushed metrics over OTLP
+
+Services instrumented with OpenTelemetry push metrics over OTLP, usually to an OpenTelemetry Collector ([log and trace pipelines](/learn/platform/logging-and-tracing-pipelines), the next lesson, runs one). Prometheus 3 can take them directly. Its receiver is off by default; start Prometheus with `--web.enable-otlp-receiver` and it accepts OTLP over HTTP, not gRPC, at `/api/v1/otlp/v1/metrics`. Prometheus's OpenTelemetry guide recommends two settings in `prometheus.yml`:
+
+```yaml
+storage:
+  tsdb:
+    out_of_order_time_window: 30m
+otlp:
+  promote_resource_attributes:
+    - deployment.environment.name
+    - service.version
+```
+
+Pushed samples from many senders can arrive late, hence the out-of-order window. The resource attribute `service.name` becomes `job` and `service.instance.id` becomes `instance`; every other resource attribute lands only on a `target_info` series unless you promote it to a label on every series, as above.
+
+From Spring Boot, put `io.micrometer:micrometer-registry-otlp` on the classpath instead of the Prometheus registry and point it at the receiver. In `application.properties`:
+
+```properties
+management.otlp.metrics.export.url=http://prometheus:9090/api/v1/otlp/v1/metrics
+management.otlp.metrics.export.step=15s
+management.otlp.metrics.export.base-time-unit=seconds
+management.opentelemetry.resource-attributes.service.name=orders
+```
+
+`step` defaults to one minute, too coarse for the 5-minute rates below. Names are translated on the way in (dots to underscores, unit and type suffixes added), and Micrometer's OTLP registry sends times in milliseconds by default, so `base-time-unit=seconds` keeps names such as `http_server_requests_seconds` that this lesson's queries use. Check the names in the Prometheus UI before reusing a dashboard.
+
+One thing is lost with push: there is no scrape, so there is no `up` series. In a test against Prometheus 3.16 with a Collector pushing as `service.name=orders`, the samples arrived with `job="orders"` and `up` stayed empty. Alert on silence with `absent_over_time` instead.
+
 ## The data model, the four types and cardinality
 
 A series is a metric name plus a set of label pairs. Every distinct combination is a separate series, with its own index entry and memory in the head block:
@@ -602,7 +631,7 @@ After the silence, `alert query` prints only its header. The slow burn stays sup
 ## Further reading
 
 - [Configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/), Prometheus documentation. Scrape configs, `kubernetes_sd_configs` roles and meta labels, and `scrape_native_histograms`.
-- [Querying basics](https://prometheus.io/docs/prometheus/latest/querying/basics/), Prometheus documentation. Selectors, range vectors and the PromQL used above.
+- [Using Prometheus as your OpenTelemetry backend](https://prometheus.io/docs/guides/opentelemetry/), Prometheus documentation. The OTLP receiver, recommended settings and how resource attributes map to labels.
 - [Native histograms](https://prometheus.io/docs/specs/native_histograms/), Prometheus specification. Stability from 3.8 and how scraping and querying them differs.
 - [Alertmanager configuration](https://prometheus.io/docs/alerting/latest/configuration/), Prometheus documentation. Routes, matchers, inhibition rules and receivers.
 - [Provision Grafana](https://grafana.com/docs/grafana/latest/administration/provisioning/), Grafana documentation. Data source and dashboard provisioning files.

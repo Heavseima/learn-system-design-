@@ -134,7 +134,7 @@ Platforms differ in how many requests one instance takes at a time, and that cha
 
 | Platform (as of late 2026) | Requests per instance at once | Scale to zero | Limit worth knowing |
 | --- | --- | --- | --- |
-| AWS Lambda functions | One per execution environment | Yes | 1,000 concurrent executions per Region by default; each function adds at most 1,000 environments every 10 seconds |
+| AWS Lambda functions (default on-demand) | One per execution environment; Lambda Managed Instances take several | Yes | 1,000 concurrent executions per Region by default; each function adds at most 1,000 environments every 10 seconds |
 | Google Cloud Run services | Configurable; 80 by default in the console, up to 1,000 | Yes, unless minimum instances are set | Instance count times concurrency is your real parallelism |
 | Kubernetes with HPA | Whatever your process handles | Only with object or external metrics (beta in 1.37) | Resource metrics such as CPU do not exist at zero pods |
 | Kubernetes with KEDA | Whatever your process handles | Yes, from event sources such as queue length | The first message after zero waits for a pod to start |

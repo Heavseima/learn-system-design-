@@ -2,7 +2,7 @@ export const reviewed = "2026-12";
 
 Your support assistant answers questions from 40,000 help-centre articles, runbooks and resolved tickets. In the demo it was impressive. Three weeks after launch, a customer is told a refund window is 30 days when the policy changed to 14 last week, an agent sees a snippet from an internal escalation note they should not have access to, and the team's single quality score has dropped from 4.1 to 3.6 out of 5 with nobody able to say whether the search, the prompt or the model is to blame.
 
-Retrieval-augmented generation (RAG) is the pattern behind that assistant: find the passages that answer the question, put them in the prompt, and have the model answer from them with citations. The idea fits in one sentence. The production system is two pipelines, one offline and one per query, and each stage can fail on its own. This lesson builds both pipelines stage by stage and shows how to measure each stage, so when quality drops you know which box to open.
+Retrieval-augmented generation (RAG) is the pattern behind that assistant: find the passages that answer the question, put them in the prompt, and have the model answer from them with citations. The idea fits in one sentence. The production system is two pipelines, one offline and one per query, and each stage can fail on its own. This lesson builds both pipelines stage by stage, shows how to measure each stage so when quality drops you know which box to open, and covers when to let the model drive the search instead.
 
 ## When retrieval is the right tool
 
@@ -153,7 +153,7 @@ Build a small labelled set: start with 100 to 200 real questions, each with the 
 | Generation | Faithfulness: share of answer claims supported by the cited passages | Prompt, model, context too long or badly ordered |
 | End to end | Answer correctness against the expected answer | Anything; use it to confirm, not to diagnose |
 
-The arithmetic for one question: two relevant chunks exist, and the top 5 contains one of them. Recall at 5 is 1 / 2 = 0.5; precision at 5 is 1 / 5 = 0.2. Averaged over the labelled set, recall at 50 before reranking tells you whether the answer was ever reachable. If recall is high and faithfulness is low, the retriever did its job and the generator did not. The [evals lesson](/learn/ai-systems/evals-and-llm-observability) covers building and running the set, and RAGAS (Es et al., 2023) describes reference-free measures of faithfulness.
+The arithmetic for one question: two relevant chunks exist, and the top 5 contains one of them. Recall at 5 is 1 / 2 = 0.5; precision at 5 is 1 / 5 = 0.2. Averaged over the labelled set, recall at 50 before reranking tells you whether the answer was ever reachable. If recall is high and faithfulness is low, the retriever did its job and the generator did not. The [evals lesson](/learn/ai-systems/evals-and-llm-observability) earlier in this track covered building and running the set, and RAGAS (Es et al., 2023) describes reference-free measures of faithfulness.
 
 <Callout kind="rule">
 Never change two stages in one release. A new chunker and a new prompt shipped together give you one number for two changes, and if quality falls you will revert both.
@@ -174,6 +174,31 @@ retrieval                  4,000 * 3 / 1,000,000 = $0.012 per request
 ```
 
 At 100,000 requests a day those are $45,000, $4,500 and $1,200 a day. Long prompts also add time to first token, and models do not use every position equally: Liu et al. ("Lost in the Middle", 2023) found accuracy dropped when the relevant passage sat in the middle of a long context. Anthropic's contextual retrieval post suggests that a knowledge base under about 200,000 tokens can go straight into the prompt with caching. Use long context for small, stable corpora where per-request cost is acceptable; use retrieval when the corpus is large, changes often, or needs per-user permissions, which a single cached prompt cannot express.
+
+## Agentic retrieval: search as a tool
+
+Everything so far is a fixed pipeline: one rewrite, one search, one rerank, one generation. Agentic retrieval hands the search to the model instead. Retrieval becomes a tool, say `kb_search(query, filters)`, that the model can call repeatedly, reading each result and deciding what to search next until it can answer or a limit stops it. The loop that runs tools is the subject of the [agents lesson](/learn/ai-systems/agents-and-tools) later in this track; here is what it does to retrieval.
+
+It beats a fixed pipeline when the right query is not in the question:
+
+- **Multi-hop questions**, where the second search depends on the first result: "what is the refund window on the plan this customer is on?"
+- **Questions across sources**, where the answer needs a help-centre article and a lookup in another system.
+- **Vocabulary mismatch**, where the model can try the exact error code, then synonyms, then a narrower filter.
+
+The gains can be large. A Microsoft preprint ([Suresh et al., AgenticRAG, May 2026](https://arxiv.org/abs/2605.05538)) found agentic tool use was the largest single factor in its results on the BRIGHT retrieval benchmark, averaging under five search calls and 52,300 tokens per query against 20,400 for single-shot search: about 2.6 times the tokens. That is one benchmark; measure on your own labelled set.
+
+| | Fixed pipeline | Agentic retrieval |
+| --- | --- | --- |
+| Latency | One search, one generation, predictable | One extra model turn per search, varying by question |
+| Tokens | Known per request | Each result is resent on every later turn |
+| Evaluation | Recall and faithfulness per stage | Also the trajectory: searches made, passage found, stopped too early or too late |
+| Permissions | Filter in the retrieval query | The same filter inside the tool, from the session, never from arguments the model writes |
+
+Anthropic's [context engineering guidance](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) (September 2025) describes the hybrid many teams land on: retrieve some context up front for speed, let the agent search further at its discretion, and accept that exploring at runtime is slower than reading precomputed results.
+
+<Callout kind="decision">
+Keep the fixed pipeline as the default. Route a question type to agentic retrieval only when your labelled set shows single-shot recall is what limits it, cap searches per question, and alert on searches per request the way you alert on latency.
+</Callout>
 
 ## Failure modes
 
@@ -270,4 +295,5 @@ At 100,000 requests a day those are $45,000, $4,500 and $1,200 a day. Long promp
 - [Contextual Retrieval](https://www.anthropic.com/engineering/contextual-retrieval), Anthropic (September 2024). Contextual chunk enrichment, hybrid BM25 and vector search, reranking, and measured retrieval failure rates.
 - [Lost in the Middle: How Language Models Use Long Contexts](https://arxiv.org/abs/2307.03172) (Liu et al., 2023). Why position in a long prompt affects whether the model uses a passage.
 - [Reciprocal Rank Fusion outperforms Condorcet and individual rank learning methods](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) (Cormack, Clarke and Büttcher, SIGIR 2009). The fusion formula used by most hybrid search systems.
+- [AgenticRAG: Agentic Retrieval for Enterprise Knowledge Bases](https://arxiv.org/abs/2605.05538) (Suresh et al., 2026). Search as a tool over enterprise corpora, with token costs and ablations against single-shot retrieval.
 - [Ragas: Automated Evaluation of Retrieval Augmented Generation](https://arxiv.org/abs/2309.15217) (Es et al., 2023). Reference-free metrics for faithfulness and context relevance.

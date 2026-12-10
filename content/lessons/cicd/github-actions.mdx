@@ -6,7 +6,7 @@ By the end you will have one workflow file that does that, an understanding of w
 
 ## The model: events, workflows, jobs, steps
 
-A **workflow** is a YAML file in `.github/workflows/`. An **event** (a push, a pull request, a schedule, a button press) triggers every workflow whose `on:` matches it. A workflow contains **jobs**; each job gets a fresh **runner**, a virtual machine such as `ubuntu-24.04`, and runs its **steps** in order. A step either runs a shell command (`run:`) or calls an **action** (`uses:`), a packaged piece of code from a repository at a given ref.
+A **workflow** is a YAML file in `.github/workflows/`. An **event** (a push, a pull request, a schedule, a button press) triggers every workflow whose `on:` matches it. A workflow contains **jobs**; each job gets a fresh **runner**, a virtual machine such as `ubuntu-26.04`, and runs its **steps** in order. A step either runs a shell command (`run:`) or calls an **action** (`uses:`), a packaged piece of code from a repository at a given ref.
 
 Two consequences follow from "each job gets a fresh machine". Jobs run in parallel unless one declares `needs:` on another, and nothing on disk carries over between jobs: files move as artifacts, small values as job outputs. Steps within a job share the workspace and run one after another; the first failing step stops the job.
 
@@ -44,7 +44,7 @@ concurrency:
 jobs:
   build:
     name: Build and test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,8 +60,8 @@ jobs:
 What each part makes GitHub do:
 
 - **`permissions: contents: read`** sets the `GITHUB_TOKEN` for every job to read the repository and nothing else. Any scope you do not list becomes `none`. Without this block, the token gets the repository's default, which may be read and write on everything.
-- **`concurrency`** puts runs in a group named after the workflow and the ref. A new push to the same pull request cancels the run still testing the old commit. On `main`, `cancel-in-progress` evaluates to false, so a running build is never cancelled; but by default only one run waits behind it, and a newer merge replaces the waiting one. Add `queue: max` to the block if every merge must produce its own image.
-- **`runs-on: ubuntu-24.04`** names the image rather than `ubuntu-latest`, which moves to a new Ubuntu release when GitHub decides. `timeout-minutes` stops a hung build long before the 6-hour job limit.
+- **`concurrency`** puts runs in a group named after the workflow and the ref. A new push to the same pull request cancels the run still testing the old commit. On `main`, `cancel-in-progress` evaluates to false, so a running build is never cancelled; but by default only one run waits behind it, and a newer merge replaces the waiting one. If every merge must produce its own image, GitHub's `queue: max` (May 2026) keeps up to 100 runs waiting in order, but only in a group where `cancel-in-progress` is false or unset; give the `image` job its own `concurrency:` block with `queue: max` rather than adding it to this one.
+- **`runs-on: ubuntu-26.04`** names the image rather than `ubuntu-latest`, which moves to a new Ubuntu release when GitHub decides (it moved from 24.04 to 26.04 between 19 October and 19 November 2026, per GitHub's changelog). `timeout-minutes` stops a hung build long before the 6-hour job limit.
 - **`setup-java` with `cache: maven`** installs Temurin 25, then restores `~/.m2/repository` from a cache keyed on a hash of every `pom.xml` and the wrapper properties. After the job it saves the cache if the key was new. It also caches the wrapper's Maven distribution separately.
 - **`./mvnw -B verify`** runs the same command a developer runs. `-B` is batch mode: no colour codes or download progress in the log.
 
@@ -93,7 +93,7 @@ Third, the image job. It runs only on pushes to `main`, waits for `build`, and i
     name: Build and push image
     needs: build
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -166,7 +166,7 @@ Fifth, the release job. A release tag such as `v1.0.0` must name the image `main
   release:
     name: Tag the release image
     if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -258,7 +258,7 @@ At run time a job with `permissions: id-token: write` asks GitHub for a signed J
 ```yaml
   deploy:
     needs: image
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: production
     permissions:
       contents: read

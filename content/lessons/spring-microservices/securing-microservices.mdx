@@ -148,6 +148,8 @@ public class InventoryClient {
 
 Three choices matter. `AuthorizedClientServiceOAuth2AuthorizedClientManager` (the bean in `SecurityConfig`) stores tokens in a service rather than in the HTTP request, so it also works off request threads. `clientRegistrationId("inventory")` names the registration in the properties below. And the principal is fixed to `orders-service`: by default the interceptor keys the cached token by the current user, which would fetch a fresh service token for every user who places an order.
 
+For the declarative `@HttpExchange` clients of [service-to-service communication](/learn/spring-microservices/service-communication), Spring Security 7 does the wiring: an `OAuth2RestClientHttpServiceGroupConfigurer.from(serviceClients)` bean installs the same interceptor on every HTTP service group, and `@ClientRegistrationId("inventory")` on the interface or method picks the registration. The caching-by-principal point still applies there.
+
 The configuration, in `application.properties`:
 
 ```properties

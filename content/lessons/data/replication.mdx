@@ -4,7 +4,7 @@ A user changes their shipping address, clicks save, and the page reloads with th
 
 That is the gentle version of replication going wrong. The harsh version is the night the primary's host dies, the replica is promoted, and the 4,000 orders committed in the last two seconds are gone, because they had been acknowledged to customers but never shipped to the replica. Or the old primary comes back and keeps accepting writes, and you have two databases that both believe they are in charge.
 
-This lesson covers single-leader replication and its three commit modes, the anomalies lag causes and how to hide them from users, failover done safely, and the multi-leader and leaderless designs, including the quorum arithmetic behind them.
+This lesson covers single-leader replication and its three commit modes, the anomalies lag causes and how to hide them from users, failover done safely, the multi-leader and leaderless designs, and the backups that undo what replication faithfully copies.
 
 ## Single leader: one writer, many copies
 
@@ -44,7 +44,7 @@ Lag produces specific anomalies, each with a standard fix.
 **Read-your-writes.** A user writes, then reads from a replica that has not received the write, and their change seems to vanish. This is the address bug. Fixes, from simplest:
 
 - Read anything the user can edit from the primary for a short window after they write, for example 10 seconds, tracked in their session.
-- Track a log position. After the commit, record `pg_current_wal_lsn()` from the primary in the session. Before reading from a replica, compare with `pg_last_wal_replay_lsn()` there, and fall back to the primary if the replica is behind. Postgres 19 adds a `WAIT` command that lets a session on the standby wait until that position has been replayed, instead of falling back.
+- Track a log position. After the commit, record `pg_current_wal_lsn()` from the primary in the session. Before reading from a replica, compare with `pg_last_wal_replay_lsn()` there, and fall back to the primary if the replica is behind. Postgres 19 adds `WAIT FOR LSN`, which lets a session on the standby wait (with a timeout) until that position has been replayed, instead of falling back.
 - Use `synchronous_commit = remote_apply` for that write, which waits until the synchronous standby can show it.
 
 **Monotonic reads.** A user refreshes a comment thread twice. The first request hits a replica 100 ms behind and shows a new comment; the second hits a replica 5 seconds behind, and the comment disappears. Time appears to go backwards. Fix it by pinning each user to one replica, for example by hashing the user id, so their reads only move forward.
@@ -67,7 +67,7 @@ When the primary fails, a replica must be promoted, the others repointed to it, 
     { id: "primary", label: "Primary", kind: "database", col: 3, row: 2, note: "accepts writes" },
     { id: "ra", label: "Replica A", kind: "database", col: 4, row: 2, note: "sync, lag ~1 ms" },
     { id: "rb", label: "Replica B", kind: "database", col: 3, row: 4, note: "async, lag 8 s" },
-    { id: "mgr", label: "Failover manager", kind: "worker", col: 5, row: 1, note: "holds leader lease" },
+    { id: "mgr", label: "Failover manager", kind: "worker", col: 4, row: 1, note: "holds leader lease" },
   ]}
   edges={[
     { from: "app", to: "router", label: "query", both: true },
@@ -120,21 +120,7 @@ Avoid conflicts where you can: route each user's or tenant's writes to one home 
 
 **Leaderless.** Every replica accepts reads and writes, and the client (or a coordinator node) sends each operation to several replicas. The Dynamo paper from Amazon (2007) described this design, and Cassandra follows it. Replicas that miss a write catch up through read repair (a read notices a stale replica and fixes it), hinted handoff (another node holds the write until the replica returns) and background anti-entropy that compares replicas using Merkle trees.
 
-### Quorums: N, R and W
-
-With N replicas of each key, a write waits for W acknowledgements and a read queries R replicas and takes the newest version. If R + W is greater than N, every read set overlaps every write set in at least one replica:
-
-```text
-N = 3, W = 2, R = 2     R + W = 4 > 3   reads overlap the latest write
-  tolerates 1 replica down for both reads and writes
-
-N = 3, W = 1, R = 1     R + W = 2       fast, but a read can miss a write
-N = 3, W = 3, R = 1     reads fast, but one replica down blocks all writes
-```
-
-The overlap is weaker than it looks. Two concurrent writes still need conflict resolution. A write that reached fewer than W replicas fails for the client but may remain on the replicas it did reach. And the Dynamo paper's sloppy quorum lets a write count acknowledgements from substitute nodes when home replicas are unreachable, which keeps writes available and gives up the overlap guarantee while it is in effect.
-
-<Lab id="quorum">Set N, R and W, partition the replicas, and watch which reads return stale data and which writes fail.</Lab>
+Leaderless stores make each read and write wait for a chosen number of replicas: the quorum settings N, R and W. How to choose them, and why `R + W > N` promises less than it seems to, is taught in [consistency models](/learn/data/consistency-models), two lessons on, together with the quorum lab.
 
 ## Logical versus physical replication
 
@@ -152,6 +138,37 @@ The Postgres documentation lists these restrictions for logical replication: sch
 
 Logical decoding is also the basis of change data capture, which feeds search and analytics without dual writes: see [search, analytics and CDC](/learn/data/search-analytics-cdc).
 
+## Backups and point-in-time recovery: what replication cannot undo
+
+Replication copies every change, including the wrong ones. A migration that drops a column or an `UPDATE` without its `WHERE` clause reaches every replica within the replication lag, the synchronous one first. Replicas protect you against losing a machine; only a backup protects you against your own writes.
+
+Postgres's mechanism, which managed services run for you as automated backups, has two parts:
+
+- **A base backup**: a copy of the whole cluster's files taken while it runs, with `pg_basebackup` or a tool such as pgBackRest or WAL-G.
+- **A continuous WAL archive**: every completed WAL segment copied to separate storage by `archive_command` or `archive_library`.
+
+The PostgreSQL documentation states what the pair gives you: the database restored to its state at any time since the base backup ended. You restore the files, replay archived WAL up to a recovery target (a time, a named restore point or a transaction id) and stop: at 14:31, say, one minute before the bad migration. It restores a whole cluster, not one table, so recovering one table means restoring to a scratch server and copying the rows back.
+
+Both recovery objectives fall out of the mechanism:
+
+```text
+RPO, the data you can lose = WAL not yet in the archive
+  archiving runs once per completed segment (16 MB by default)
+  archive_timeout forces a segment switch; the docs call about a minute reasonable
+  archive_timeout = 60 s  ->  RPO of about a minute, if archiving keeps up
+
+RTO, the time to recover = copy the base backup + replay WAL written since it
+  assume a 500 GB base backup restored at 250 MB/s: 2,000 s, about 33 min
+  plus replay of every segment since that backup, so a weekly base backup
+  means replaying up to a week of WAL; measure it, do not guess
+```
+
+Managed services move the numbers, not the shape. Amazon RDS's documentation says it uploads transaction logs to S3 every five minutes, so the latest restorable time trails by minutes, and a point-in-time restore creates a new instance whose storage keeps loading from S3 in the background, at reduced performance, after it reports available. Choosing RPO and RTO targets per system, and copying backups to another region, is covered in [multi-region and disaster recovery](/learn/reliability/multi-region-and-dr).
+
+<Callout kind="failure">
+A restore you have never run is not a backup. Archives fail quietly: a full archive volume, a changed bucket permission, one missing segment that makes every later one unusable. Restore on a schedule into a scratch environment, recover to a chosen time, check row counts against the source, and record how long it took. That measured time is your RTO.
+</Callout>
+
 ## Failure modes
 
 **Lost acknowledged writes after failover.** An asynchronous replica was promoted, and every commit it had not received is gone, including orders whose confirmation emails were sent. Promote only synchronous replicas automatically, and alert on lag exceeding what you are willing to lose.
@@ -161,6 +178,8 @@ Logical decoding is also the basis of change data capture, which feeds search an
 **Replica lag spiral.** A long analytics query on a replica conflicts with incoming changes; Postgres either cancels the query or, with `hot_standby_feedback` on, keeps rows the primary wants to vacuum, causing bloat on the primary. Run heavy analytics on a dedicated replica or a separate store.
 
 **Synchronous standby outage stops writes.** The only synchronous standby goes down and every commit hangs. Name at least two candidates with `ANY 1 (...)`, and alert when the number of connected synchronous standbys drops.
+
+**Replicas treated as the backup.** A bad migration or a mistaken bulk update is replicated everywhere in seconds, and there is nothing to go back to. Archive WAL with regular base backups, and drill a point-in-time restore.
 
 **Retained WAL fills the disk.** A replication slot whose consumer has disconnected keeps WAL on the primary indefinitely, until the disk fills and the primary stops. Set `max_slot_wal_keep_size` and alert on slot lag.
 
@@ -175,6 +194,7 @@ Logical decoding is also the basis of change data capture, which feeds search an
 - [ ] A planned switchover has been run in the last quarter, with measured write downtime.
 - [ ] Clients reconnect to the new primary without a deploy or a DNS wait longer than your recovery target.
 - [ ] Replication slots have a WAL retention limit and a lag alert.
+- [ ] WAL is archived off the database host with `archive_timeout` set, and a point-in-time restore is drilled on a schedule with its duration recorded.
 
 ## Check yourself
 
@@ -203,35 +223,36 @@ Logical decoding is also the basis of change data capture, which feeds search an
       why: "This is read-your-writes and monotonic reads failing under lag. Sending the writer's reads to the primary for a short window, or comparing log positions, fixes it without slowing every commit. Fully synchronous replication to three replicas would also work, at a large cost to write latency and availability.",
     },
     {
-      q: "A leaderless store has N = 3. The team sets W = 1 and R = 1 for speed. What do they give up?",
+      q: "At 14:32 a migration runs DELETE FROM orders without its WHERE clause. The primary has one synchronous and two asynchronous replicas, and WAL is archived. It is noticed at 14:40. What gets the orders back with the least loss?",
       options: [
-        "Durability: writes are not persisted to disk",
-        "The guarantee that a read overlaps the latest successful write, so reads can return stale data",
-        "Availability: a single replica failure stops writes",
+        "Promote the synchronous replica",
+        "Promote the asynchronous replica with the most lag",
+        "Restore the last base backup to a separate server, replay archived WAL to 14:31, and copy the orders back",
+        "Fail over and fence the old primary",
       ],
-      answer: 1,
-      why: "R + W = 2 is not greater than N = 3, so a read can query a replica the write never reached. Availability actually improves at W = 1, since any one replica can accept a write.",
+      answer: 2,
+      why: "Every replica applies the delete within its lag, so eight minutes later none of them still has the rows. Point-in-time recovery replays the archive up to a moment before the mistake; doing it on a separate server matters because recovery restores the whole cluster, not one table.",
     },
     {
       q: "After a network partition, the old primary is reachable by some application servers and keeps accepting writes while a replica has been promoted. What should have prevented this?",
       options: [
-        "A longer health-check timeout",
         "Fencing: a leader lease the old primary must renew, or cutting it off before promotion",
+        "A longer health-check timeout",
         "Synchronous replication",
         "Logical replication instead of physical",
       ],
-      answer: 1,
+      answer: 0,
       why: "Split brain happens when nothing stops the old leader from acting as one. A lease it cannot renew makes it demote itself; shooting the node or revoking its storage stops it outright. Synchronous replication protects acknowledged writes, not leadership.",
     },
     {
       q: "You need to upgrade Postgres from 17 to 19 with minutes of downtime, not hours. Which replication approach fits?",
       options: [
         "Physical streaming replication to a version 19 replica, then promote",
-        "Logical replication to a new version 19 cluster, with schema and sequences handled separately, then switch over",
         "Semi-synchronous replication",
         "A leaderless quorum across both versions",
+        "Logical replication to a new version 19 cluster, with schema and sequences handled separately, then switch over",
       ],
-      answer: 1,
+      answer: 3,
       why: "Physical replication requires the same major version, because it ships block-level changes. Logical replication works across major versions, but does not carry DDL or incremental sequence values, so those must be handled before the switchover.",
     },
   ]}
@@ -239,9 +260,9 @@ Logical decoding is also the basis of change data capture, which feeds search an
 
 ## Further reading
 
-- [High availability, load balancing and replication](https://www.postgresql.org/docs/current/high-availability.html), PostgreSQL documentation. Streaming replication, synchronous standbys and failover as Postgres implements them.
+- [High availability, load balancing and replication](https://www.postgresql.org/docs/current/high-availability.html) and [Continuous archiving and point-in-time recovery](https://www.postgresql.org/docs/current/continuous-archiving.html), PostgreSQL documentation. Streaming replication, synchronous standbys and failover, then base backups, WAL archiving, `archive_timeout` and recovery targets.
 - [Logical replication](https://www.postgresql.org/docs/current/logical-replication.html), PostgreSQL documentation. Publications, subscriptions and the restrictions to plan an upgrade around.
 - [Semisynchronous replication](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html), MySQL reference manual. What the source waits for and what happens on timeout.
-- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Quorums, sloppy quorums, hinted handoff and anti-entropy in production.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (DeCandia et al., SOSP 2007). Leaderless replication, sloppy quorums, hinted handoff and anti-entropy in production.
 - [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html), Martin Kleppmann. Why leases need fencing tokens, with the failure timeline.
 - [DCS failsafe mode](https://patroni.readthedocs.io/en/latest/dcs_failsafe_mode.html), Patroni documentation. Why a Patroni primary demotes itself when it cannot renew its leader lock in the consensus store, and the failsafe mode that relaxes this when the store itself is down.

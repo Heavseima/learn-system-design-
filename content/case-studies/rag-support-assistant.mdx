@@ -27,7 +27,7 @@ The language model is the easy part. The hard part is that one retrieval system 
 | Availability of the answer path | 99.9%, with a degraded search-only mode | The help centre search must outlive a provider outage |
 | Cost per conversation | Measured and budgeted per audience | See the estimate below |
 
-**Non-goals.** The assistant takes no actions: no refunds, no account changes, no tools beyond retrieval. It does not fine-tune a model. It does not answer from tickets for customers, a decision explained under data model.
+**Non-goals.** The assistant takes no actions: no refunds, no account changes, no tools beyond retrieval. It does not fine-tune a model. It does not answer from tickets for customers, a decision explained under data model. Retrieval is a fixed pipeline; letting the model search repeatedly ([agentic retrieval](/learn/ai-systems/rag-pipelines)) is left for a later version, once the labelled set shows which questions need it.
 
 ## Estimates
 

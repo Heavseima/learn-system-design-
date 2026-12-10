@@ -1,8 +1,8 @@
 export const reviewed = "2026-12";
 
-The order service is one of thirteen services your company wants on Kubernetes by spring, and the tech lead asks you for a plan: which managed offering, how many clusters, who upgrades them and when, and how the finance team will know which team spends what. The first draft from a vendor deck says "managed Kubernetes handles operations for you". That sentence is the thing to take apart.
+The order service is one of thirteen services your company wants on Kubernetes by spring, and the tech lead asks you for a plan: which managed offering, how many clusters, who upgrades them and when, and how the finance team will know which team spends what. The first draft from a vendor deck says "managed Kubernetes handles operations for you". That sentence is the thing to take apart. [Cloud fundamentals](/learn/platform/cloud-fundamentals) placed managed Kubernetes among the ways to run containers; this lesson is what choosing it commits you to.
 
-This lesson gives you what a managed control plane does and does not include, the upgrade cycle you are signing up for, how nodes, tenants and cost are managed inside a cluster, and a production-readiness table to review a cluster against. The hands-on runs on the three-node `kind` cluster from earlier in the track: you apply quotas and limits to a namespace, then drain a node and watch a PodDisruptionBudget hold it. Written against Kubernetes 1.37 (current in December 2026), `kubectl` 1.37 and `kind` 0.33. Provider facts were checked against their documentation in December 2026 and change often; prices are deliberately left out.
+This lesson gives you what a managed control plane does and does not include, the upgrade cycle you are signing up for, how nodes, tenants and cost are managed inside a cluster, and a production-readiness table to review a cluster against. The hands-on runs on the three-node `kind` cluster from the Kubernetes track: you apply quotas and limits to a namespace, then drain a node and watch a PodDisruptionBudget hold it. Written against Kubernetes 1.37 (current in December 2026), `kubectl` 1.37 and `kind` 0.33. Provider facts were checked against their documentation in December 2026 and change often; prices are deliberately left out.
 
 ## What managed means, and what it does not
 
@@ -109,7 +109,7 @@ Limits do not reduce the bill; requests do. A team that halves its limits and le
 
 ## Backup, recovery and the add-ons you will own
 
-Cluster state is the API objects plus persistent volumes. Keep the objects reproducible from Git (see [GitOps with Argo CD](/learn/cicd/gitops-with-argo-cd)), so a new cluster can be rebuilt by pointing the controller at the repository. Back up what Git does not hold, including Secrets created in-cluster, custom resources written by controllers and volumes, with a tool such as Velero, which exports objects and triggers volume snapshots. Self-managed clusters also need regular etcd snapshots (`etcdctl snapshot save`), stored off the cluster. Restore into a scratch cluster on a schedule: an untested backup is a guess. [Multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) covers choosing the recovery point and time.
+Cluster state is the API objects plus persistent volumes. Keep the objects reproducible from Git (see [GitOps with Argo CD](/learn/kubernetes/gitops-with-argo-cd)), so a new cluster can be rebuilt by pointing the controller at the repository. Back up what Git does not hold, including Secrets created in-cluster, custom resources written by controllers and volumes, with a tool such as Velero, which exports objects and triggers volume snapshots. Self-managed clusters also need regular etcd snapshots (`etcdctl snapshot save`), stored off the cluster. Restore into a scratch cluster on a schedule: an untested backup is a guess. [Multi-region and disaster recovery](/learn/reliability/multi-region-and-dr) covers choosing the recovery point and time.
 
 Every production cluster ends up running the same add-ons, and each is software you upgrade, monitor and patch on its own cadence:
 
@@ -286,7 +286,7 @@ kubectl drain kind-worker2 --ignore-daemonsets --delete-emptydir-data --timeout=
 kubectl get pods -n shop -o wide
 ```
 
-The drain finishes with `node/kind-worker2 drained`. The evicted pods were recreated on the other worker and passed their readiness probe; with only two workers, all three now share one node. Run `kubectl uncordon kind-worker2`, then `kubectl delete namespace shop`. When you have finished the track, `kind delete cluster` removes the cluster.
+The drain finishes with `node/kind-worker2 drained`. The evicted pods were recreated on the other worker and passed their readiness probe; with only two workers, all three now share one node. Run `kubectl uncordon kind-worker2`, then `kubectl delete namespace shop`. When you no longer need the cluster, `kind delete cluster` removes it; the end-to-end lesson that closes this track creates a fresh one.
 
 ## Common mistakes
 
