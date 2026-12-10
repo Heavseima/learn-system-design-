@@ -17,14 +17,19 @@ export function accountsEnabled(): boolean {
 }
 
 /*
- * Production uses BETTER_AUTH_URL. Vercel preview deployments get a new host
- * per deploy, so when BETTER_AUTH_URL is unset there, accept only this
- * deployment's own hosts (VERCEL_URL, VERCEL_BRANCH_URL), which Vercel sets.
+ * Which origins may use the auth routes. BETTER_AUTH_URL wins when it is set.
+ * Otherwise, on Vercel, accept the hosts Vercel says belong to this
+ * deployment: in production the project's production domain
+ * (VERCEL_PROJECT_PRODUCTION_URL), and always the deployment's own hosts
+ * (VERCEL_URL, VERCEL_BRANCH_URL), since every preview gets a new one. So a
+ * Vercel deploy needs no BETTER_AUTH_URL unless the site is reached on more
+ * than one domain.
  */
 function baseURL(): BetterAuthOptions["baseURL"] {
   if (process.env.BETTER_AUTH_URL) return process.env.BETTER_AUTH_URL;
-  const hosts = [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL].filter((host): host is string => Boolean(host));
-  if (hosts.length > 0) return { allowedHosts: hosts, fallback: `https://${hosts[0]}`, protocol: "https" };
+  const production = process.env.VERCEL_ENV === "production" ? process.env.VERCEL_PROJECT_PRODUCTION_URL : undefined;
+  const hosts = [production, process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL].filter((host): host is string => Boolean(host));
+  if (hosts.length > 0) return { allowedHosts: [...new Set(hosts)], fallback: `https://${hosts[0]}`, protocol: "https" };
   return undefined;
 }
 
